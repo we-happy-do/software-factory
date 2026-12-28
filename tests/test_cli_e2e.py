@@ -1,0 +1,563 @@
+"""End-to-end and contract tests for L4 CLI (`factory/cli.py`)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from factory.models import ActiveAgentRef, EscalationInfo, IntakeSpec, RunState
+from factory.runner import register_runner, unregister_runner
+from factory.scm import register_scm_adapter, unregister_scm_adapter
+from factory.states import State
+from factory.store import RunStore
+
+
+def _run_git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+    return proc.stdout.strip()
+
+
+def _init_git_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _run_git(repo_dir, "init", "-b", "main")
+    _run_git(repo_dir, "config", "user.name", "Test User")
+    _run_git(repo_dir, "config", "user.email", "test@example.com")
+    (repo_dir / "README.md").write_text("# Demo Repo\n", encoding="utf-8")
+    ratchet = repo_dir / "tests" / "arch" / "ratchet-baseline.json"
+    ratchet.parent.mkdir(parents=True, exist_ok=True)
+    ratchet.write_text('{"defaultMaxSourceLines": 500}\n', encoding="utf-8")
+    _run_git(repo_dir, "add", "-A")
+    _run_git(repo_dir, "commit", "-m", "chore: init demo repo")
+    return repo_dir
+
+
+def _invoke_cli(argv: list[str]) -> tuple[int, dict[str, object], str]:
+    from factory import cli
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.main(argv)
+    raw = buf.getvalue()
+    lines = raw.splitlines()
+    if len(lines) > 30:
+        raise AssertionError(f"CLI stdout exceeded 30 lines ({len(lines)} lines):\n{raw}")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise AssertionError(f"CLI stdout must be a JSON object, got {type(parsed).__name__}")
+    return rc, parsed, raw
+
+
+def _wait_for_pid_exit(pid: int, timeout_sec: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        # Reap if direct child (in case test spawned it)
+        with contextlib.suppress(ChildProcessError, OSError):
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return True
+        time.sleep(0.05)
+    return False
+
+
+class _RecordingAbortRunner:
+    def __init__(self) -> None:
+        self.stopped: list[str] = []
+
+    def launch(self, spec: object) -> str:
+        raise AssertionError("launch should not be called in abort test")
+
+    def wait(self, agent_id: str, timeout_sec: int) -> object:
+        raise AssertionError("wait should not be called in abort test")
+
+    def inspect(self, agent_id: str) -> object:
+        raise AssertionError("inspect should not be called in abort test")
+
+    def logs(self, agent_id: str, tail: int = 40) -> str:
+        return ""
+
+    def stop(self, agent_id: str) -> None:
+        self.stopped.append(agent_id)
+
+    def archive(self, agent_id: str) -> None:
+        return None
+
+    def check_daemon_health(self) -> tuple[bool, str]:
+        return True, "stub daemon healthy"
+
+
+class _HealthySCMStub:
+    def __init__(self, *, ok: bool = True, detail: str = "gh authenticated") -> None:
+        self.ok = ok
+        self.detail = detail
+        self.require_gist_calls: list[bool] = []
+
+    def check_auth_health(self, require_gist_push: bool = False) -> tuple[bool, str]:
+        self.require_gist_calls.append(require_gist_push)
+        return self.ok, self.detail
+
+
+class _HealthRunnerStub:
+    def __init__(self, *, ok: bool = True, detail: str = "paseo daemon running") -> None:
+        self.ok = ok
+        self.detail = detail
+        self.called = 0
+
+    def check_daemon_health(self) -> tuple[bool, str]:
+        self.called += 1
+        return self.ok, self.detail
+
+
+class TestFactoryCLIE2E(unittest.TestCase):
+    def test_cli_init_freeze_status_outputs_compact_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "demo-repo")
+            design_src = tmp_path / "approved-design.md"
+            design_src.write_text("# Design\n\nImplement feature X cleanly.\n", encoding="utf-8")
+
+            # 1. init via CLI flags
+            rc, out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Add feature X",
+                    "--summary",
+                    "Summary for feature X",
+                    "--risk-tier",
+                    "tier_b",
+                    "--ui-touched",
+                    "--acceptance",
+                    "Criterion 1",
+                    "--acceptance",
+                    "Criterion 2",
+                    "--design-file",
+                    str(design_src),
+                ]
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["state"], State.DESIGNING.value)
+            run_dir = Path(str(out["run_dir"]))
+            self.assertTrue((run_dir / "intake.json").is_file())
+            self.assertTrue((run_dir / "state.json").is_file())
+            self.assertTrue((run_dir / "design.md").is_file())
+            self.assertEqual(_run_git(repo_dir, "status", "--porcelain"), "")
+
+            intake = RunStore(run_dir).load_intake()
+            self.assertEqual(intake.risk_tier, "tier_b")
+            self.assertTrue(intake.ui_touched)
+            self.assertEqual(intake.acceptance_criteria, ["Criterion 1", "Criterion 2"])
+
+            # 2. freeze transitions DESIGNING -> DESIGN_FROZEN
+            rc, freeze_out, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--frozen-by", "human"]
+            )
+            self.assertEqual(rc, 0, freeze_out)
+            self.assertTrue(freeze_out["ok"])
+            self.assertEqual(freeze_out["state"], State.DESIGN_FROZEN.value)
+            self.assertEqual(freeze_out["frozen_by"], "human")
+
+            store = RunStore(run_dir)
+            frozen_intake = store.load_intake()
+            frozen_state = store.load_state()
+            self.assertTrue(frozen_intake.design.frozen)
+            self.assertEqual(frozen_intake.design.frozen_by, "human")
+            self.assertTrue(bool(frozen_intake.design.frozen_at))
+            self.assertEqual(frozen_state.state, State.DESIGN_FROZEN)
+
+            # 3. init via external --intake JSON (future github_issue source contract)
+            issue_design = tmp_path / "issue-design.md"
+            issue_design.write_text("# Issue #42 Design\n\nAuto-approved policy spec.\n", encoding="utf-8")
+            intake_json_path = tmp_path / "github-issue-intake.json"
+            intake_json_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "run_id": "gh-issue-42",
+                        "created_at": "2026-12-28T07:00:00Z",
+                        "source": {
+                            "type": "github_issue",
+                            "ref": "#42",
+                            "author": "octocat",
+                            "external_url": "https://github.com/example/demo-repo/issues/42",
+                            "metadata": {"labels": ["factory-auto"]},
+                        },
+                        "target_repo": {
+                            "name": "demo-repo",
+                            "root": str(repo_dir),
+                            "base_branch": "main",
+                        },
+                        "title": "Fix issue #42",
+                        "summary": "Triggered from GitHub issue",
+                        "risk_tier": "tier_a",
+                        "ui_touched": False,
+                        "acceptance_criteria": ["Issue #42 resolved"],
+                        "design": {
+                            "spec_path": str(issue_design),
+                            "frozen": True,
+                            "frozen_by": "policy",
+                            "frozen_at": "2026-12-28T07:01:00Z",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc, issue_out, _ = _invoke_cli(["init", "--intake", str(intake_json_path)])
+            self.assertEqual(rc, 0, issue_out)
+            self.assertTrue(issue_out["ok"])
+            self.assertEqual(issue_out["run_id"], "gh-issue-42")
+            self.assertEqual(issue_out["state"], State.DESIGN_FROZEN.value)
+            self.assertEqual(issue_out["source_type"], "github_issue")
+
+            issue_store = RunStore(Path(str(issue_out["run_dir"])))
+            loaded_issue_intake: IntakeSpec = issue_store.load_intake()
+            self.assertEqual(loaded_issue_intake.source.type, "github_issue")
+            self.assertEqual(loaded_issue_intake.source.ref, "#42")
+            self.assertTrue(loaded_issue_intake.design.frozen)
+
+            # 4. status --run and status --repo
+            rc, st_run, _ = _invoke_cli(["status", "--run", str(run_dir)])
+            self.assertEqual(rc, 0, st_run)
+            self.assertTrue(st_run["ok"])
+            self.assertEqual(st_run["run_id"], out["run_id"])
+            self.assertEqual(st_run["state"], State.DESIGN_FROZEN.value)
+            for key in ("pr_url", "head_sha", "budgets", "escalation", "active_agent", "updated_at"):
+                self.assertIn(key, st_run)
+
+            rc, st_repo, _ = _invoke_cli(["status", "--repo", str(repo_dir)])
+            self.assertEqual(rc, 0, st_repo)
+            self.assertTrue(st_repo["ok"])
+            self.assertEqual(st_repo["count"], 2)
+
+            # 5. Error case: freeze with missing design fails closed; freeze --design-file succeeds
+            rc_err, init_empty, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Missing design test"]
+            )
+            self.assertEqual(rc_err, 0)
+            rc_f, err_out, _ = _invoke_cli(["freeze", "--run", str(init_empty["run_dir"])])
+            self.assertNotEqual(rc_f, 0)
+            self.assertFalse(err_out["ok"])
+            self.assertTrue(bool(err_out.get("error_code")))
+            self.assertTrue(bool(err_out.get("message")))
+
+            rc_f2, freeze_with_file, _ = _invoke_cli(
+                [
+                    "freeze",
+                    "--run",
+                    str(init_empty["run_dir"]),
+                    "--design-file",
+                    str(design_src),
+                    "--frozen-by",
+                    "policy",
+                ]
+            )
+            self.assertEqual(rc_f2, 0, freeze_with_file)
+            self.assertEqual(freeze_with_file["state"], State.DESIGN_FROZEN.value)
+            self.assertEqual(freeze_with_file["frozen_by"], "policy")
+
+            # 6. Invalid CLI arguments produce structured JSON error and non-zero exit code
+            rc_bad, bad_out, _ = _invoke_cli(["status"])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertFalse(bad_out["ok"])
+            self.assertEqual(bad_out["error_code"], "INVALID_ARGUMENTS")
+
+            # 7. init --use-existing-worktree preserves user-owned worktree metadata
+            user_wt = tmp_path / "user-wt"
+            _run_git(repo_dir, "worktree", "add", "-b", "feat/user-wt", str(user_wt), "main")
+            rc_wt, wt_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Existing worktree run",
+                    "--use-existing-worktree",
+                    str(user_wt),
+                ]
+            )
+            self.assertEqual(rc_wt, 0, wt_out)
+            wt_state = RunStore(Path(str(wt_out["run_dir"]))).load_state()
+            self.assertEqual(wt_state.worktree_path, str(user_wt.resolve()))
+            self.assertFalse(wt_state.created_worktree_by_factory)
+
+    def test_cli_run_detach_spawns_background_worker_and_returns_pid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-detach-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "detach-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text("# Detach Test Design\n\nApproved.\n", encoding="utf-8")
+
+            rc, init_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Detach smoke test",
+                    "--design-file",
+                    str(design_src),
+                ]
+            )
+            self.assertEqual(rc, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            rc, freeze_out, _ = _invoke_cli(["freeze", "--run", str(run_dir)])
+            self.assertEqual(rc, 0, freeze_out)
+
+            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                rc, detach_out, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])
+            self.assertEqual(rc, 0, detach_out)
+            self.assertTrue(detach_out["ok"])
+            self.assertEqual(detach_out["run_id"], init_out["run_id"])
+            pid = detach_out["pid"]
+            self.assertIsInstance(pid, int)
+            assert isinstance(pid, int)
+            self.assertGreater(pid, 0)
+            log_path = Path(str(detach_out["log_path"]))
+            self.assertEqual(log_path, run_dir / "logs" / "worker.log")
+
+            exited = _wait_for_pid_exit(pid, timeout_sec=10.0)
+            self.assertTrue(exited, f"Detached worker pid={pid} did not finish within timeout")
+            self.assertTrue(log_path.is_file(), "worker.log was not created")
+            log_text = log_path.read_text(encoding="utf-8").strip()
+            self.assertTrue(bool(log_text), "worker.log is empty")
+            worker_json = json.loads(log_text)
+            self.assertIn("run_id", worker_json)
+
+            final_state = RunStore(run_dir).load_state()
+            self.assertNotEqual(final_state.state, State.DESIGN_FROZEN)
+
+    def test_cli_resume_and_abort_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-resume-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "resume-repo")
+            wt_dir = repo_dir / ".worktrees" / "factory-resume-test"
+            wt_dir.parent.mkdir(parents=True, exist_ok=True)
+            _run_git(repo_dir, "worktree", "add", "-b", "factory/resume-test", str(wt_dir), "main")
+
+            # Modify ratchet file in worktree so --allow-ratchet-once computes real fingerprint
+            ratchet_file = wt_dir / "tests" / "arch" / "ratchet-baseline.json"
+            ratchet_file.write_text('{"defaultMaxSourceLines": 520}\n', encoding="utf-8")
+
+            design_src = tmp_path / "design.md"
+            design_src.write_text("# Resume Test Design\n", encoding="utf-8")
+            rc, init_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Resume and abort test",
+                    "--design-file",
+                    str(design_src),
+                ]
+            )
+            self.assertEqual(rc, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            store = RunStore(run_dir)
+            st = store.load_state()
+            st.state = State.ESCALATED
+            st.worktree_path = str(wt_dir)
+            st.branch = "factory/resume-test"
+            st.created_worktree_by_factory = True
+            st.escalation = EscalationInfo(
+                code="BUDGET_EXHAUSTED",
+                reason="review_rounds budget exhausted (3/3)",
+                paused_from_state=State.REVIEWING,
+            )
+            store.save_state(st)
+
+            decision_file = tmp_path / "decision.md"
+            decision_file.write_text("Approved ratchet bump + extra round.\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                rc, res_out, _ = _invoke_cli(
+                    [
+                        "resume",
+                        "--run",
+                        str(run_dir),
+                        "--decision-file",
+                        str(decision_file),
+                        "--note",
+                        "Proceed with reverify",
+                        "--extra-rounds",
+                        "2",
+                        "--allow-ratchet-once",
+                        "--reverify",
+                        "--detach",
+                    ]
+                )
+            self.assertEqual(rc, 0, res_out)
+            self.assertTrue(res_out["ok"])
+            self.assertEqual(res_out["state"], State.REVERIFYING.value)
+            self.assertTrue(bool(res_out["allowed_ratchet_fingerprint"]))
+            self.assertIn("Proceed with reverify", str(res_out["pending_human_decision"]))
+            self.assertIn(str(decision_file.resolve()), str(res_out["pending_human_decision"]))
+            self.assertEqual(res_out["extra_budgets"]["review_rounds"], 2)
+            pid = res_out["pid"]
+            self.assertIsInstance(pid, int)
+            assert isinstance(pid, int)
+            self.assertTrue(_wait_for_pid_exit(pid, timeout_sec=10.0))
+
+            # Prepare active_agent + live dummy background process for abort test
+            st2: RunState = store.load_state()
+            st2.state = State.IMPLEMENTING
+            st2.worktree_path = str(wt_dir)
+            st2.created_worktree_by_factory = True
+            st2.active_agent = ActiveAgentRef(
+                agent_id="agent-abort-1",
+                state=State.IMPLEMENTING,
+                round_num=1,
+            )
+            store.save_state(st2)
+
+            sleeper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            (run_dir / "worker.pid").write_text(f"{sleeper.pid}\n", encoding="utf-8")
+
+            abort_runner = _RecordingAbortRunner()
+            register_runner("paseo", lambda **_: abort_runner)
+            try:
+                rc, ab_out, _ = _invoke_cli(
+                    ["abort", "--run", str(run_dir), "--reason", "operator cancelled"]
+                )
+            finally:
+                unregister_runner("paseo")
+                if sleeper.poll() is None:
+                    sleeper.kill()
+                sleeper.wait(timeout=5)
+
+            self.assertEqual(rc, 0, ab_out)
+            self.assertTrue(ab_out["ok"])
+            self.assertEqual(ab_out["state"], State.ABORTED.value)
+            self.assertEqual(abort_runner.stopped, ["agent-abort-1"])
+            self.assertTrue(_wait_for_pid_exit(sleeper.pid, timeout_sec=5.0))
+            self.assertFalse(wt_dir.exists(), "Factory-created worktree should be removed on abort")
+
+    def test_cli_doctor_reports_structured_checks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-doctor-") as tmp:
+            tmp_path = Path(tmp)
+            csr_dir = tmp_path / "code-swarm-review"
+            csr_dir.mkdir()
+            cfg_path = tmp_path / "repos.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "csr": {"home": str(csr_dir)},
+                        },
+                        "repos": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            scm_ok = _HealthySCMStub(ok=True, detail="gh authenticated as octocat")
+            runner_ok = _HealthRunnerStub(ok=True, detail="paseo daemon running")
+            register_scm_adapter("github", lambda **_: scm_ok)
+            register_runner("paseo", lambda **_: runner_ok)
+            fake_git = subprocess.CompletedProcess(
+                args=["git", "--version"], returncode=0, stdout="git version 2.43.0\n", stderr=""
+            )
+            try:
+                with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
+                    rc, out, _ = _invoke_cli(["doctor", "--config", str(cfg_path)])
+            finally:
+                unregister_scm_adapter("github")
+                unregister_runner("paseo")
+
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out["ok"])
+            self.assertEqual(scm_ok.require_gist_calls, [True])
+            self.assertEqual(runner_ok.called, 1)
+            checks = out["checks"]
+            self.assertIsInstance(checks, list)
+            assert isinstance(checks, list)
+            check_names = {c["name"] for c in checks}
+            self.assertTrue(
+                {"python", "git", "config", "gh_auth", "paseo_daemon", "csr_home"}.issubset(
+                    check_names
+                )
+            )
+
+            # Failure scenario 1: unhealthy paseo daemon + missing csr_home -> non-zero exit
+            bad_cfg_path = tmp_path / "repos-bad-csr.json"
+            bad_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"csr": {"home": str(tmp_path / "missing-csr")}},
+                        "repos": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            scm_fail = _HealthySCMStub(ok=True, detail="gh ok")
+            runner_fail = _HealthRunnerStub(ok=False, detail="paseo daemon not running")
+            register_scm_adapter("github", lambda **_: scm_fail)
+            register_runner("paseo", lambda **_: runner_fail)
+            try:
+                with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
+                    rc_fail, out_fail, _ = _invoke_cli(["doctor", "--config", str(bad_cfg_path)])
+            finally:
+                unregister_scm_adapter("github")
+                unregister_runner("paseo")
+
+            self.assertNotEqual(rc_fail, 0)
+            self.assertFalse(out_fail["ok"])
+            fail_checks = out_fail["checks"]
+            self.assertIsInstance(fail_checks, list)
+            assert isinstance(fail_checks, list)
+            by_name = {c["name"]: c for c in fail_checks}
+            self.assertFalse(by_name["paseo_daemon"]["ok"])
+            self.assertFalse(by_name["csr_home"]["ok"])
+
+            # Failure scenario 2: malformed config JSON -> non-zero exit with config check failed
+            broken_cfg = tmp_path / "broken.json"
+            broken_cfg.write_text("{not valid json", encoding="utf-8")
+            register_scm_adapter("github", lambda **_: _HealthySCMStub(ok=True, detail="gh ok"))
+            register_runner("paseo", lambda **_: _HealthRunnerStub(ok=True, detail="paseo ok"))
+            try:
+                with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
+                    rc_broken, out_broken, _ = _invoke_cli(["doctor", "--config", str(broken_cfg)])
+            finally:
+                unregister_scm_adapter("github")
+                unregister_runner("paseo")
+
+            self.assertNotEqual(rc_broken, 0)
+            self.assertFalse(out_broken["ok"])
+            broken_checks = out_broken["checks"]
+            self.assertIsInstance(broken_checks, list)
+            assert isinstance(broken_checks, list)
+            broken_by_name = {c["name"]: c for c in broken_checks}
+            self.assertFalse(broken_by_name["config"]["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
