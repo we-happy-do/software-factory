@@ -47,6 +47,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.engine": "L4",
     "factory.engine_stages": "L4",
     "factory.cli": "L4",
+    "factory.cli_stubs": "L4",
 }
 
 ALLOWED_DOWNSTREAM: dict[str, frozenset[str]] = {

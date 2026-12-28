@@ -29,8 +29,8 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 | `implementing` | `subagent-driven-development`, `test-driven-development` | 顶层会话按计划自由派发子代理 TDD 实施并跑 `check`；禁 `git commit`/`git push`/`finishing-a-development-branch` |
 | `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`；禁擅改棘轮与提交 |
 | `verifying_visual` | `verification-before-completion` | 只读巡检 `1280x800` / `1920x1080` PNG 截图布局与交互态；禁改代码，缺陷写 `status: "failed"` |
-| `reviewing` | `csr::swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
-| `resolving` | `csr::pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 服从所配 CSR Skill 分诊边界；需人工确认写 `status: "needs_human"`，自主或获批模式仅改工作区并可填 `csr_post_push_resolve` |
+| `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
+| `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 服从所配 CSR Skill 分诊边界；需人工确认写 `status: "needs_human"`，自主或获批模式仅改工作区并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
 
 **CSR 策略完全解耦**：`factory/csr_bridge.py`（L2）只对 `preflight.json` 与 `final.json` 执行严格 fail-closed 校验（核对 `head_sha`、`score_result.merge_allowed` 与 `open_blocking_fps`）并解析 `RESOLVING` 结果状态（`resolved` / `dismissed_only` / `needs_human` / `no_actionable_changes`）；`IntakeSpec.overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill` 与 `merge_method`。
@@ -50,4 +50,4 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
   - `WORKSPACE_READY` 建隔离 worktree 后，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）。
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。
   - `factory/store.py` 自动将 `.factory/` 写入目标仓 `<git-common-dir>/info/exclude` 的受管区块，保证 `git status` 干净。
-- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（启用 `ui_evidence` 时校验 `gist` scope）、`paseo_daemon` 与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。
+- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（启用 `ui_evidence` 时按当前活跃账号校验 `gist` scope 并探测 `gist.github.com` 的 `git credential fill` 就绪度）、`paseo_daemon` 与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。

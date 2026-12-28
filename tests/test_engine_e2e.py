@@ -32,6 +32,7 @@ from factory.models import (
     UploadedAsset,
 )
 from factory.runner.base import RunnerError
+from factory.scm.base import SCMError
 from factory.scm.github import EvidenceUploadError
 from factory.states import State, VerifySubstep
 from factory.store import RunStore
@@ -293,11 +294,17 @@ class StubSCM:
         pr_number: int,
         method: str,
         delete_branch: bool,
+        expected_head_sha: str | None = None,
     ) -> str:
         del repo_root
-        self.merged_calls.append((pr_number, method, delete_branch))
+        self.merged_calls.append((pr_number, method, delete_branch, expected_head_sha))
         pr = self.prs[pr_number]
         head_sha = self._remote_branch_sha(pr.head_branch)
+        if expected_head_sha is not None and head_sha != expected_head_sha:
+            raise SCMError(
+                f"Head SHA mismatch: expected {expected_head_sha}, actual {head_sha}",
+                code="PR_MERGE_FAILED",
+            )
         self.prs[pr_number] = PRSnapshot(
             number=pr.number,
             url=pr.url,
@@ -616,10 +623,14 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIsNone(scm.gist_uploads[0][0])
             self.assertEqual(scm.gist_uploads[1][0], final_state.ui_evidence_gist_id)
             self.assertEqual(scm.gist_uploads[2][0], final_state.ui_evidence_gist_id)
-            # Single commit on remote branch relative to main
-            base = _git(origin_bare, "merge-base", "refs/heads/main", f"refs/heads/{final_state.branch}")
-            commit_count = int(_git(origin_bare, "rev-list", "--count", f"{base}..refs/heads/{final_state.branch}"))
+            # Single commit relative to main (via merged head_sha) and remote/local branch deleted
+            self.assertEqual(len(scm.merged_calls), 1)
+            self.assertEqual(scm.merged_calls[0][3], final_state.head_sha)
+            base = _git(target_repo, "merge-base", "refs/remotes/origin/main", final_state.head_sha)
+            commit_count = int(_git(target_repo, "rev-list", "--count", f"{base}..{final_state.head_sha}"))
             self.assertEqual(commit_count, 1)
+            self.assertEqual(_git(origin_bare, "branch", "--list", final_state.branch), "")
+            self.assertEqual(_git(target_repo, "branch", "--list", final_state.branch), "")
             # Post-push CSR resolve-comments invoked
             self.assertIsNotNone(resolve_comments_marker)
             self.assertTrue(resolve_comments_marker.is_file())
@@ -1214,6 +1225,84 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(esc.state, State.ESCALATED)
             self.assertEqual(esc.escalation.code, "MERGE_GATE_VERIFY_STALE")
             self.assertEqual(scm.merged_calls, [])
+
+    def test_e2e_csr_post_push_resolve_does_not_leak_into_ci_fix_reverify(self) -> None:
+        """RESOLVING(dismissed_only + payload) -> REVIEWING(pass) -> CI_FIXING -> REVERIFYING must NOT invoke resolve-comments."""
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-noleak-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(target_repo, run_id="20261228-101200-noleak", ui_touched=False)
+
+            review_calls = 0
+            ci_fix_calls = 0
+            resolve_marker: Path | None = None
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_calls, ci_fix_calls, resolve_marker
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): add clean module"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nv1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): add clean module"}
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-r{review_calls}"
+                    if review_calls == 1:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp-dismissable"]
+                        )
+                    else:
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                if stage == "resolving":
+                    res_dir = result_path.parent / "csr-dismissed"
+                    res_dir.mkdir(parents=True, exist_ok=True)
+                    comments_p, triage_p, res_p = res_dir / "c.json", res_dir / "d.json", res_dir / "r.json"
+                    for p in (comments_p, triage_p, res_p):
+                        p.write_text("{}", encoding="utf-8")
+                    resolve_marker = res_dir / "resolve-comments-called.json"
+                    return {
+                        "status": "dismissed_only",
+                        "modified_working_tree": False,
+                        "csr_post_push_resolve": {
+                            "comments": str(comments_p),
+                            "decisions": str(triage_p),
+                            "resolutions": str(res_p),
+                        },
+                        "summary": "Dismissed false positive without code edits",
+                    }
+                if stage == "ci_fixing":
+                    ci_fix_calls += 1
+                    (wt / "README.md").write_text("# Demo Repo\nv2-ci-fixed\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            scm.ci_queue = [
+                lambda sha: CIStatus(
+                    head_sha=sha,
+                    state="FAILURE",
+                    total_checks=1,
+                    failed_checks=[{"name": "ci-unit", "status": "FAILURE", "log_tail": "flaky test"}],
+                    summary="1/1 check failed",
+                ),
+                lambda sha: CIStatus(head_sha=sha, state="SUCCESS", total_checks=1, passed_checks=1),
+            ]
+            eng = FactoryEngine(store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None)
+            final_state = eng.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(ci_fix_calls, 1)
+            self.assertEqual(review_calls, 3)  # fail -> dismissed pass -> post-ci-fix pass
+            self.assertIsNotNone(resolve_marker)
+            self.assertFalse(resolve_marker.exists(), "resolve-comments must NOT leak into CI_FIXING REVERIFYING")
 
 
 if __name__ == "__main__":

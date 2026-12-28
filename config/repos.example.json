@@ -30,8 +30,8 @@
       "implementing": ["subagent-driven-development", "test-driven-development"],
       "verifying_audit": ["verification-before-completion"],
       "verifying_visual": ["verification-before-completion"],
-      "reviewing": ["csr::swarm-review"],
-      "resolving": ["csr::pr-comment-resolver", "receiving-code-review", "test-driven-development"],
+      "reviewing": ["csr-swarm-review"],
+      "resolving": ["csr-pr-comment-resolver", "receiving-code-review", "test-driven-development"],
       "local_fixing": ["systematic-debugging", "verification-before-completion"],
       "ci_fixing": ["systematic-debugging", "verification-before-completion"]
     },
@@ -50,7 +50,7 @@
     },
     "redlines": {
       "ratchet_paths": ["tests/arch/ratchet-baseline.json"],
-      "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json"]
+      "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     },
     "notifications": {
       "desktop_notify": true

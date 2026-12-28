@@ -18,7 +18,7 @@ from factory.models import CIStatus, IntakeSpec, RepoConfig, RunState, StageResu
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter, SCMError
-from factory.states import State, VerifySubstep
+from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
@@ -354,7 +354,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
         except SCMError as exc:
             return _fail(str(exc), code=exc.code)
 
-    if state.csr_post_push_resolve:
+    if state.csr_post_push_resolve and state.reverify_origin == ReverifyOrigin.RESOLVING:
         rc_ok, rc_err, rc_log = _run_csr_resolve_comments(ctx, wt, state.csr_post_push_resolve, tag)
         if not rc_ok:
             return _fail(rc_err, [rc_log] if rc_log else [], "CSR_RESOLVE_COMMENTS_FAILED")
@@ -471,7 +471,7 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
     try:
         merge_sha = ctx.scm.merge_pr(
             wt, state.pr_number, ctx.intake.overrides.merge_method or ctx.repo_cfg.merge_method,
-            ctx.repo_cfg.delete_branch_on_merge,
+            ctx.repo_cfg.delete_branch_on_merge, expected_head_sha=local_head,
         )
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
@@ -481,4 +481,6 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
         git_ops.cleanup_worktree(Path(ctx.repo_cfg.root), wt, created_by_factory=state.created_worktree_by_factory)
     except git_ops.GitError as exc:
         ctx.store.write_log("cleanup-after-merge.log", f"Best-effort worktree cleanup failed: {exc}\n")
+    if ctx.repo_cfg.delete_branch_on_merge and state.branch:
+        git_ops.delete_merged_branch(Path(ctx.repo_cfg.root), state.branch)
     return merged

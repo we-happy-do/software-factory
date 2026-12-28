@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from factory import git_ops, machine, models, repo_registry
+from factory.cli_stubs import StubRunner, StubSCM
 from factory.engine import FactoryEngine
 from factory.runner import AgentRunner, RunnerError, create_runner
 from factory.scm import SCMAdapter, SCMError, create_scm_adapter
@@ -47,40 +48,6 @@ class _CliError(RuntimeError):
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise _CliError("INVALID_ARGUMENTS", message, exit_code=2)
-
-
-class _StubRunner:
-    """Offline stub runner activated solely by FACTORY_TEST_STUB_MODE=1."""
-
-    def launch(self, spec: models.AgentLaunchSpec) -> str:
-        return "stub-agent-1" if spec.prompt else "stub-agent-0"
-    def wait(self, agent_id: str, timeout_sec: int) -> models.AgentStatus:
-        return models.AgentStatus(agent_id, "idle", 0, {"timeout": timeout_sec})
-    def inspect(self, agent_id: str) -> models.AgentStatus:
-        return models.AgentStatus(agent_id, "idle", 0)
-    def logs(self, agent_id: str, tail: int = 40) -> str:
-        return f"[stub] agent={agent_id} tail={tail}\n"
-    def stop(self, agent_id: str) -> None:
-        return None
-    def archive(self, agent_id: str) -> None:
-        return None
-
-
-class _StubSCM:
-    """Offline stub SCM adapter activated solely by FACTORY_TEST_STUB_MODE=1."""
-
-    def find_open_pr(self, repo_root: Path, head_branch: str) -> models.PRSnapshot | None:
-        return None
-    def create_or_update_pr(self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str) -> models.PRSnapshot:
-        return models.PRSnapshot(1, "https://example.invalid/pr/1", "OPEN", "0" * 40, head_branch, base_branch, title=title)
-    def get_pr_status(self, repo_root: Path, pr_number: int) -> models.PRSnapshot:
-        return models.PRSnapshot(pr_number, f"https://example.invalid/pr/{pr_number}", "OPEN", "0" * 40)
-    def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> models.CIStatus:
-        return models.CIStatus(head_sha=head_sha, state="SUCCESS", summary="stub ci pass")
-    def upload_evidence(self, png_paths: list[Path], gist_id: str | None = None, description: str = "") -> tuple[str, list[models.UploadedAsset]]:
-        return gist_id or "stub-gist", []
-    def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool) -> str:
-        return "0" * 40
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -112,7 +79,7 @@ def _resolve_sync_skills_script() -> Path | None:
 def _build_runtime_adapters(repo_cfg: models.RepoConfig) -> tuple[AgentRunner, SCMAdapter]:
     if _is_stub_mode():
         repo_cfg.desktop_notify = False
-        return _StubRunner(), _StubSCM()
+        return StubRunner(), StubSCM()
     return create_runner(repo_cfg.runner.type), create_scm_adapter("github")
 
 def _load_run_repo_config(intake: models.IntakeSpec, config_path: Path | None) -> models.RepoConfig:
@@ -429,7 +396,7 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if ch not in csr_homes:
                 csr_homes.append(ch)
         checks.append({"name": "config", "ok": True, "detail": f"Validated {len(repo_names)} repo configs"})
-    except (_CliError, repo_registry.ConfigError, OSError, json.JSONDecodeError) as exc:
+    except (_CliError, repo_registry.ConfigError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
     for name, fn, kwargs in (("gh_auth", lambda: getattr(create_scm_adapter("github"), "check_auth_health", None), {"require_gist_push": any_ui_evidence}), ("paseo_daemon", lambda: getattr(create_runner(runner_type), "check_daemon_health", None), {})):
         try:
@@ -485,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     except _CliError as exc:
         _emit_json({"ok": False, "error_code": exc.code, "message": exc.message})
         return exc.exit_code
-    except (repo_registry.ConfigError, StoreCorruptionError, RunLockError, InvalidTransitionError, RunnerError, SCMError, git_ops.GitError, ValueError, FileNotFoundError) as exc:
+    except (repo_registry.ConfigError, StoreCorruptionError, RunLockError, InvalidTransitionError, RunnerError, SCMError, git_ops.GitError, ValueError, OSError, UnicodeDecodeError) as exc:
         _emit_json({"ok": False, "error_code": str(getattr(exc, "code", None) or type(exc).__name__.upper()), "message": str(exc)})
         return 1
 

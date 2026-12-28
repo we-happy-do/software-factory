@@ -14,11 +14,14 @@ from factory.git_ops import (
     GitError,
     RedlineViolation,
     WorkspaceResult,
+    _run_git_bytes,
     changed_files_from_base,
+    check_git_credential_for_host,
     check_verify_stamp,
     cleanup_worktree,
     current_head_sha,
     current_head_tree,
+    delete_merged_branch,
     prepare_worktree,
     push_branch,
     push_files_to_gist_repo,
@@ -27,6 +30,7 @@ from factory.git_ops import (
     soft_reset_single_commit,
     working_tree_fingerprint,
 )
+from factory.models import RepoConfig
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -113,7 +117,11 @@ class TestGitOps(unittest.TestCase):
             factory_probe.write_text("internal\n", encoding="utf-8")
             self.assertNotIn(".factory", _git(res.worktree_path, "status", "--porcelain"))
 
-            # Reusing existing worktree reports created_by_factory=False
+            # Clean untracked setup artifacts before testing valid clean-worktree reuse
+            (res.worktree_path / "setup.ok").unlink()
+            (res.worktree_path / ".synced_skills_marker").unlink()
+
+            # Reusing existing clean feature-branch worktree reports created_by_factory=False
             reused = prepare_worktree(
                 repo,
                 "run-001",
@@ -270,6 +278,25 @@ class TestGitOps(unittest.TestCase):
                 ),
                 [],
             )
+
+            # Default RepoConfig forbidden_path_globs blocks root and nested .pem/.key files
+            default_globs = RepoConfig(name="demo", root=str(repo)).forbidden_path_globs
+            self.assertIn("**/*.pem", default_globs)
+            self.assertIn("**/*.key", default_globs)
+            (wt / "server.pem").write_text("FAKE-CERT\n", encoding="utf-8")
+            (wt / "certs").mkdir(exist_ok=True)
+            (wt / "certs" / "private.key").write_text("FAKE-KEY\n", encoding="utf-8")
+            v_keys = scan_redlines(
+                wt,
+                "main",
+                ratchet_paths=ratchet_paths,
+                forbidden_globs=default_globs,
+            )
+            key_hits = [p for v in v_keys if v.kind == "forbidden_path" for p in v.paths]
+            self.assertIn("server.pem", key_hits)
+            self.assertIn("certs/private.key", key_hits)
+            (wt / "server.pem").unlink()
+            (wt / "certs" / "private.key").unlink()
 
             # Untracked .env.local triggers forbidden_path
             (wt / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
@@ -483,6 +510,123 @@ class TestGitOps(unittest.TestCase):
 
             self.assertEqual(len(created_dirs), 1)
             self.assertFalse(created_dirs[0].exists())
+
+    def test_prepare_existing_worktree_rejects_detached_base_and_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+
+            # 1. Reject base branch (both 'main' and 'origin/main')
+            with self.assertRaises(GitError) as ctx_base:
+                prepare_worktree(repo, "run-e1", "feat", "main", existing_worktree=repo)
+            self.assertIn("base branch", str(ctx_base.exception).lower())
+
+            with self.assertRaises(GitError) as ctx_origin_base:
+                prepare_worktree(repo, "run-e1b", "feat", "origin/main", existing_worktree=repo)
+            self.assertIn("base branch", str(ctx_origin_base.exception).lower())
+
+            # 2. Reject dirty feature worktree
+            ws = prepare_worktree(repo, "run-e2", "clean-feat", "main")
+            wt = ws.worktree_path
+            (wt / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+            with self.assertRaises(GitError) as ctx_dirty:
+                prepare_worktree(repo, "run-e2", "clean-feat", "main", existing_worktree=wt)
+            self.assertIn("uncommitted", str(ctx_dirty.exception).lower())
+            (wt / "dirty.txt").unlink()
+
+            # 3. Reject detached HEAD
+            head_sha = current_head_sha(wt)
+            _git(wt, "checkout", "--detach", head_sha)
+            with self.assertRaises(GitError) as ctx_detached:
+                prepare_worktree(repo, "run-e3", "clean-feat", "main", existing_worktree=wt)
+            self.assertIn("detached", str(ctx_detached.exception).lower())
+
+            cleanup_worktree(repo, wt, created_by_factory=True)
+
+    def test_delete_merged_branch_removes_remote_and_local_best_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            origin, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-del", "to-delete", "main")
+            wt = ws.worktree_path
+            (wt / "note.txt").write_text("hi\n", encoding="utf-8")
+            soft_reset_single_commit(wt, "main", "feat: add note")
+            push_branch(wt, ws.branch)
+            cleanup_worktree(repo, wt, created_by_factory=True)
+
+            # Confirm branch exists on remote and locally before deletion
+            self.assertTrue(_git(origin, "branch", "--list", ws.branch))
+            self.assertTrue(_git(repo, "branch", "--list", ws.branch))
+
+            delete_merged_branch(repo, ws.branch)
+            self.assertEqual(_git(origin, "branch", "--list", ws.branch), "")
+            self.assertEqual(_git(repo, "branch", "--list", ws.branch), "")
+
+            # Idempotent best-effort call when already deleted
+            delete_merged_branch(repo, ws.branch)
+
+    def test_run_git_bytes_timeout_and_check_git_credential_for_host(self) -> None:
+        with (
+            mock.patch(
+                "factory.git_ops.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["git", "status"], timeout=5),
+            ),
+            self.assertRaises(GitError) as ctx_to,
+        ):
+            _run_git_bytes(None, ["status"], timeout_sec=5)
+        self.assertIn("timed out", str(ctx_to.exception))
+
+        # Credential probe: success
+        with mock.patch(
+            "factory.git_ops.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=["git", "credential", "fill"],
+                returncode=0,
+                stdout=b"protocol=https\nhost=gist.github.com\nusername=alice\npassword=gho_secret\n",
+                stderr=b"",
+            ),
+        ) as mock_run:
+            ok, msg = check_git_credential_for_host("gist.github.com")
+            self.assertTrue(ok, msg)
+            self.assertEqual(mock_run.call_args.kwargs["input"], b"protocol=https\nhost=gist.github.com\n\n")
+            self.assertEqual(mock_run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+        # Credential probe: missing password -> False
+        with mock.patch(
+            "factory.git_ops.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=["git", "credential", "fill"],
+                returncode=0,
+                stdout=b"protocol=https\nhost=gist.github.com\nusername=alice\n",
+                stderr=b"",
+            ),
+        ):
+            ok, msg = check_git_credential_for_host("gist.github.com")
+            self.assertFalse(ok)
+            self.assertIn("gh auth setup-git", msg)
+
+        # Credential probe: non-zero rc -> False
+        with mock.patch(
+            "factory.git_ops.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=["git", "credential", "fill"],
+                returncode=128,
+                stdout=b"",
+                stderr=b"terminal prompts disabled",
+            ),
+        ):
+            ok, msg = check_git_credential_for_host("gist.github.com")
+            self.assertFalse(ok)
+            self.assertIn("gh auth setup-git", msg)
+
+        # Credential probe: timeout -> False
+        with mock.patch(
+            "factory.git_ops.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["git", "credential", "fill"], timeout=10),
+        ):
+            ok, msg = check_git_credential_for_host("gist.github.com")
+            self.assertFalse(ok)
+            self.assertIn("timed out", msg)
 
 
 if __name__ == "__main__":

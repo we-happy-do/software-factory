@@ -12,9 +12,9 @@ _DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
     "implementing": ["subagent-driven-development", "test-driven-development"],
     "verifying_audit": ["verification-before-completion"],
     "verifying_visual": ["verification-before-completion"],
-    "reviewing": ["csr::swarm-review"],
+    "reviewing": ["csr-swarm-review"],
     "resolving": [
-        "csr::pr-comment-resolver",
+        "csr-pr-comment-resolver",
         "receiving-code-review",
         "test-driven-development",
     ],
@@ -47,12 +47,12 @@ def _resolve_stage_skills(
     if stage == State.REVIEWING and intake.overrides.csr_review_skill:
         override = intake.overrides.csr_review_skill.strip()
         if override:
-            non_csr = [s for s in skills if not s.startswith("csr::")]
+            non_csr = [s for s in skills if not s.startswith(("csr::", "csr-"))]
             skills = [override, *non_csr]
     elif stage == State.RESOLVING and intake.overrides.csr_resolve_skill:
         override = intake.overrides.csr_resolve_skill.strip()
         if override:
-            non_csr = [s for s in skills if not s.startswith("csr::")]
+            non_csr = [s for s in skills if not s.startswith(("csr::", "csr-"))]
             skills = [override, *non_csr]
     return skills
 

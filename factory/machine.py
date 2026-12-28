@@ -282,7 +282,7 @@ def on_review_done(
         # Passing review NEVER checks or increments review_rounds (post-CI/rebase re-review safe).
         nxt = _transition(state, State.CI_WAITING, "review_passed", score=outcome.score)
         nxt.head_sha = nxt.last_review_head_sha = sha
-        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary = fps, True, None
+        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary, nxt.csr_post_push_resolve = fps, True, None, None
         return nxt
 
     if state.last_review_head_sha is not None and sha == state.last_review_head_sha and fps and fps == state.last_review_blocking_fps:
@@ -415,7 +415,7 @@ def on_merge_behind_rebased(
         failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths,
     )
     if nxt.state == State.REVERIFYING:
-        nxt.reverify_origin, nxt.last_error_summary = ReverifyOrigin.MERGING_REBASE, None
+        nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
         if head_sha is not None:
             nxt.head_sha = head_sha
     return nxt

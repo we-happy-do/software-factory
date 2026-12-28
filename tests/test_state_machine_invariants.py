@@ -60,9 +60,9 @@ def _make_repo_cfg(**budget_overrides: int) -> RepoConfig:
             "implementing": ["subagent-driven-development", "test-driven-development"],
             "verifying_audit": ["verification-before-completion"],
             "verifying_visual": ["verification-before-completion"],
-            "reviewing": ["csr::swarm-review"],
+            "reviewing": ["csr-swarm-review"],
             "resolving": [
-                "csr::pr-comment-resolver",
+                "csr-pr-comment-resolver",
                 "receiving-code-review",
                 "test-driven-development",
             ],
@@ -960,12 +960,23 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertIn("tier_a", audit_a)
         self.assertNotEqual(audit_b, audit_a)
 
-        # Verify intake skill override applies to REVIEWING / RESOLVING
+        # Verify default CSR skill names are csr-swarm-review / csr-pr-comment-resolver
+        default_rev = render_stage_brief(
+            stage=State.REVIEWING,
+            substep=None,
+            intake=_make_intake(frozen=True),
+            state=_make_state_in_reviewing(),
+            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
+            result_path="/tmp/run/results/review-default.json",
+        )
+        self.assertIn("csr-swarm-review", default_rev)
+
+        # Verify intake skill override replaces csr-* (and csr::*) cleanly without duplicates
         override_intake = _make_intake(
             frozen=True,
             overrides=IntakeOverrides(
-                csr_review_skill="csr::custom-review",
-                csr_resolve_skill="csr::auto-resolver",
+                csr_review_skill="csr-custom-review",
+                csr_resolve_skill="csr-auto-resolver",
             ),
         )
         rev_brief = render_stage_brief(
@@ -976,7 +987,8 @@ class TestStateMachineInvariants(unittest.TestCase):
             repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
             result_path="/tmp/run/results/review.json",
         )
-        self.assertIn("csr::custom-review", rev_brief)
+        self.assertIn("csr-custom-review", rev_brief)
+        self.assertNotIn("csr-swarm-review", rev_brief)
 
         res_brief = render_stage_brief(
             stage=State.RESOLVING,
@@ -986,8 +998,24 @@ class TestStateMachineInvariants(unittest.TestCase):
             repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
             result_path="/tmp/run/results/resolve.json",
         )
-        self.assertIn("csr::auto-resolver", res_brief)
+        self.assertIn("csr-auto-resolver", res_brief)
+        self.assertNotIn("csr-pr-comment-resolver", res_brief)
         self.assertIn("receiving-code-review", res_brief)
+
+        # Legacy csr::* skill in repo_cfg is also cleanly replaced by override
+        legacy_cfg = _make_repo_cfg(brief_max_bytes=12000)
+        legacy_cfg.stage_skills["reviewing"] = ["csr::swarm-review"]
+        legacy_cfg.stage_skills["resolving"] = ["csr::pr-comment-resolver", "receiving-code-review"]
+        legacy_rev = render_stage_brief(
+            stage=State.REVIEWING,
+            substep=None,
+            intake=override_intake,
+            state=_make_state_in_reviewing(),
+            repo_cfg=legacy_cfg,
+            result_path="/tmp/run/results/review-legacy.json",
+        )
+        self.assertIn("csr-custom-review", legacy_rev)
+        self.assertNotIn("csr::swarm-review", legacy_rev)
 
     def test_validate_commit_message(self) -> None:
         self.assertEqual(
@@ -1307,6 +1335,37 @@ class TestStateMachineInvariants(unittest.TestCase):
                 },
                 expected_head_sha="sha123",
             )
+
+    def test_review_pass_and_merge_rebase_clear_csr_post_push_resolve_and_approval(self) -> None:
+        cfg = _make_repo_cfg()
+        st = _make_state_in_reviewing()
+        st.csr_post_push_resolve = {"comments": "c.json", "decisions": "d.json", "resolutions": "r.json"}
+        passed = on_review_done(
+            st,
+            CSRReviewOutcome(head_sha=st.head_sha or "", merge_allowed=True, score=5),
+            cfg,
+        )
+        self.assertEqual(passed.state, State.CI_WAITING)
+        self.assertIsNone(passed.csr_post_push_resolve)
+        self.assertTrue(passed.last_review_merge_allowed)
+
+        merging = on_ci_result(
+            passed,
+            ci_status=CIStatus(head_sha=passed.head_sha or "", state="SUCCESS"),
+            repo_cfg=cfg,
+        )
+        merging.csr_post_push_resolve = {"stale": True}
+        rebased = on_merge_behind_rebased(
+            merging,
+            repo_cfg=cfg,
+            head_sha="b" * 40,
+            tree_fp="tree-rebased",
+            conflict=False,
+        )
+        self.assertEqual(rebased.state, State.REVERIFYING)
+        self.assertEqual(rebased.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+        self.assertFalse(rebased.last_review_merge_allowed)
+        self.assertIsNone(rebased.csr_post_push_resolve)
 
 
 if __name__ == "__main__":

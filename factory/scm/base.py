@@ -58,6 +58,7 @@ class SCMAdapter(Protocol):
         pr_number: int,
         method: str,
         delete_branch: bool,
+        expected_head_sha: str | None = None,
     ) -> str:
-        """Merge pr_number using method and return the merge commit SHA."""
+        """Merge pr_number using method (optionally guarded by expected_head_sha) and return merge SHA."""
         ...

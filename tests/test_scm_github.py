@@ -152,6 +152,7 @@ class TestGitHubAdapter(unittest.TestCase):
             self.assertEqual(snap.mergeable, "MERGEABLE")
 
         merge_sha = "b" * 40
+        expected_sha = "a" * 40
         with patch(
             "factory.scm.github.subprocess.run",
             side_effect=[
@@ -159,10 +160,17 @@ class TestGitHubAdapter(unittest.TestCase):
                 _completed(stdout=json.dumps({"mergeCommit": {"oid": merge_sha}})),
             ],
         ) as mock_run:
-            sha = adapter.merge_pr(repo_root, 7, "squash", delete_branch=True)
+            sha = adapter.merge_pr(
+                repo_root, 7, "squash", delete_branch=True, expected_head_sha=expected_sha
+            )
             self.assertEqual(sha, merge_sha)
             cmds = [call.args[0] for call in mock_run.call_args_list]
-            self.assertEqual(cmds[0], ["gh", "pr", "merge", "7", "--squash", "--delete-branch"])
+            # Must NOT pass --delete-branch (breaks in linked worktrees); MUST pass --match-head-commit
+            self.assertEqual(
+                cmds[0],
+                ["gh", "pr", "merge", "7", "--squash", "--match-head-commit", expected_sha],
+            )
+            self.assertNotIn("--delete-branch", cmds[0])
             self.assertEqual(cmds[1], ["gh", "pr", "view", "7", "--json", "mergeCommit"])
 
         with patch(
@@ -174,6 +182,36 @@ class TestGitHubAdapter(unittest.TestCase):
         ) as mock_run:
             adapter.merge_pr(repo_root, 7, "rebase", delete_branch=False)
             self.assertEqual(mock_run.call_args_list[0].args[0], ["gh", "pr", "merge", "7", "--rebase"])
+
+        # Non-zero exit from gh pr merge when PR is already MERGED avoids false escalation
+        merged_snap = _pr_payload(number=7, state="MERGED")
+        with patch(
+            "factory.scm.github.subprocess.run",
+            side_effect=[
+                _completed(stderr="local branch deletion failed in worktree", returncode=1),
+                _completed(stdout=json.dumps(merged_snap)),
+                _completed(stdout=json.dumps({"mergeCommit": {"oid": merge_sha}})),
+            ],
+        ):
+            self.assertEqual(
+                adapter.merge_pr(repo_root, 7, "squash", delete_branch=True, expected_head_sha=expected_sha),
+                merge_sha,
+            )
+
+        # Non-zero exit when PR is still OPEN still raises PR_MERGE_FAILED
+        open_snap = _pr_payload(number=7, state="OPEN")
+        with (
+            patch(
+                "factory.scm.github.subprocess.run",
+                side_effect=[
+                    _completed(stderr="Head branch was modified", returncode=1),
+                    _completed(stdout=json.dumps(open_snap)),
+                ],
+            ),
+            self.assertRaises(SCMError) as ctx_open_fail,
+        ):
+            adapter.merge_pr(repo_root, 7, "squash", delete_branch=True, expected_head_sha=expected_sha)
+        self.assertEqual(ctx_open_fail.exception.code, "PR_MERGE_FAILED")
 
         with self.assertRaises(SCMError) as ctx_bad:
             adapter.merge_pr(repo_root, 7, "fast-forward", delete_branch=True)
@@ -462,16 +500,68 @@ class TestGitHubAdapter(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("gist", msg.lower())
 
-        with patch(
-            "factory.scm.github.subprocess.run",
-            side_effect=[
-                _completed(stdout=auth_ok_with_gist),
-                _completed(stdout="alice\n"),
-            ],
+        with (
+            patch(
+                "factory.scm.github.subprocess.run",
+                side_effect=[
+                    _completed(stdout=auth_ok_with_gist),
+                    _completed(stdout="alice\n"),
+                ],
+            ),
+            patch(
+                "factory.scm.github.check_git_credential_for_host",
+                return_value=(True, "git credential ready for gist.github.com"),
+            ) as mock_cred,
         ):
             ok, msg = adapter.check_auth_health(require_gist_push=True)
             self.assertTrue(ok)
             self.assertIn("alice", msg)
+            mock_cred.assert_called_once_with("gist.github.com")
+
+        # Multi-account: inactive account has 'gist', active account lacks 'gist' -> MUST fail
+        multi_acct_active_no_gist = (
+            "github.com\n"
+            "  ✓ Logged in to github.com account work-acct (keyring)\n"
+            "  - Active account: false\n"
+            "  - Token scopes: 'gist', 'read:org', 'repo'\n\n"
+            "  ✓ Logged in to github.com account personal-acct (keyring)\n"
+            "  - Active account: true\n"
+            "  - Token scopes: 'read:org', 'repo'\n"
+        )
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=multi_acct_active_no_gist),
+        ):
+            ok, msg = adapter.check_auth_health(require_gist_push=True)
+            self.assertFalse(ok)
+            self.assertIn("gist", msg.lower())
+
+        # Multi-account: active account has 'gist', but git credential probe fails -> MUST fail
+        multi_acct_active_with_gist = (
+            "github.com\n"
+            "  ✓ Logged in to github.com account work-acct (keyring)\n"
+            "  - Active account: false\n"
+            "  - Token scopes: 'read:org', 'repo'\n\n"
+            "  ✓ Logged in to github.com account personal-acct (keyring)\n"
+            "  - Active account: true\n"
+            "  - Token scopes: 'gist', 'read:org', 'repo'\n"
+        )
+        with (
+            patch(
+                "factory.scm.github.subprocess.run",
+                side_effect=[
+                    _completed(stdout=multi_acct_active_with_gist),
+                    _completed(stdout="personal-acct\n"),
+                ],
+            ),
+            patch(
+                "factory.scm.github.check_git_credential_for_host",
+                return_value=(False, "git credential fill failed for gist.github.com; run `gh auth setup-git`"),
+            ),
+        ):
+            ok, msg = adapter.check_auth_health(require_gist_push=True)
+            self.assertFalse(ok)
+            self.assertIn("gh auth setup-git", msg)
 
         with patch(
             "factory.scm.github.subprocess.run",
@@ -506,7 +596,14 @@ class TestGitHubAdapter(unittest.TestCase):
             ) -> tuple[str, list[UploadedAsset]]:
                 return "g1", []
 
-            def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool) -> str:
+            def merge_pr(
+                self,
+                repo_root: Path,
+                pr_number: int,
+                method: str,
+                delete_branch: bool,
+                expected_head_sha: str | None = None,
+            ) -> str:
                 return "e" * 40
 
         register_scm_adapter("stub_scm", lambda **_: _StubSCM())

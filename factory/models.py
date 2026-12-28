@@ -252,7 +252,7 @@ class RepoConfig(SerializableModel):
     budgets: BudgetsConfig = field(default_factory=BudgetsConfig)
     ratchet_paths: list[str] = field(default_factory=lambda: ["tests/arch/ratchet-baseline.json"])
     forbidden_path_globs: list[str] = field(
-        default_factory=lambda: [".env", ".env.*", "**/.env*", "**/.config.json"]
+        default_factory=lambda: [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     )
     desktop_notify: bool = True
 

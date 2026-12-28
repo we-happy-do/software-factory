@@ -42,7 +42,7 @@ class WorkspaceResult:
 
 
 def _run_git_bytes(
-    cwd: Path | None, args: Sequence[str], *, check: bool = True
+    cwd: Path | None, args: Sequence[str], *, check: bool = True, timeout_sec: int = 120
 ) -> subprocess.CompletedProcess[bytes]:
     cmd = ["git", "-c", "core.quotepath=false"]
     if cwd is not None:
@@ -50,7 +50,10 @@ def _run_git_bytes(
     cmd.extend(args)
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
-    proc = subprocess.run(cmd, capture_output=True, env=env, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(f"git {' '.join(args)} timed out after {timeout_sec}s") from exc
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise GitError(f"git {' '.join(args)} failed (rc={proc.returncode}): {detail}")
@@ -111,15 +114,9 @@ def _is_forbidden_path(rel_path: str, forbidden_globs: Sequence[str]) -> bool:
     safe_tpl, base = _is_safe_env_template(parts[-1]), parts[-1]
     for raw_pat in forbidden_globs:
         pat = raw_pat.replace("\\", "/").strip()
-        if not pat:
+        if not pat or (safe_tpl and ".env" in pat.lower() and any(c in pat for c in _WILDCARDS)):
             continue
-        if safe_tpl and ".env" in pat.lower() and any(c in pat for c in _WILDCARDS):
-            continue
-        if _fnmatch_ci(norm, pat):
-            return True
-        if pat.startswith("**/") and (_fnmatch_ci(norm, pat[3:]) or _fnmatch_ci(base, pat[3:])):
-            return True
-        if "/" not in pat and any(_fnmatch_ci(seg, pat) for seg in parts):
+        if _fnmatch_ci(norm, pat) or (pat.startswith("**/") and (_fnmatch_ci(norm, pat[3:]) or _fnmatch_ci(base, pat[3:]))) or ("/" not in pat and any(_fnmatch_ci(seg, pat) for seg in parts)):
             return True
     return False
 
@@ -130,12 +127,7 @@ def _matches_ratchet_path(rel_path: str, ratchet_paths: Sequence[str]) -> bool:
         return False
     for raw in ratchet_paths:
         target = _normalize_rel_path(raw)
-        if not target:
-            continue
-        if any(c in target for c in _WILDCARDS):
-            if fnmatch.fnmatchcase(norm, target):
-                return True
-        elif norm == target:
+        if target and (fnmatch.fnmatchcase(norm, target) if any(c in target for c in _WILDCARDS) else norm == target):
             return True
     return False
 
@@ -201,7 +193,14 @@ def prepare_worktree(
         if not wt.is_dir() or _run_git_text(wt, ["rev-parse", "--is-inside-work-tree"]) != "true":
             raise GitError(f"Path is not a valid git worktree: {wt}")
         cur = _run_git_text(wt, ["rev-parse", "--abbrev-ref", "HEAD"])
-        branch, created_by_factory = (cur if cur and cur != "HEAD" else branch_name), False
+        if not cur or cur == "HEAD":
+            raise GitError(f"Existing worktree is in detached HEAD state: {wt}")
+        norm_base = base_branch.strip().removeprefix("origin/")
+        if cur in {base_branch.strip(), norm_base}:
+            raise GitError(f"Existing worktree must not be on base branch {cur!r}: {wt}")
+        if _run_git_text(wt, ["status", "--porcelain"]):
+            raise GitError(f"Existing worktree has uncommitted changes: {wt}")
+        branch, created_by_factory = cur, False
     else:
         if _run_git_bytes(resolved_root, ["remote", "get-url", "origin"], check=False).returncode == 0:
             _run_git_bytes(resolved_root, ["fetch", "origin", base_branch], check=False)
@@ -235,8 +234,7 @@ def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory
     """Remove a factory-created worktree; never deletes user/Paseo-owned worktrees."""
     if not created_by_factory:
         return
-    resolved_root = Path(repo_root).expanduser().resolve()
-    resolved_wt = Path(worktree_path).expanduser().resolve()
+    resolved_root, resolved_wt = Path(repo_root).expanduser().resolve(), Path(worktree_path).expanduser().resolve()
     if resolved_wt == resolved_root:
         raise GitError("Refusing to remove main repository root as a worktree")
     if resolved_wt.exists():
@@ -245,6 +243,44 @@ def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory
             detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
             raise GitError(f"Failed to remove worktree {resolved_wt}: {detail}")
     _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
+
+
+def delete_merged_branch(repo_root: Path, branch: str) -> None:
+    """Best-effort delete remote and local branch after PR merge and worktree cleanup."""
+    root, clean_branch = Path(repo_root).expanduser().resolve(), branch.strip()
+    if not clean_branch:
+        return
+    with contextlib.suppress(GitError):
+        if _run_git_bytes(root, ["remote", "get-url", "origin"], check=False).returncode == 0:
+            _run_git_bytes(root, ["push", "origin", "--delete", clean_branch], check=False, timeout_sec=30)
+    with contextlib.suppress(GitError):
+        _run_git_bytes(root, ["branch", "-D", clean_branch], check=False, timeout_sec=30)
+
+
+def check_git_credential_for_host(host: str, *, timeout_sec: int = 10) -> tuple[bool, str]:
+    """Probe non-interactive `git credential fill` for HTTPS push readiness on `host`."""
+    clean_host = host.strip()
+    if not clean_host:
+        return False, "host must be non-empty"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "credential", "fill"],
+            input=f"protocol=https\nhost={clean_host}\n\n".encode(),
+            capture_output=True, env=env, check=False, timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"git credential fill timed out for {clean_host} after {timeout_sec}s"
+    except OSError as exc:
+        return False, f"git credential fill failed for {clean_host}: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip() or f"rc={proc.returncode}"
+        return False, f"git credential fill failed for {clean_host} ({detail}); run `gh auth setup-git`"
+    kv = {k.strip(): v.strip() for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if "=" in ln for k, _, v in [ln.partition("=")]}
+    if not kv.get("password"):
+        return False, f"No git credential password resolved for {clean_host}; run `gh auth setup-git`"
+    return True, f"git credential ready for {clean_host}"
 
 
 def current_head_sha(worktree: Path) -> str:
@@ -421,9 +457,7 @@ def push_files_to_gist_repo(gist_clone_url: str, files: list[Path], commit_messa
     url, msg = gist_clone_url.strip(), commit_message.strip()
     if not url or not msg or not files:
         raise GitError("gist_clone_url, files, and commit_message must be non-empty")
-
-    resolved_files: list[Path] = []
-    seen_names: set[str] = set()
+    resolved_files, seen_names = [], set()
     for item in files:
         src = Path(item).expanduser().resolve()
         if not src.is_file():
@@ -432,7 +466,6 @@ def push_files_to_gist_repo(gist_clone_url: str, files: list[Path], commit_messa
             raise GitError(f"Duplicate filename in Gist upload batch: {src.name!r}")
         seen_names.add(src.name)
         resolved_files.append(src)
-
     tmp_dir = Path(tempfile.mkdtemp(prefix="factory-gist-"))
     try:
         repo_dir = tmp_dir / "repo"

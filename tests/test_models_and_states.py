@@ -109,7 +109,14 @@ class _DummySCM:
             [UploadedAsset(filename=p.name, raw_url=f"https://gist.example/{p.name}") for p in png_paths],
         )
 
-    def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool) -> str:
+    def merge_pr(
+        self,
+        repo_root: Path,
+        pr_number: int,
+        method: str,
+        delete_branch: bool,
+        expected_head_sha: str | None = None,
+    ) -> str:
         return "merged-sha-123"
 
 

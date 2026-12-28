@@ -866,6 +866,49 @@ class TestFactoryCLIE2E(unittest.TestCase):
                         f"Subcommand {subcmd!r} requires one of {sorted(grp_flags)} in {skill_doc.relative_to(root)}",
                     )
 
+    def test_cli_handles_unicode_decode_and_os_errors_as_compact_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-io-err-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "demo-repo")
+
+            # 1. Invalid UTF-8 design file on freeze emits structured JSON (no traceback)
+            bad_design = tmp_path / "bad-design.md"
+            bad_design.write_bytes(b"\xff\xfe\x00invalid-utf8")
+            rc_init, out_init, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Bad UTF-8 test"]
+            )
+            self.assertEqual(rc_init, 0, out_init)
+            run_dir = Path(str(out_init["run_dir"]))
+
+            rc_frz, out_frz, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--design-file", str(bad_design)]
+            )
+            self.assertNotEqual(rc_frz, 0)
+            self.assertFalse(out_frz["ok"])
+            self.assertEqual(out_frz["error_code"], "UNICODEDECODEERROR")
+
+            # 2. Invalid UTF-8 config file on doctor reports config ok=False cleanly
+            bad_cfg = tmp_path / "bad-repos.json"
+            bad_cfg.write_bytes(b"\xff\xfe\x00not-utf8")
+            with (
+                mock.patch("factory.cli.create_scm_adapter", return_value=_HealthySCMStub()),
+                mock.patch("factory.cli.create_runner", return_value=_HealthRunnerStub()),
+            ):
+                rc_doc, out_doc, _ = _invoke_cli(["doctor", "--config", str(bad_cfg)])
+            self.assertEqual(rc_doc, 1)
+            self.assertFalse(out_doc["ok"])
+            checks = out_doc["checks"]
+            assert isinstance(checks, list)
+            checks_by_name = {c["name"]: c for c in checks}
+            self.assertFalse(checks_by_name["config"]["ok"])
+
+            # 3. OSError during CLI handler emits structured JSON (no traceback)
+            with mock.patch("factory.cli._cmd_status", side_effect=PermissionError("denied")):
+                rc_os, out_os, _ = _invoke_cli(["status", "--run", str(run_dir)])
+            self.assertEqual(rc_os, 1)
+            self.assertFalse(out_os["ok"])
+            self.assertEqual(out_os["error_code"], "PERMISSIONERROR")
+
 
 if __name__ == "__main__":
     unittest.main()
