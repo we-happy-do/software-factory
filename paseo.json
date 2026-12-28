@@ -1,0 +1,7 @@
+{
+  "worktree": {
+    "setup": [
+      "[ -x \"$HOME/code/home_repo/scripts/sync-repo-skills.sh\" ] && \"$HOME/code/home_repo/scripts/sync-repo-skills.sh\" --repo \"${PASEO_WORKTREE_PATH:-$PWD}\" || true"
+    ]
+  }
+}

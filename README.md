@@ -1,0 +1,56 @@
+# software-factory
+
+跨仓自主化后台软件工厂编排内核（零外部运行时依赖，Python 3.10+ 标准库）。
+
+## 定位与核心架构
+
+`software-factory` 将“前台对话冻结设计”与“后台确定性多阶段交付”彻底解耦：
+
+- **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
+- **后台顶层编排**：按 15 个活跃态 + 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
+- **工程防线闭环**：内置工作区依赖引导、单逻辑提交（`soft-reset`）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
+
+核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
+
+## 快速开始
+
+### 环境要求
+
+- Python 3.10+（零第三方运行时依赖）
+- `git`、`gh` CLI（GitHub 适配与 Gist 证据推送）、`paseo` CLI（顶层 Agent 运行器）
+- 可选：`ruff`（本地与 CI 静态 lint）
+
+### 初始化配置与本地 Hooks
+
+```bash
+# 1. 复制默认多仓配置模板到用户配置目录（按需调整本机路径与 provider）
+mkdir -p ~/.config/software-factory
+cp config/repos.example.json ~/.config/software-factory/repos.json
+
+# 2. 安装仓库受管 Git 双钩子（pre-commit + pre-push）
+python3 scripts/install_hooks.py
+```
+
+### 标准调用入口
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
+```
+
+## 开发与验证命令
+
+```bash
+# 秒级内循环（语法 + 可选 ruff + 架构守卫 ARCH-001..009 + 脚本门禁 + Wiki 健康 + 全量单测）
+python3 scripts/check.py
+
+# 全量验收并写入 verify-pass-tree 推送印章（须在干净工作区执行）
+python3 scripts/verify.py
+
+# 同步 / 校验扁平 LLM Wiki 目录索引
+python3 scripts/wiki_index.py --write
+python3 scripts/wiki_index.py --check
+
+# 文档零残留与 PR Commit 卫生门禁
+python3 scripts/check_pr_docs.py
+python3 scripts/check_pr_commits.py
+```

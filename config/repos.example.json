@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "defaults": {
+    "base_branch": "main",
+    "merge_method": "squash",
+    "delete_branch_on_merge": true,
+    "runner": {
+      "type": "paseo",
+      "default_provider": "better-paseo-antigravity",
+      "default_model": null,
+      "provider_modes": {
+        "better-paseo-antigravity": "Full access",
+        "codex": "Full Access"
+      },
+      "stage_overrides": {
+        "planning": {},
+        "implementing": {},
+        "verifying_audit": {},
+        "verifying_visual": {},
+        "reviewing": {},
+        "resolving": {},
+        "local_fixing": {},
+        "ci_fixing": {}
+      },
+      "stage_timeout_sec": 1800,
+      "archive_agent_on_done": false
+    },
+    "stage_skills": {
+      "planning": ["writing-plans"],
+      "implementing": ["subagent-driven-development", "test-driven-development"],
+      "verifying_audit": ["verification-before-completion"],
+      "verifying_visual": ["verification-before-completion"],
+      "reviewing": ["csr::swarm-review"],
+      "resolving": ["csr::pr-comment-resolver", "receiving-code-review", "test-driven-development"],
+      "local_fixing": ["systematic-debugging", "verification-before-completion"],
+      "ci_fixing": ["systematic-debugging", "verification-before-completion"]
+    },
+    "csr": {
+      "home": "~/code/code-swarm-review",
+      "max_review_rounds": 3
+    },
+    "budgets": {
+      "max_dev_fix_rounds": 2,
+      "max_local_fix_rounds": 2,
+      "max_ci_fix_rounds": 2,
+      "max_rebase_rounds": 2,
+      "ci_poll_interval_sec": 20,
+      "ci_timeout_sec": 900,
+      "brief_max_bytes": 12000
+    },
+    "redlines": {
+      "ratchet_paths": ["tests/arch/ratchet-baseline.json"],
+      "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json"]
+    },
+    "notifications": {
+      "desktop_notify": true
+    }
+  },
+  "repos": {
+    "traceboard": {
+      "root": "~/code/traceboard",
+      "workspace_setup": [
+        ["bash", "-lc", "fnm exec --using=24 -- npm ci --prefer-offline"]
+      ],
+      "command_env_template_files": [".env.example"],
+      "commands": {
+        "check": ["bash", "-lc", "fnm exec --using=24 -- npm run check"],
+        "verify": ["bash", "-lc", "fnm exec --using=24 -- npm run verify"],
+        "wiki_index_check": ["bash", "-lc", "fnm exec --using=24 -- npm run wiki:index -- --check"],
+        "pr_docs_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-docs"],
+        "pr_commits_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-commits"],
+        "ui_evidence": ["bash", "-lc", "fnm exec --using=24 -- npm run verify:evidence -- --screenshots-only"]
+      },
+      "ui_evidence": {
+        "path_globs": ["src/ui/**", "src/components/ui/**", "src/app/**/*.tsx", "src/app/**/*.css", "**/*.css"],
+        "output_dir": "test-results/evidence",
+        "embed_in_pr_body": true,
+        "upload_strategy": "gist_git"
+      }
+    },
+    "winwin": {
+      "root": "~/code/winwin",
+      "workspace_setup": [
+        ["bash", "-lc", "npm --prefix web ci --prefer-offline"]
+      ],
+      "command_env_template_files": [],
+      "commands": {
+        "check": ["node", "scripts/check.mjs"],
+        "verify": ["node", "scripts/verify.mjs"],
+        "wiki_index_check": ["node", "scripts/wiki-index.mjs", "--check"],
+        "pr_docs_check": ["node", "scripts/check-pr-docs.mjs"],
+        "pr_commits_check": ["node", "scripts/check-pr-commits.mjs"],
+        "ui_evidence": null
+      },
+      "ui_evidence": null
+    },
+    "code-swarm-review": {
+      "root": "~/code/code-swarm-review",
+      "workspace_setup": [],
+      "command_env_template_files": [],
+      "commands": {
+        "check": ["python3", "scripts/check.py"],
+        "verify": ["python3", "scripts/verify.py"],
+        "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
+        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
+        "pr_commits_check": ["python3", "scripts/check_pr_commits.py"],
+        "ui_evidence": null
+      },
+      "ui_evidence": null
+    },
+    "software-factory": {
+      "root": "~/code/software-factory",
+      "workspace_setup": [],
+      "command_env_template_files": [],
+      "commands": {
+        "check": ["python3", "scripts/check.py"],
+        "verify": ["python3", "scripts/verify.py"],
+        "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
+        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
+        "pr_commits_check": ["python3", "scripts/check_pr_commits.py"],
+        "ui_evidence": null
+      },
+      "ui_evidence": null
+    }
+  }
+}

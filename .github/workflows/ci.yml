@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  architecture-and-skill-guards:
+    name: Architecture, Ruff & Skill Guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python3 -m pip install --disable-pip-version-check ruff
+
+      - name: Run Ruff lint
+        run: ruff check factory scripts tests
+
+      - name: Run Architecture & Script Gate Guards
+        run: |
+          python3 -W error -m unittest \
+            tests.arch.test_architecture_guards \
+            tests.test_scripts_gates -v
+
+  docs-and-wiki:
+    name: LLM Wiki & Zero-Residue Docs Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Wiki Index Sync
+        run: python3 scripts/wiki_index.py --check
+
+      - name: Check Docs & Zero Residue
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_DRAFT" = "true" ]; then
+            python3 scripts/check_pr_docs.py --base "origin/$BASE_REF" --head HEAD --allow-draft-rfc
+          else
+            python3 scripts/check_pr_docs.py --head HEAD
+          fi
+
+  pr-commits:
+    name: PR Commit Hygiene
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check PR Commit Hygiene
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA"
+          python3 scripts/check_pr_commits.py --base "origin/$BASE_REF" --head "$HEAD_SHA"
+
+  core-tests:
+    name: Full Verify & Evidence Artifact (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure git identity for temp-repo E2E tests
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@example.com"
+
+      - name: Run full verification and emit JSON evidence
+        run: python3 scripts/verify.py --skip-ruff --skip-docs-gate --json-out .factory/reports/verify-summary.json
+
+      - name: Upload verification summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-summary
+          path: .factory/reports/verify-summary.json
+          include-hidden-files: true
+          retention-days: 7
+
+  python-310-compat:
+    name: Python 3.10 Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Configure git identity for temp-repo E2E tests
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@example.com"
+
+      - name: Run full test suite on Python 3.10 floor
+        env:
+          LC_ALL: C
+          LANG: C
+        run: python3 -W error -m unittest discover -s tests -q

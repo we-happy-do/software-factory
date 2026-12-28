@@ -1,0 +1,53 @@
+# AGENTS.md
+
+## 沟通语言与项目定位
+
+- **沟通语言**：本仓库及运行本系统 Skill 的所有 AI 代理，在一切问答、对话交互、状态更新、设计讨论、代码审查总结/缺陷描述与最终回复中，**必须默认使用简体中文**，除非用户明确要求其他语言（CLI 标志、代码标识符、JSON 键名与协议枚举值保持原格式）。
+- **项目定位**：`software-factory` 是跨仓自主化后台软件工厂的确定性编排内核。基于**零外部运行时依赖的 Python 3.10+ 标准库核心（`factory/`）**，前台对话冻结设计后脱离至后台按阶段拉起全新顶层 `Paseo` Agent 会话，原生嵌入 Superpowers 与 `code-swarm-review`（CSR）技能体系，严格执行单逻辑提交、`verify-pass-tree` 印章、`gist_git` UI 证据与 6 项 fail-closed 终检合入。
+
+## L0–L4 五层架构分层地图
+
+`factory/` 遵循 **5 层单向 DAG（零循环依赖、无未登记孤儿模块）**，由 `tests/arch/test_architecture_guards.py`（`ARCH-001`–`ARCH-009`）强制守卫：
+
+- **`L0` 绝对叶子与契约**：`__init__.py`、`models.py`、`states.py`、`runner/base.py`、`scm/base.py`（仅允许 L0 内部单向依赖；物理纯化，严禁 `subprocess`/`socket`/`http`/`urllib` 网络调用/磁盘 IO/`os.environ` 修改）。
+- **`L1` 底层边界与基础设施**：`store.py`、`repo_registry.py`、`git_ops.py`、`cmd_runner.py`、`notify.py`（仅允许依赖 L0 + L1；负责原子 JSON/文件锁/exclude 管理、三层配置合并、Git 隔离/单提交/红线/印章、日志化子命令与可选桌面通知）。
+- **`L2` 纯核心引擎**：`machine.py`、`csr_bridge.py`、`context_pack.py`（仅允许依赖 L0 + L2；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/网络/磁盘写/`os.environ` 修改）。
+- **`L3` 外部平台适配层**：`runner/__init__.py`、`runner/paseo.py`、`scm/__init__.py`、`scm/github.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 调用严格隔离于 `factory/scm/github.py`，`paseo` CLI 调用严格隔离于 `factory/runner/paseo.py`）。
+- **`L4` 编排入口与 CLI**：`engine.py`、`engine_stages.py`、`cli.py`（允许依赖 L0–L4；协调后台状态机循环、阶段执行、崩溃恢复与紧凑 JSON CLI 输出）。
+
+## 核心工程原则与风险分级验证
+
+- **刚刚好原则（Less is More）**：只解决当下真实需求，不引入外部守护进程、数据库或第三方 Python 依赖；能靠确定性状态机和 AST 守卫锁死的规则绝不只靠自然语言约束。
+- **信任倒金字塔**：按确定性由高到低投入精力（确定性代码与架构守卫 > 静态检查与单元测试 > 自动化验证 > 自然语言规范）。
+
+| 风险档位 | 适用范围 | 必过验证 |
+| :--- | :--- | :--- |
+| **Tier A（常规小改动）** | 文案、纯文档、单点修复、局部单测补充 | `python3 scripts/check.py` + 受影响定点单测 |
+| **Tier B（高风险改动）** | `factory/**`、`scripts/**`、`config/**`、`tests/arch/**`、`tests/test_scripts_gates.py`、`.github/workflows/**`、`skills/*/SKILL.md` | 红灯测试 → 最小实现 → `python3 scripts/check.py` → 对抗/属性验证 → 全量 `python3 scripts/verify.py`（写入 `verify-pass-tree` 印章） |
+
+## 唯一标准命令入口
+
+- **秒级内循环**：`python3 scripts/check.py`（支持 `--guards-only` / `--tests-only` / `--skip-ruff`；执行 `py_compile`、可选 `ruff`、架构与脚本门禁守卫、`--wiki-only` 与全量 `unittest`）
+- **全量验收与印章**：`python3 scripts/verify.py`（支持 `--skip-ruff` / `--json-out <path>`；核查工作区干净与 `HEAD^{tree}` 不变、在 `LC_ALL=C LANG=C python3 -W error` 下运行全量测试与文档零残留检查，并写入 `verify-pass-tree` 印章）
+- **单文件测试速查**：`python3 -W error -m unittest tests.<module> -v`
+- **本地 Hooks 与 Wiki**：
+  - 安装双钩子：`python3 scripts/install_hooks.py`（配置 `core.hooksPath=scripts/git-hooks`）
+  - 更新/校验 Wiki 索引：`python3 scripts/wiki_index.py --write` / `python3 scripts/wiki_index.py --check`
+  - 文档零残留门禁：`python3 scripts/check_pr_docs.py`（纯方案分支显式传 `--allow-draft-rfc`）
+  - PR Commit 卫生检查：`python3 scripts/check_pr_commits.py`
+
+## 不可编码红线
+
+- **零外部运行时依赖**：`factory/` 与 `scripts/` 严禁引入 Python 3.10+ 标准库以外的任何第三方包（`ARCH-002`）。
+- **外部 CLI 严格隔离**：全库仅 `factory/scm/github.py` 允许调用 `gh`（`ARCH-004`），仅 `factory/runner/paseo.py` 允许调用 `paseo`（`ARCH-005`）。
+- **密钥与工作区红线**：严禁读取、打印或提交 `.env*`（仅放行显式非敏感模板如 `.env.example`）、`.config.json`、`CLAUDE.md`、`*.pem`/`*.key`、`.factory/`、`.worktrees/`（`ARCH-007`）。
+- **单逻辑提交与印章红线**：后台阶段 Agent 严禁自行 `git commit` 或 `git push`；统一由 `factory/git_ops.py` 执行 `soft-reset` 单逻辑提交、`verify-pass-tree` 印章核验与 `--force-with-lease` 推送。
+- **棘轮基线红线**：`tests/arch/ratchet-baseline.json` 零豁免起步（单文件上限 500 行、逃生舱上限 0），放宽任何守卫阈值前**必须先征得人工同意**。
+- **紧凑 CLI 输出**：所有 `factory.cli` 子命令 stdout 仅输出紧凑 JSON（`<= 30` 行），详细命令日志统一落盘至 `<run_dir>/logs/`。
+- **约定式提交**：type/scope 英文、摘要简洁清晰，每次提交保持单一逻辑变更；严禁提交 `wip`/`tmp`/`fixup!` 或过程自修提交。
+
+## 关键文档索引
+
+- `docs/wiki/index.md`：项目唯一常青知识库目录（架构分层守卫、验证与 CI 门禁）
+- `config/repos.example.json`：跨仓默认配置模板（可复制到 `~/.config/software-factory/repos.json`）
+- `README.md`：项目安装、配置与常用命令速览
