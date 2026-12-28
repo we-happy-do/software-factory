@@ -227,6 +227,43 @@ class TestGitHubAdapter(unittest.TestCase):
             ci = adapter.get_ci_status(repo_root, 12, head_sha)
             self.assertEqual(ci.state, "PENDING")
 
+        # Empty rollup with BLOCKED or UNKNOWN mergeStateStatus -> PENDING (not false SUCCESS)
+        for merge_state in ("BLOCKED", "UNKNOWN"):
+            with (
+                self.subTest(merge_state=merge_state),
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    return_value=_completed(
+                        stdout=json.dumps(
+                            {
+                                "headRefOid": head_sha,
+                                "statusCheckRollup": [],
+                                "mergeStateStatus": merge_state,
+                            }
+                        )
+                    ),
+                ) as mock_run,
+            ):
+                ci = adapter.get_ci_status(repo_root, 12, head_sha)
+                self.assertEqual(ci.state, "PENDING")
+                self.assertIn(merge_state, ci.summary)
+                self.assertEqual(
+                    mock_run.call_args.args[0],
+                    ["gh", "pr", "view", "12", "--json", "statusCheckRollup,headRefOid,mergeStateStatus"],
+                )
+
+        # Empty rollup with CLEAN or omitted mergeStateStatus -> SUCCESS
+        for payload in (
+            {"headRefOid": head_sha, "statusCheckRollup": [], "mergeStateStatus": "CLEAN"},
+            {"headRefOid": head_sha, "statusCheckRollup": []},
+        ):
+            with patch(
+                "factory.scm.github.subprocess.run",
+                return_value=_completed(stdout=json.dumps(payload)),
+            ):
+                ci = adapter.get_ci_status(repo_root, 12, head_sha)
+                self.assertEqual(ci.state, "SUCCESS")
+
         # Failure fetches failed run log tail and truncates to last 3 lines
         fail_rollup = {
             "headRefOid": head_sha,
@@ -357,6 +394,45 @@ class TestGitHubAdapter(unittest.TestCase):
                 adapter.upload_evidence([png], gist_id=None, description="UI evidence")
             self.assertEqual(ctx_fail.exception.code, "EVIDENCE_UPLOAD_FAILED")
             self.assertEqual(getattr(ctx_fail.exception, "gist_id", None), "deadbeef9999")
+
+            # 5. Timeout/SCMError in _resolve_login after gh gist create preserves created gist_id
+            with (
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    side_effect=[
+                        _completed(stdout="https://gist.github.com/cafebabe7777\n"),
+                        subprocess.TimeoutExpired(cmd=["gh", "api", "user"], timeout=30),
+                    ],
+                ),
+                self.assertRaises(SCMError) as ctx_login_timeout,
+            ):
+                adapter.upload_evidence([png], gist_id=None, description="UI evidence")
+            self.assertEqual(ctx_login_timeout.exception.code, "EVIDENCE_UPLOAD_FAILED")
+            self.assertEqual(getattr(ctx_login_timeout.exception, "gist_id", None), "cafebabe7777")
+
+            # 6. Missing file or duplicate basename fails fast BEFORE calling gh gist create
+            missing_png = Path(tmp) / "does-not-exist.png"
+            with (
+                patch("factory.scm.github.subprocess.run") as mock_gh_missing,
+                self.assertRaises(SCMError) as ctx_missing,
+            ):
+                adapter.upload_evidence([missing_png], gist_id=None, description="UI evidence")
+            self.assertEqual(ctx_missing.exception.code, "EVIDENCE_UPLOAD_FAILED")
+            self.assertIsNone(getattr(ctx_missing.exception, "gist_id", None))
+            mock_gh_missing.assert_not_called()
+
+            dup_dir = Path(tmp) / "sub"
+            dup_dir.mkdir()
+            dup_png = dup_dir / "shot.png"
+            dup_png.write_bytes(b"\x89PNG\r\n\x1a\nfake2")
+            with (
+                patch("factory.scm.github.subprocess.run") as mock_gh_dup,
+                self.assertRaises(SCMError) as ctx_dup,
+            ):
+                adapter.upload_evidence([png, dup_png], gist_id="existing999", description="UI")
+            self.assertEqual(ctx_dup.exception.code, "EVIDENCE_UPLOAD_FAILED")
+            self.assertEqual(getattr(ctx_dup.exception, "gist_id", None), "existing999")
+            mock_gh_dup.assert_not_called()
 
     def test_github_check_auth_health(self) -> None:
         adapter = GitHubAdapter()

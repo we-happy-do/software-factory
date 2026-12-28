@@ -264,6 +264,23 @@ class TestPaseoRunner(unittest.TestCase):
             self.assertTrue(ok)
             self.assertIn("running", msg)
 
+        # Remote daemon (--host) with localDaemon=stopped but connectedDaemon=reachable is healthy
+        remote_json = json.dumps(
+            {
+                "localDaemon": "stopped",
+                "connectedDaemon": "reachable",
+                "listen": "10.0.0.5:6767",
+                "providers": [{"provider": "codex", "available": True}],
+            }
+        )
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(stdout=remote_json),
+        ):
+            ok, msg = PaseoRunner(host="10.0.0.5:6767").check_daemon_health()
+            self.assertTrue(ok)
+            self.assertIn("reachable", msg)
+
         stopped_json = json.dumps({"localDaemon": "stopped", "connectedDaemon": "unreachable"})
         with patch(
             "factory.runner.paseo.subprocess.run",

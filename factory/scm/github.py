@@ -162,7 +162,12 @@ class GitHubAdapter:
             ) from exc
 
     def _resolve_login(self, *, gist_id: str | None = None) -> str:
-        proc = self._run_gh(["api", "user", "--jq", ".login"], timeout=30)
+        try:
+            proc = self._run_gh(["api", "user", "--jq", ".login"], timeout=30)
+        except SCMError as exc:
+            if gist_id:
+                raise EvidenceUploadError(str(exc), gist_id=gist_id) from exc
+            raise
         if proc.returncode != 0 or not proc.stdout.strip():
             detail = (proc.stderr or proc.stdout or "").strip() or "empty login"
             raise EvidenceUploadError(
@@ -274,7 +279,13 @@ class GitHubAdapter:
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
         """Inspect PR status checks and attach truncated failed Actions run logs."""
         proc = self._run_gh(
-            ["pr", "view", str(pr_number), "--json", "statusCheckRollup,headRefOid"],
+            [
+                "pr",
+                "view",
+                str(pr_number),
+                "--json",
+                "statusCheckRollup,headRefOid,mergeStateStatus",
+            ],
             cwd=repo_root,
         )
         self._require_ok(proc, action="pr view checks", code="CI_QUERY_FAILED")
@@ -322,6 +333,7 @@ class GitHubAdapter:
                 failed_entries.append(fail_item)
 
         total = passed_count + len(pending_names) + len(failed_entries)
+        merge_state = str(data.get("mergeStateStatus") or "").strip().upper()
         if failed_entries:
             failed_names = ", ".join(item["name"] for item in failed_entries)
             state = "FAILURE"
@@ -329,6 +341,9 @@ class GitHubAdapter:
         elif pending_names:
             state = "PENDING"
             summary = f"{len(pending_names)}/{total} checks pending: {', '.join(pending_names)}"
+        elif total == 0 and merge_state in {"BLOCKED", "UNKNOWN"}:
+            state = "PENDING"
+            summary = f"No status checks reported yet while PR mergeStateStatus={merge_state}"
         else:
             state = "SUCCESS"
             summary = f"All {total} status checks passed" if total else "No status checks reported"
@@ -352,10 +367,24 @@ class GitHubAdapter:
         """Upload binary PNG evidence via secret Gist Git push, reusing `gist_id` if provided."""
         if not png_paths:
             raise EvidenceUploadError("png_paths must be non-empty", gist_id=gist_id)
-        resolved_paths = [Path(p).expanduser().resolve() for p in png_paths]
-        desc = description.strip() or "Software Factory UI verification evidence"
-
         target_gist_id = gist_id.strip() if isinstance(gist_id, str) and gist_id.strip() else ""
+        resolved_paths: list[Path] = []
+        seen_names: set[str] = set()
+        for item in png_paths:
+            resolved = Path(item).expanduser().resolve()
+            if not resolved.is_file():
+                raise EvidenceUploadError(
+                    f"Evidence file not found or not a regular file: {resolved}",
+                    gist_id=target_gist_id or None,
+                )
+            if resolved.name in seen_names:
+                raise EvidenceUploadError(
+                    f"Duplicate evidence filename in upload batch: {resolved.name!r}",
+                    gist_id=target_gist_id or None,
+                )
+            seen_names.add(resolved.name)
+            resolved_paths.append(resolved)
+        desc = description.strip() or "Software Factory UI verification evidence"
         owner = ""
 
         if not target_gist_id:

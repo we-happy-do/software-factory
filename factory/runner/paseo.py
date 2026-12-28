@@ -372,10 +372,11 @@ class PaseoRunner:
             else 0
         )
 
-        if local_daemon == "running" and connected in {"", "reachable"}:
+        if connected == "reachable":
+            mode = "running" if local_daemon == "running" else "reachable"
+            return True, f"paseo daemon {mode} ({listen or 'remote'}, available_providers={avail_count})"
+        if local_daemon == "running" and not connected:
             return True, f"paseo daemon running ({listen or 'local'}, available_providers={avail_count})"
-        if connected == "reachable" and local_daemon in {"", "running"}:
-            return True, f"paseo daemon reachable ({listen or 'remote'}, available_providers={avail_count})"
         return (
             False,
             f"paseo daemon unhealthy (localDaemon={local_daemon or 'unknown'}, connectedDaemon={connected or 'unknown'})",
