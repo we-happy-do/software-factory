@@ -54,7 +54,7 @@ EVERGREEN_DOCS: tuple[tuple[str, str, str], ...] = (
         "Runner、技能绑定、四路预算、红线与四仓命令配置模板",
     ),
     (
-        "前台交付对接 Skill（factory::deliver）",
+        "前台交付对接 Skill（factory-deliver）",
         "../../skills/factory-deliver/SKILL.md",
         "前台需求对齐、设计冻结与后台投递、状态巡检与暂停恢复操作规程",
     ),

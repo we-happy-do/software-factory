@@ -23,4 +23,4 @@
 - [开发宪章与架构红线](../../AGENTS.md)：L0–L4 分层地图、风险分级验证、标准命令入口与不可编码红线
 - [项目总览与快速开始](../../README.md)：系统定位、安装配置、CLI 调用入口与常用维护命令
 - [多仓默认配置模板](../../config/repos.example.json)：Runner、技能绑定、四路预算、红线与四仓命令配置模板
-- [前台交付对接 Skill（factory::deliver）](../../skills/factory-deliver/SKILL.md)：前台需求对齐、设计冻结与后台投递、状态巡检与暂停恢复操作规程
+- [前台交付对接 Skill（factory-deliver）](../../skills/factory-deliver/SKILL.md)：前台需求对齐、设计冻结与后台投递、状态巡检与暂停恢复操作规程

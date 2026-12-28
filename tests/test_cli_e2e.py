@@ -826,8 +826,8 @@ class TestFactoryCLIE2E(unittest.TestCase):
         skill_text = texts[skill_doc]
         self.assertRegex(
             skill_text,
-            r"^---\n(?:[^\n]*\n)*?name:\s*factory::deliver\s*\n(?:[^\n]*\n)*?---",
-            "skills/factory-deliver/SKILL.md must declare `name: factory::deliver` in YAML frontmatter",
+            r"^---\n(?:[^\n]*\n)*?name:\s*factory-deliver\s*\n(?:[^\n]*\n)*?---",
+            "skills/factory-deliver/SKILL.md must declare `name: factory-deliver` in YAML frontmatter",
         )
         for inline_flag in re.findall(r"`(--[a-z][a-z0-9-]*)`", skill_text):
             self.assertIn(

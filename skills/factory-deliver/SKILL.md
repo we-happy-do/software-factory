@@ -1,9 +1,9 @@
 ---
-name: factory::deliver
+name: factory-deliver
 description: Use when 需要通过 software-factory 后台自主软件工厂交付跨仓需求、冻结设计并脱离前台执行、巡检后台状态，或处理 WAITING_HUMAN / ESCALATED 暂停恢复与中止时使用。
 ---
 
-# `factory::deliver` — 前台需求冻结与后台软件工厂投递
+# `factory-deliver` — 前台需求冻结与后台软件工厂投递
 
 ## 沟通语言与职责边界
 
