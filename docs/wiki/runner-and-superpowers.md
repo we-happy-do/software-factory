@@ -43,11 +43,12 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 - **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，汇总 `statusCheckRollup`，对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
 - **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。私有仓默认 `ui_evidence: null`。
 
-## 4. 三层配置合并、工作区引导与 `doctor` 诊断
+## 4. 外循环输入契约、三层配置合并与工作区引导
 
+- **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill` 与 `merge_method`。
 - **三层深度合并（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。
-- **安全引导与零污染**：
-  - `WORKSPACE_READY` 建隔离 worktree 后，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）。
+- **安全引导、外部工作区边界与零污染**：
+  - `WORKSPACE_READY` 默认在 `<target_repo>/.worktrees/factory-<run-id>` 建隔离 worktree，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）；若 `init` 显式传 `--use-existing-worktree <path>`（干净非默认分支）则复用并在合入或中止后保留该外部目录，仅自动清理工厂自建临时 worktree。
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。
   - `factory/store.py` 自动将 `.factory/` 写入目标仓 `<git-common-dir>/info/exclude` 的受管区块，保证 `git status` 干净。
 - **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（启用 `ui_evidence` 时按当前活跃账号校验 `gist` scope 并探测 `gist.github.com` 的 `git credential fill` 就绪度）、`paseo_daemon` 与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。
