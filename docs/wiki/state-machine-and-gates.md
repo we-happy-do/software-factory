@@ -18,7 +18,7 @@ summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGR
 
 为同时满足单逻辑提交卫生、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
 
-1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。
+1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
 2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再执行 `git reset --soft <merge_base>` 压缩为单条约定式提交，最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
 3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
 4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check`、`pr_commits_check` 与红线复扫，全部通过进入 `PR_OPENING`。
