@@ -1,0 +1,67 @@
+---
+title: 状态机、预算熔断与合入终检
+category: 状态机与编排
+summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检与 resume 语义
+---
+
+# 状态机、预算熔断与合入终检
+
+## 1. 15+4 确定性状态拓扑
+
+所有合法状态与出边硬编码在 `factory/states.py`（L0）的 `State` 枚举与 `ALLOWED_TRANSITIONS` 中，任意非法转移都会被 `assert_transition` 以 `InvalidTransitionError` 拦截：
+
+- **15 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` → `WORKSPACE_READY` → `PLANNING` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
+- **2 个可恢复挂起态**：`WAITING_HUMAN`（等待人工确认分诊或澄清需求）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
+- **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
+
+## 2. `VERIFYING` 四子步、单逻辑提交与 `REVERIFYING` 路由
+
+为同时满足单逻辑提交卫生、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
+
+1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。
+2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再执行 `git reset --soft <merge_base>` 压缩为单条约定式提交，最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
+4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check`、`pr_commits_check` 与红线复扫，全部通过进入 `PR_OPENING`。
+
+进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（单提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → `git push --force-with-lease` → 可选 `core.cli resolve-comments` → `REVIEWING`）。其失败路径由 `ReverifyOrigin` 精确分流：
+
+- `RESOLVING` 触发的本地验证失败 → 转入 `LOCAL_FIXING`（携带失败日志尾部，走 `systematic-debugging` 本地修完再回 `REVERIFYING`，避免重入 CSR 分诊）；
+- `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；
+- `MERGING_REBASE` 触发的复检失败 → 直接熔断 `ESCALATED (POST_REBASE_VERIFY_FAILED)`。
+
+## 3. 五路正交预算与精确 `NO_PROGRESS` 熔断
+
+`factory/machine.py`（L2 纯函数引擎）维护 5 个互不干扰的预算计数器，杜绝跨阶段误扣与死循环：
+
+| 预算计数器 | 默认上限 | 扣减与重置规则 |
+| :--- | :---: | :--- |
+| `dev_fix_rounds` | `2` | 仅在 `VERIFYING` 失败回退 `IMPLEMENTING` 时扣减 |
+| `review_rounds` | `3` | **仅在 `REVIEWING` 判定 `merge_allowed == False` 时扣减**；`CI_FIXING` 或自动 rebase 后的复审通过直接放行，不会误熔断 |
+| `local_fix_rounds` | `2` | `REVERIFYING(origin=RESOLVING)` 本地失败转 `LOCAL_FIXING` 时扣减；每次进入新一轮 `RESOLVING` 自动归零 |
+| `ci_fix_rounds` | `2` | `CI_WAITING` 失败或 `REVERIFYING(origin=CI_FIXING)` 失败转 `CI_FIXING` 时扣减 |
+| `rebase_rounds` | `2` | `MERGING` 遇无冲突 `BEHIND` 自动 `rebase` 进入 `REVERIFYING(MERGING_REBASE)` 时扣减 |
+
+两条确定性 `NO_PROGRESS` 熔断规则：
+
+- **代码树停滞**：`IMPLEMENTING` 重试、`RESOLVING(status="resolved")`、`LOCAL_FIXING` 或 `CI_FIXING` 完成后，若工作区内容树指纹（含暂存与未暂存）与进入前一致，立即熔断 `ESCALATED (NO_PROGRESS)`；`RESOLVING(status="no_actionable_changes")` 同样直接熔断。
+- **审查指纹停滞**：`RESOLVING(status="dismissed_only")` 允许无改码直通 `REVIEWING`；但若连续两轮 `REVIEWING` 针对同一 `head_sha` 产出完全相同的非空 `open_blocking_fps`，立即熔断 `ESCALATED (NO_PROGRESS)`。
+
+## 4. 合入前 6 项 fail-closed 终检
+
+`factory/engine_stages.py` 的 `handle_merging` 在调用 `SCMAdapter.merge_pr` 前逐项执行 fail-closed 终检，任一项不满足即拒绝合入：
+
+1. **工作区与 HEAD 一致**：worktree `git status --porcelain` 为空，且本地 `HEAD` 与 PR `head_sha` 及运行状态一致。
+2. **CSR 审查有效且未过期**：`last_review_merge_allowed == True` 且 `last_review_head_sha == HEAD`。
+3. **本地验收与印章匹配**：`last_verified_head_sha` / `last_verified_tree_sha` 与当前 `HEAD` / `HEAD^{tree}` 一致；目标仓存在 `verify-pass-tree` 印章文件时必须校验通过。
+4. **文档与 Commit 门禁全绿**：`wiki_index_check`、`pr_docs_check` 与已启用的 `pr_commits_check` 全部返回 0。
+5. **红线与棘轮扫描通过**：`base_branch..HEAD`（含重命名追踪）未触碰 `forbidden_path_globs`，且未在无当前单次指纹豁免下修改 `ratchet_paths`。
+6. **远端 PR 与 CI 就绪**：PR 状态为 `OPEN`、非 draft、无合并冲突，且全部 required status checks 为 `SUCCESS`。若无冲突但处于 `BEHIND` 且未超 `rebase_rounds`，内核自动执行 `git fetch` + `git rebase` 进入 `REVERIFYING(MERGING_REBASE)`；若 rebase 冲突则立即 `git rebase --abort` 并熔断 `MERGE_CONFLICT`。
+
+## 5. `resume` 语义与并发安全
+
+- **单运行排他锁与崩溃恢复**：后台引擎持有 `<run_dir>/worker.lock` 的非阻塞 `fcntl.flock`；若进程被 `SIGKILL`，内核自动释放文件锁，重跑 `run` 不会死锁。`state.json` 截断或损坏时抛出 `StoreCorruptionError` fail-closed，绝不覆盖历史。
+- **精确 `resume` 路由（`machine.apply_resume`）**：
+  - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`。
+  - `ESCALATED`：预算耗尽默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；棘轮拦截需显式 `--allow-ratchet-once` 计算当前变更指纹并授予单次豁免；线下已手修时传 `--reverify` 直接跳入 `REVERIFYING`。
+
+相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。

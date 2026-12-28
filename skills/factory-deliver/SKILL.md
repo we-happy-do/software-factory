@@ -1,0 +1,125 @@
+---
+name: factory::deliver
+description: Use when 需要通过 software-factory 后台自主软件工厂交付跨仓需求、冻结设计并脱离前台执行、巡检后台状态，或处理 WAITING_HUMAN / ESCALATED 暂停恢复与中止时使用。
+---
+
+# `factory::deliver` — 前台需求冻结与后台软件工厂投递
+
+## 沟通语言与职责边界
+
+- **默认简体中文沟通**（状态汇报、方案讨论与异常说明），CLI 子命令、标志、路径、JSON 键名与状态枚举保持 ASCII 原格式。
+- **超薄前台三步编排**：本 Skill 仅负责前台的「需求对齐 → 人工冻结与后台投递 → 巡检/恢复/中止」。
+- **硬性禁区**：
+  1. 严禁在前台会话中直接执行后台开发、测试验收、提 PR 或代码审查循环；所有执行阶段均由后台 `software-factory` 引擎拉起全新顶层会话完成。
+  2. 严禁复写或硬编码 `code-swarm-review`（CSR）的 `P0`/`P1`/`P2` 分诊规则或修复启发式策略；审查与评论处理纪律统一由后台阶段按配置调用 CSR Skill 执行。
+  3. 严禁把临时设计稿写入目标仓的 `docs/superpowers/` 或 `docs/research/`（会触发目标仓零残留门禁）；设计稿必须落盘在运行目录 `<run_dir>/design.md`（位于 `<target_repo>/.factory/runs/<run_id>/design.md`，由 `.git/info/exclude` 托管不污染 Git）。
+  4. 严禁在前台直接运行 `gh` 或 `paseo` 命令替代内核；所有控制操作统一经 `factory.cli`（输出紧凑 JSON）。
+
+## 唯一 CLI 入口
+
+所有命令统一通过以下前缀调用（可选 `--config <repos.json>` 指定用户配置路径）：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
+```
+
+---
+
+## 步骤一：需求对齐与设计落盘（`DESIGNING`）
+
+1. 与用户确认目标仓（`--repo`）、需求标题（`--title`）、摘要（`--summary`）、风险档位（`--risk-tier`：`tier_a` 或 `tier_b`）、是否涉及 UI 改动（`--ui-touched`）及可验证的验收标准（`--acceptance`，可重复指定）。
+2. 必要时先执行环境自检，确认本机依赖、凭据与 Paseo 守护进程就绪：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
+```
+
+3. 遵循 `brainstorming` 纪律与用户完成方案对齐，并将最终方案写入运行目录 `<run_dir>/design.md`（切勿写入目标仓 `docs/superpowers/`）。可先执行 `init` 创建运行目录再写入 `<run_dir>/design.md`，或将已写好的临时设计稿经 `--design-file` 拷入：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
+  --repo <repo_name_or_path> \
+  --title "<concise title>" \
+  --summary "<concise summary>" \
+  --risk-tier tier_a \
+  --acceptance "<acceptance criterion 1>" \
+  --acceptance "<acceptance criterion 2>" \
+  --design-file <path/to/design.md>
+```
+
+可选参数（按需附加，勿盲目启用）：
+- `--ui-touched`：显式标记本次需求涉及 UI 变更，强制触发截图采集与视觉巡检。
+- `--use-existing-worktree`：复用外部已存在的干净特性分支 worktree（合入或中止时不会删除该目录）。
+- `--intake`：直接导入外部生成的 `IntakeSpec v1` JSON 文件。
+- `--config`：覆盖默认 `~/.config/software-factory/repos.json`。
+
+---
+
+## 步骤二：人工拍板冻结与后台脱离投递（`DESIGN_FROZEN` → `--detach`）
+
+1. 向用户清晰呈现 `<run_dir>/design.md` 核心方案、影响范围与验收标准，**必须等待用户明确批准**后才能冻结设计；未经批准严禁启动后台执行。
+2. 获批后依次执行 `freeze` 与 `run --detach`：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze \
+  --run <run_dir> \
+  --design-file <run_dir>/design.md \
+  --frozen-by human
+
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
+  --run <run_dir> \
+  --detach
+```
+
+3. 解析 `run --detach` 返回的紧凑 JSON，向用户汇报以下 4 项信息后**立即结束本轮、释放前台会话**（绝不轮询或阻塞等待后台执行）：
+   - `run_id` 与 `<run_dir>`
+   - 后台进程 `pid`
+   - 后台日志路径 `log_path`（`<run_dir>/logs/worker.log`）
+   - Paseo UI 实时观察标签：**`factory_run=<run_id>`**
+
+---
+
+## 步骤三：状态巡检、恢复与中止
+
+### 1. 查询进度与运行列表（`status`）
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_name_or_path>
+```
+
+- 汇报 `state`、`pr_url`、`head_sha`、`budgets`、`active_agent` 与 `escalation`。
+- 若状态为 `MERGED`，可读取 `<run_dir>/delivery-report.md` 向用户总结交付结果。
+- 若状态为 `WAITING_HUMAN` 或 `ESCALATED`，先读取 `<run_dir>/escalation-report.md` 及 `escalation.evidence_paths` 指向的报告/日志，向用户清晰说明暂停原因并征求决策。
+
+### 2. 恢复暂停或熔断的运行（`resume`）
+
+获得用户明确决策后，按实际暂停场景组合标志并加 `--detach` 唤醒后台：
+
+- **`WAITING_HUMAN`**（如确认 CSR 分诊表或澄清需求歧义）：使用 `--decision-file` 或 `--note` 原位恢复（不扣减 `review_rounds`）。
+- **`ESCALATED`（预算耗尽）**：使用 `--extra-rounds` 追加对应阶段的额外轮次。
+- **`ESCALATED`（棘轮基线拦截）**：**仅在用户明确批准本次棘轮变更后**，使用 `--allow-ratchet-once` 授予当前变更指纹的单次豁免。
+- **线下已人工修复 worktree**：使用 `--reverify` 直接跳入 `REVERIFYING` 重新执行单逻辑提交、全量 `verify` 印章、门禁与推送。
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
+  --run <run_dir> \
+  --decision-file <path/to/decision.md> \
+  --note "<concise human decision>" \
+  --extra-rounds 1 \
+  --allow-ratchet-once \
+  --reverify \
+  --detach
+```
+
+（以上可选标志仅按具体场景挑选传入，切勿默认全部附加。）
+
+### 3. 中止运行与现场清理（`abort`）
+
+需要取消正在运行或暂停的任务时，执行 `abort`（自动向后台 worker 发终止信号、停止活跃 Agent 并清理工厂自建 worktree）：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
+  --run <run_dir> \
+  --reason "<abort reason>"
+```

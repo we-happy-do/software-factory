@@ -741,6 +741,131 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(len(captured_kwargs), 1)
             self.assertEqual(captured_kwargs[0].get("sync_skills_script"), default_script.resolve())
 
+    def test_docs_and_skill_cli_contract_matches_build_parser(self) -> None:
+        import argparse
+        import re
+
+        from factory.cli import build_parser
+
+        parser = build_parser()
+        subparsers_action = next(
+            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+        )
+        sub_flags: dict[str, set[str]] = {}
+        sub_required: dict[str, set[str]] = {}
+        sub_mutex_required: dict[str, list[set[str]]] = {}
+        for name, subparser in subparsers_action.choices.items():
+            flags: set[str] = set()
+            req: set[str] = set()
+            for act in subparser._actions:
+                for opt in act.option_strings:
+                    if opt.startswith("--"):
+                        flags.add(opt)
+                        if act.required:
+                            req.add(opt)
+            mutex_groups: list[set[str]] = []
+            for grp in getattr(subparser, "_mutually_exclusive_groups", []):
+                if grp.required:
+                    grp_flags = {
+                        opt
+                        for act in grp._group_actions
+                        for opt in act.option_strings
+                        if opt.startswith("--")
+                    }
+                    if grp_flags:
+                        mutex_groups.append(grp_flags)
+            sub_flags[name] = flags
+            sub_required[name] = req
+            sub_mutex_required[name] = mutex_groups
+
+        root = Path(__file__).resolve().parents[1]
+        skill_doc = root / "skills" / "factory-deliver" / "SKILL.md"
+        readme_doc = root / "README.md"
+        doc_files = [skill_doc, readme_doc]
+
+        texts = {p: p.read_text(encoding="utf-8") for p in doc_files}
+
+        combined_docs = "\n".join(texts.values())
+        for subcmd in sub_flags:
+            self.assertIn(subcmd, combined_docs, f"Subcommand {subcmd!r} missing from docs/skills")
+            self.assertIn(subcmd, texts[skill_doc], f"Subcommand {subcmd!r} missing from SKILL.md")
+
+        cmd_re = re.compile(
+            r"python3\s+-m\s+factory\.cli\s+([a-z0-9-]+|<[a-z0-9_-]+>|--help)([^\n`]*)"
+        )
+        flag_re = re.compile(r"(--[a-z][a-z0-9-]*)")
+        all_known_flags = set().union(*sub_flags.values()) | {"--help"}
+        matched_any_cmd = False
+
+        for doc_path, text in texts.items():
+            normalized = text.replace("\\\n", " ")
+            for match in cmd_re.finditer(normalized):
+                subcmd = match.group(1)
+                if subcmd in {"<subcommand>", "--help"}:
+                    continue
+                matched_any_cmd = True
+                self.assertIn(
+                    subcmd,
+                    sub_flags,
+                    f"Unknown subcommand {subcmd!r} referenced in {doc_path.relative_to(root)}",
+                )
+                rest = match.group(2)
+                used_flags = set(flag_re.findall(rest))
+                allowed = sub_flags[subcmd] | {"--help"}
+                for flg in used_flags:
+                    self.assertIn(
+                        flg,
+                        allowed,
+                        f"Unknown flag {flg!r} for subcommand {subcmd!r} in {doc_path.relative_to(root)}",
+                    )
+
+        self.assertTrue(
+            matched_any_cmd, "Expected at least one concrete `python3 -m factory.cli` invocation"
+        )
+
+        skill_text = texts[skill_doc]
+        self.assertRegex(
+            skill_text,
+            r"^---\n(?:[^\n]*\n)*?name:\s*factory::deliver\s*\n(?:[^\n]*\n)*?---",
+            "skills/factory-deliver/SKILL.md must declare `name: factory::deliver` in YAML frontmatter",
+        )
+        for inline_flag in re.findall(r"`(--[a-z][a-z0-9-]*)`", skill_text):
+            self.assertIn(
+                inline_flag,
+                all_known_flags,
+                f"Unknown inline flag {inline_flag!r} in {skill_doc.relative_to(root)}",
+            )
+
+        bash_block_re = re.compile(r"```bash\n(.*?)```", re.DOTALL)
+        bash_blocks = list(bash_block_re.finditer(skill_text))
+        self.assertTrue(bash_blocks, "SKILL.md must contain at least one bash CLI example block")
+        for block_match in bash_blocks:
+            block = block_match.group(1)
+            self.assertNotRegex(
+                block,
+                r"(?:^|\s)(?:gh|paseo)\s+",
+                f"Unexpected direct gh/paseo CLI call in bash block of {skill_doc.relative_to(root)}",
+            )
+            normalized_block = block.replace("\\\n", " ")
+            for cmd_match in cmd_re.finditer(normalized_block):
+                subcmd = cmd_match.group(1)
+                if subcmd in {"<subcommand>", "--help"}:
+                    continue
+                used_flags = set(flag_re.findall(cmd_match.group(2)))
+                if "--help" in used_flags:
+                    continue
+                missing = sub_required[subcmd] - used_flags
+                self.assertEqual(
+                    missing,
+                    set(),
+                    f"Missing required flags {missing} for {subcmd!r} in {skill_doc.relative_to(root)}",
+                )
+                for grp_flags in sub_mutex_required[subcmd]:
+                    self.assertTrue(
+                        bool(used_flags & grp_flags),
+                        f"Subcommand {subcmd!r} requires one of {sorted(grp_flags)} in {skill_doc.relative_to(root)}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,7 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
                 "AGENTS.md",
                 "README.md",
                 "config/repos.example.json",
+                "skills/factory-deliver/SKILL.md",
             },
         )
         self.assertFalse(res.ok)
@@ -135,6 +136,7 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
             "AGENTS.md",
             "README.md",
             "config/repos.example.json",
+            "skills/factory-deliver/SKILL.md",
         }
         spec_path = "docs/superpowers/specs/2026-12-28-rfc.md"
         draft_spec = "---\nstatus: draft-rfc\n---\n\n# Draft\n"

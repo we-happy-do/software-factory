@@ -127,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
                 "unittest",
                 "tests.arch.test_architecture_guards",
                 "tests.test_scripts_gates",
+                "tests.test_cli_e2e.TestFactoryCLIE2E.test_docs_and_skill_cli_contract_matches_build_parser",
             ],
         )
         if rc != 0:

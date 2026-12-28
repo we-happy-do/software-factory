@@ -42,7 +42,8 @@ jobs:
         run: |
           python3 -W error -m unittest \
             tests.arch.test_architecture_guards \
-            tests.test_scripts_gates -v
+            tests.test_scripts_gates \
+            tests.test_cli_e2e.TestFactoryCLIE2E.test_docs_and_skill_cli_contract_matches_build_parser -v
 
   docs-and-wiki:
     name: LLM Wiki & Zero-Residue Docs Gate

@@ -33,8 +33,23 @@ python3 scripts/install_hooks.py
 
 ### 标准调用入口
 
+所有 CLI 子命令均输出紧凑 JSON（`<= 30` 行），详细命令日志统一落盘在 `<run_dir>/logs/`；前台交互规程详见 [skills/factory-deliver/SKILL.md](./skills/factory-deliver/SKILL.md)。
+
 ```bash
+# 查看命令帮助与环境健康诊断
 PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
+PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
+
+# 初始化、冻结设计并脱离前台后台运行
+PYTHONPATH=~/code/software-factory python3 -m factory.cli init --repo <repo> --title "<title>" --design-file <design.md>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <run_dir> --frozen-by human
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <run_dir> --detach
+
+# 巡检进度、暂停恢复与中止
+PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --note "<instruction>" --detach
+PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<reason>"
 ```
 
 ## 开发与验证命令

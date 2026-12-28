@@ -1,0 +1,53 @@
+---
+title: Runner、SCM 适配与 Superpowers / CSR 嵌入
+category: 集成与适配
+summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
+---
+
+# Runner、SCM 适配与 Superpowers / CSR 嵌入
+
+## 1. 顶层会话隔离与 `PaseoRunner` 双步防重派
+
+`factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`）。
+
+后台引擎（`factory/engine.py`）对每个需要 LLM 的阶段执行**双步防重派协议**：
+
+1. **崩溃续接检查**：若 `state.active_agent` 已登记同一 `(stage, substep, round_num)` 的 `agent_id`，先调 `paseo inspect <agent_id> --json`——仍在运行则衔接 `paseo wait`，已结束则直接校验 `result_path`，绝不重复派单。
+2. **先持久化再等待**：新阶段调用 `paseo run --no-wait --provider <p> [--model <m>] [--mode <mode>] --cwd <worktree> --title "[factory:<repo>] <stage> r<N>" --label factory_run=<run_id> --label factory_stage=<stage> --label factory_round=<N> --json -- <prompt>`，立刻将返回的 `agent_id` 与 `result_path` 原子落盘至 `state.json`，再执行 `paseo wait <agent_id> --timeout <stage_timeout_sec> --json`。
+3. **超时、缺产出与故障兜底**：
+   - 超时自动 `paseo stop <agent_id>` 并抓取 `paseo logs --tail 40` 落盘，熔断至 `ESCALATED (STAGE_TIMEOUT)`；
+   - 会话结束但未写出合法 `result.json`（或未通过阶段 Schema 校验）时抓尾段日志并转 `ESCALATED (INVALID_STAGE_OUTPUT)`；
+   - Paseo Daemon 不可达或返回畸形 JSON 时抛出 `RunnerError` 转 `ESCALATED (RUNNER_UNAVAILABLE)`。
+
+## 2. Superpowers 与 CSR 无头阶段契约
+
+`factory/context_pack.py`（L2 纯函数）为每个阶段渲染紧凑且受 `brief_max_bytes`（默认 12000 字节）硬上限约束的 `<run_dir>/prompts/<stage>-r<N>-brief.md`：
+
+| 阶段键 | 默认绑定技能（可在 `stage_skills` 覆盖） | 核心职责与无头覆盖约束 |
+| :--- | :--- | :--- |
+| `planning` | `writing-plans` | 读冻结 `design.md`、`AGENTS.md` 与 `docs/wiki/`，产出 `plan.md` / `plan.json` 与常规 `commit_message`；禁止询问执行方式 |
+| `implementing` | `subagent-driven-development`, `test-driven-development` | 顶层会话按计划自由派发子代理 TDD 实施并跑 `check`；禁 `git commit`/`git push`/`finishing-a-development-branch` |
+| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`；禁擅改棘轮与提交 |
+| `verifying_visual` | `verification-before-completion` | 只读巡检 `1280x800` / `1920x1080` PNG 截图布局与交互态；禁改代码，缺陷写 `status: "failed"` |
+| `reviewing` | `csr::swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
+| `resolving` | `csr::pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 服从所配 CSR Skill 分诊边界；需人工确认写 `status: "needs_human"`，自主或获批模式仅改工作区并可填 `csr_post_push_resolve` |
+| `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
+
+**CSR 策略完全解耦**：`factory/csr_bridge.py`（L2）只对 `preflight.json` 与 `final.json` 执行严格 fail-closed 校验（核对 `head_sha`、`score_result.merge_allowed` 与 `open_blocking_fps`）并解析 `RESOLVING` 结果状态（`resolved` / `dismissed_only` / `needs_human` / `no_actionable_changes`）；`IntakeSpec.overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill` 与 `merge_method`。
+
+## 3. `GitHubAdapter` 与 `gist_git` 二进制证据上传
+
+`factory/scm/base.py`（L0）定义 `SCMAdapter` Protocol；全库仅 `factory/scm/github.py`（L3）允许调用 `gh` CLI（`ARCH-004`）：
+
+- **幂等 PR 打开与更新**：`create_or_update_pr` 先经 `find_open_pr(head_branch)` 查询已有打开 PR，存在则 `gh pr edit` 更新标题与正文，否则 `gh pr create`，彻底消除崩溃重试时的重复创建错误。
+- **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，汇总 `statusCheckRollup`，对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
+- **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。私有仓默认 `ui_evidence: null`。
+
+## 4. 三层配置合并、工作区引导与 `doctor` 诊断
+
+- **三层深度合并（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。
+- **安全引导与零污染**：
+  - `WORKSPACE_READY` 建隔离 worktree 后，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）。
+  - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。
+  - `factory/store.py` 自动将 `.factory/` 写入目标仓 `<git-common-dir>/info/exclude` 的受管区块，保证 `git status` 干净。
+- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（启用 `ui_evidence` 时校验 `gist` scope）、`paseo_daemon` 与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。
