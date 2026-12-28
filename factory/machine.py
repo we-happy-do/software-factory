@@ -1,0 +1,494 @@
+"""L2 pure deterministic state machine for software-factory (zero IO / zero subprocess)."""
+
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any
+
+from factory.models import (
+    CIStatus,
+    CSRResolveOutcome,
+    CSRReviewOutcome,
+    EscalationInfo,
+    IntakeSpec,
+    RepoConfig,
+    RunState,
+)
+from factory.states import (
+    PAUSED_STATES,
+    InvalidTransitionError,
+    ReverifyOrigin,
+    State,
+    VerifySubstep,
+    assert_transition,
+)
+
+_CONVENTIONAL_RE = re.compile(r"^(feat|fix|refactor|docs|test|chore|perf|ci|build|style)(?:\(([a-z0-9._/-]+)\))?!?: .+$")
+_PROCESS_PREFIX_RE = re.compile(r"^(?:(?:wip|tmp|temp)(?=$|[:\s(-])|(?:fixup!|squash!|amend!)(?=$|\s))", re.I)
+_MERGE_SUBJECT_RE = re.compile(r"^Merge\s+(?:branch|remote-tracking branch|pull request)\b", re.I)
+_SCOPE_CLEAN_RE = re.compile(r"[^a-z0-9._/-]+")
+_SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "ok", "passed"})
+_BUDGET_KEYS = ("dev_fix_rounds", "review_rounds", "local_fix_rounds", "ci_fix_rounds", "rebase_rounds")
+_RESUME_EXTRA_HINT = ["Run factory.cli resume --extra-rounds 1 --detach"]
+_NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {
+    VerifySubstep.AUDIT_AND_WIKI: VerifySubstep.COMMIT_AND_VERIFY,
+    VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES,
+    VerifySubstep.GATES: None,
+}
+
+
+def _record(nxt: RunState, src: State, dst: State, event: str, **extra: Any) -> RunState:
+    entry: dict[str, Any] = {"from": src.value, "to": dst.value, "event": event}
+    entry.update({k: v for k, v in extra.items() if v is not None})
+    nxt.history.append(entry)
+    return nxt
+
+
+def _require_state(state: RunState, expected: State, fn_name: str) -> None:
+    if state.state != expected:
+        raise InvalidTransitionError(state.state, expected, f"{fn_name} requires {expected.value}")
+
+
+def _transition(state: RunState, dst: State, event: str, **extra: Any) -> RunState:
+    assert_transition(state.state, dst)
+    nxt = copy.deepcopy(state)
+    nxt.state, nxt.active_agent = dst, None
+    return _record(nxt, state.state, dst, event, **extra)
+
+
+def _apply_refs(nxt: RunState, *, head_sha: str | None = None, tree_sha: str | None = None, tree_fp: str | None = None) -> None:
+    if head_sha is not None:
+        nxt.head_sha = nxt.last_verified_head_sha = head_sha
+    if tree_sha is not None:
+        nxt.last_verified_tree_sha = tree_sha
+    if tree_fp is not None:
+        nxt.last_stage_tree_fp = tree_fp
+
+
+def _effective_max(state: RunState, repo_cfg: RepoConfig, counter: str, max_attr: str) -> int:
+    return int(getattr(repo_cfg.budgets, max_attr)) + int(getattr(state.extra_budgets, counter))
+
+
+def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
+    nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", reason=reason)
+    nxt.escalation = EscalationInfo(
+        code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state,
+        evidence_paths=list(evidence_paths), suggested_actions=list(actions),
+    )
+    return nxt
+
+
+def _route_retry(
+    state: RunState, repo_cfg: RepoConfig, *, counter: str, max_attr: str, target: State,
+    event: str, failure_summary: str, tree_fp: str | None = None,
+    evidence_paths: list[str] | None = None, **record_extra: Any,
+) -> RunState:
+    used = int(getattr(state.budgets, counter))
+    limit = _effective_max(state, repo_cfg, counter, max_attr)
+    if used >= limit:
+        return escalate(
+            state, "BUDGET_EXHAUSTED", f"{counter} budget exhausted ({used}/{limit}): {failure_summary}",
+            list(evidence_paths or []), suggested_actions=_RESUME_EXTRA_HINT,
+        )
+    nxt = _transition(state, target, event, **{counter: used + 1, **record_extra})
+    setattr(nxt.budgets, counter, used + 1)
+    nxt.last_error_summary = failure_summary
+    if tree_fp is not None:
+        nxt.last_stage_tree_fp = tree_fp
+    return nxt
+
+
+def _finish_fix(
+    state: RunState, *, expected: State, origin: ReverifyOrigin, tree_fp: str, status: str,
+    fail_code: str, event: str, evidence_paths: list[str] | None,
+) -> RunState:
+    _require_state(state, expected, event)
+    paths = list(evidence_paths or [])
+    if status.strip().lower() not in _SUCCESS_STATUSES:
+        return escalate(state, fail_code, f"{expected.value} failed: {status!r}", paths)
+    if state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
+        return escalate(state, "NO_PROGRESS", f"{expected.value} made no working-tree changes", paths)
+    nxt = _transition(state, State.REVERIFYING, event)
+    nxt.reverify_origin, nxt.last_stage_tree_fp, nxt.last_error_summary = origin, tree_fp, None
+    return nxt
+
+
+def validate_commit_message(msg: str | None, fallback_scope: str, fallback_title: str) -> str:
+    """Return a valid single-line conventional commit subject, falling back deterministically."""
+    if isinstance(msg, str):
+        first = next((ln.strip() for ln in msg.splitlines() if ln.strip()), "")
+        if first and not _PROCESS_PREFIX_RE.match(first) and not _MERGE_SUBJECT_RE.match(first) and _CONVENTIONAL_RE.match(first):
+            return first[:120].rstrip()
+    scope = _SCOPE_CLEAN_RE.sub("-", fallback_scope.strip().lower()).strip("-") or "factory"
+    title = (" ".join(fallback_title.strip().split()) or "deliver change")[:96].rstrip()
+    return f"feat({scope}): {title}"
+
+
+def begin_design(state: RunState) -> RunState:
+    """Transition INTAKE -> DESIGNING."""
+    return _transition(state, State.DESIGNING, "begin_design")
+
+
+def freeze_design(
+    state: RunState, intake: IntakeSpec, *, frozen_at: str, frozen_by: str = "human", design_text: str | None = None,
+) -> RunState:
+    """Freeze a non-empty approved design: DESIGNING -> DESIGN_FROZEN."""
+    assert_transition(state.state, State.DESIGN_FROZEN)
+    intake.validate()
+    if design_text is not None and not design_text.strip():
+        raise ValueError("Design document content must be non-empty before freezing")
+    if not isinstance(frozen_at, str) or not frozen_at.strip() or not isinstance(frozen_by, str) or not frozen_by.strip():
+        raise ValueError("frozen_at and frozen_by must be non-empty strings")
+    nxt = _transition(state, State.DESIGN_FROZEN, "freeze_design", frozen_by=frozen_by.strip(), frozen_at=frozen_at.strip())
+    nxt.updated_at = frozen_at.strip()
+    return nxt
+
+
+def on_workspace_ready(
+    state: RunState, *, worktree_path: str, branch: str, created_worktree_by_factory: bool = True,
+    base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None,
+) -> RunState:
+    """Transition DESIGN_FROZEN -> WORKSPACE_READY once worktree and setup succeed."""
+    assert_transition(state.state, State.WORKSPACE_READY)
+    if intake is not None and not intake.design.frozen:
+        raise ValueError("Cannot advance to WORKSPACE_READY while intake.design.frozen is False")
+    if not worktree_path.strip() or not branch.strip():
+        raise ValueError("worktree_path and branch must be non-empty")
+    nxt = _transition(state, State.WORKSPACE_READY, "workspace_ready", branch=branch.strip())
+    nxt.worktree_path, nxt.branch, nxt.created_worktree_by_factory = worktree_path.strip(), branch.strip(), created_worktree_by_factory
+    if base_branch and base_branch.strip():
+        nxt.base_branch = base_branch.strip()
+    if initial_tree_fp is not None:
+        nxt.last_stage_tree_fp = initial_tree_fp
+    return nxt
+
+
+def start_planning(state: RunState) -> RunState:
+    """Transition WORKSPACE_READY -> PLANNING."""
+    return _transition(state, State.PLANNING, "start_planning")
+
+
+def on_planning_done(
+    state: RunState, *, commit_message: str | None = None, fallback_scope: str | None = None,
+    fallback_title: str = "", tree_fp: str | None = None,
+) -> RunState:
+    """Transition PLANNING -> IMPLEMENTING."""
+    nxt = _transition(state, State.IMPLEMENTING, "planning_done")
+    if commit_message is not None or fallback_title:
+        nxt.commit_message = validate_commit_message(commit_message, fallback_scope or state.repo_name, fallback_title or state.repo_name)
+    if tree_fp is not None:
+        nxt.last_stage_tree_fp = tree_fp
+    return nxt
+
+
+def escalate(
+    state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None,
+) -> RunState:
+    """Transition any active state -> ESCALATED while recording paused_from_state."""
+    nxt = _transition(state, State.ESCALATED, "escalate", code=code)
+    nxt.escalation = EscalationInfo(
+        code=code, reason=reason, paused_from_state=state.state,
+        evidence_paths=list(evidence_paths), suggested_actions=list(suggested_actions or []),
+    )
+    nxt.last_error_summary = reason
+    return nxt
+
+
+def on_implementing_done(
+    state: RunState, *, tree_fp: str, status: str = "completed",
+    needs_human_reason: str | None = None, evidence_paths: list[str] | None = None,
+) -> RunState:
+    """Advance IMPLEMENTING -> VERIFYING, WAITING_HUMAN, or ESCALATED(NO_PROGRESS)."""
+    paths, norm = list(evidence_paths or []), status.strip().lower()
+    if norm == "needs_human":
+        return _pause_for_human(state, needs_human_reason or "IMPLEMENTING stage requested human decision", paths, ["Run factory.cli resume --note '<instruction>' --detach"])
+    if norm not in _SUCCESS_STATUSES:
+        return escalate(state, "IMPLEMENTING_FAILED", f"IMPLEMENTING failed: {status!r}", paths)
+    if state.budgets.dev_fix_rounds > 0 and state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
+        return escalate(state, "NO_PROGRESS", "IMPLEMENTING retry made no tree changes", paths)
+    nxt = _transition(state, State.VERIFYING, "implementing_done")
+    nxt.verify_substep, nxt.last_stage_tree_fp = VerifySubstep.AUDIT_AND_WIKI, tree_fp
+    nxt.last_error_summary = nxt.pending_human_decision = None
+    return nxt
+
+
+def on_verifying_step_done(
+    state: RunState, *, substep: VerifySubstep, passed: bool, repo_cfg: RepoConfig,
+    failure_summary: str | None = None, commit_message: str | None = None, fallback_title: str = "",
+    head_sha: str | None = None, tree_sha: str | None = None, tree_fp: str | None = None,
+    ui_evidence_required: bool = False, evidence_paths: list[str] | None = None, escalation_code: str | None = None,
+) -> RunState:
+    """Advance VERIFYING along its strict 4-substep sequence or route back to IMPLEMENTING."""
+    _require_state(state, State.VERIFYING, "on_verifying_step_done")
+    if state.verify_substep is not None and state.verify_substep != substep:
+        raise ValueError(f"Verify substep mismatch: expected {state.verify_substep.value}, got {substep.value}")
+    paths = list(evidence_paths or [])
+    if not passed:
+        if escalation_code:
+            return escalate(state, escalation_code, failure_summary or f"VERIFYING({substep.value}) {escalation_code}", paths)
+        nxt = _route_retry(
+            state, repo_cfg, counter="dev_fix_rounds", max_attr="max_dev_fix_rounds",
+            target=State.IMPLEMENTING, event="verifying_failed",
+            failure_summary=failure_summary or f"VERIFYING({substep.value}) failed",
+            tree_fp=tree_fp, evidence_paths=paths, substep=substep.value,
+        )
+        if nxt.state == State.IMPLEMENTING:
+            nxt.verify_substep = None
+        return nxt
+
+    nxt = copy.deepcopy(state)
+    nxt.active_agent = None
+    if commit_message is not None:
+        nxt.commit_message = validate_commit_message(commit_message, state.repo_name, fallback_title or state.repo_name)
+    _apply_refs(nxt, head_sha=head_sha, tree_sha=tree_sha, tree_fp=tree_fp)
+
+    next_sub = (VerifySubstep.CAPTURE_AND_CHECK_UI if ui_evidence_required else VerifySubstep.GATES) if substep == VerifySubstep.COMMIT_AND_VERIFY else _NEXT_SUBSTEP[substep]
+    if next_sub is not None:
+        nxt.verify_substep = next_sub
+        return _record(nxt, state.state, State.VERIFYING, "verify_substep_done", substep=substep.value)
+
+    assert_transition(state.state, State.PR_OPENING)
+    nxt.state, nxt.verify_substep, nxt.last_error_summary = State.PR_OPENING, None, None
+    return _record(nxt, state.state, State.PR_OPENING, "verifying_passed")
+
+
+def on_pr_opened(
+    state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None,
+) -> RunState:
+    """Transition PR_OPENING -> REVIEWING."""
+    if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
+        raise ValueError("pr_number (>0), pr_url, and head_sha are required")
+    nxt = _transition(state, State.REVIEWING, "pr_opened", pr_number=pr_number)
+    nxt.pr_number, nxt.pr_url, nxt.head_sha = pr_number, pr_url.strip(), head_sha.strip()
+    if ui_evidence_gist_id is not None:
+        nxt.ui_evidence_gist_id = ui_evidence_gist_id
+    return nxt
+
+
+def on_review_done(
+    state: RunState, outcome: CSRReviewOutcome, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
+) -> RunState:
+    """Advance REVIEWING -> CI_WAITING (pass) or RESOLVING / ESCALATED (fail)."""
+    _require_state(state, State.REVIEWING, "on_review_done")
+    sha = outcome.head_sha.strip()
+    if state.head_sha and sha != state.head_sha.strip():
+        raise ValueError(f"CSR review head_sha mismatch: state={state.head_sha!r}, outcome={sha!r}")
+    paths = list(evidence_paths or [])
+    if outcome.final_json_path and outcome.final_json_path not in paths:
+        paths.append(outcome.final_json_path)
+
+    fps = sorted(set(outcome.open_blocking_fps))
+    if outcome.merge_allowed:
+        # Passing review NEVER checks or increments review_rounds (post-CI/rebase re-review safe).
+        nxt = _transition(state, State.CI_WAITING, "review_passed", score=outcome.score)
+        nxt.head_sha = nxt.last_review_head_sha = sha
+        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary = fps, True, None
+        return nxt
+
+    if state.last_review_head_sha is not None and sha == state.last_review_head_sha and fps and fps == state.last_review_blocking_fps:
+        return escalate(state, "NO_PROGRESS", "Consecutive CSR reviews produced identical (head_sha, open_blocking_fps)", paths)
+
+    max_reviews = _effective_max(state, repo_cfg, "review_rounds", "max_review_rounds")
+    if state.budgets.review_rounds >= max_reviews:
+        esc = escalate(state, "BUDGET_EXHAUSTED", f"review_rounds budget exhausted ({state.budgets.review_rounds}/{max_reviews})", paths, suggested_actions=_RESUME_EXTRA_HINT)
+        esc.last_review_merge_allowed = False
+        return esc
+
+    nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count)
+    nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
+    nxt.head_sha = nxt.last_review_head_sha = sha
+    nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = fps, False, None
+    return nxt
+
+
+def on_resolve_done(
+    state: RunState, outcome: CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
+) -> RunState:
+    """Advance RESOLVING -> REVERIFYING, REVIEWING (dismissed_only), WAITING_HUMAN, or ESCALATED."""
+    del repo_cfg
+    _require_state(state, State.RESOLVING, "on_resolve_done")
+    paths = list(evidence_paths or [])
+    if outcome.triage_report_path and outcome.triage_report_path not in paths:
+        paths.append(outcome.triage_report_path)
+
+    status = outcome.status.strip().lower()
+    if status == "needs_human":
+        return _pause_for_human(state, outcome.summary or "CSR resolve requires human triage confirmation", paths, ["Run factory.cli resume --decision-file <path> or --note '<instruction>' --detach"])
+    if status == "no_actionable_changes":
+        return escalate(state, "NO_PROGRESS", outcome.summary or "CSR resolve had no_actionable_changes", paths)
+    if status == "dismissed_only":
+        if outcome.modified_working_tree:
+            raise ValueError("dismissed_only outcome cannot have modified_working_tree=True")
+        nxt = _transition(state, State.REVIEWING, "resolve_dismissed_only")
+        nxt.csr_post_push_resolve, nxt.pending_human_decision = outcome.csr_post_push_resolve, None
+        return nxt
+    if status == "resolved":
+        if not outcome.modified_working_tree or (state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp):
+            return escalate(state, "NO_PROGRESS", "RESOLVING(status=resolved) made no working-tree changes", paths)
+        nxt = _transition(state, State.REVERIFYING, "resolve_applied")
+        nxt.reverify_origin, nxt.last_stage_tree_fp = ReverifyOrigin.RESOLVING, tree_fp
+        nxt.csr_post_push_resolve, nxt.pending_human_decision, nxt.last_error_summary = outcome.csr_post_push_resolve, None, None
+        return nxt
+    raise ValueError(f"Unsupported CSRResolveOutcome.status: {outcome.status!r}")
+
+
+def on_local_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", evidence_paths: list[str] | None = None) -> RunState:
+    """Advance LOCAL_FIXING -> REVERIFYING(origin=RESOLVING) or ESCALATED(NO_PROGRESS)."""
+    return _finish_fix(state, expected=State.LOCAL_FIXING, origin=ReverifyOrigin.RESOLVING, tree_fp=tree_fp, status=status, fail_code="LOCAL_FIX_FAILED", event="local_fix_done", evidence_paths=evidence_paths)
+
+
+def on_reverify_done(
+    state: RunState, *, passed: bool, repo_cfg: RepoConfig, head_sha: str | None = None,
+    tree_sha: str | None = None, tree_fp: str | None = None, failure_summary: str | None = None,
+    evidence_paths: list[str] | None = None, escalation_code: str | None = None,
+) -> RunState:
+    """Advance REVERIFYING -> REVIEWING on pass, or route by reverify_origin on failure."""
+    _require_state(state, State.REVERIFYING, "on_reverify_done")
+    if state.reverify_origin is None:
+        raise ValueError("REVERIFYING state is missing reverify_origin")
+    paths = list(evidence_paths or [])
+    if passed:
+        nxt = _transition(state, State.REVIEWING, "reverify_passed")
+        nxt.reverify_origin = nxt.csr_post_push_resolve = nxt.last_error_summary = None
+        _apply_refs(nxt, head_sha=head_sha, tree_sha=tree_sha, tree_fp=tree_fp)
+        return nxt
+    if escalation_code:
+        return escalate(state, escalation_code, failure_summary or f"REVERIFYING {escalation_code}", paths)
+    if state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
+        return escalate(state, "POST_REBASE_VERIFY_FAILED", failure_summary or "Post-rebase verification failed", paths)
+    if state.reverify_origin == ReverifyOrigin.RESOLVING:
+        return _route_retry(
+            state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds",
+            target=State.LOCAL_FIXING, event="reverify_failed_to_local_fix",
+            failure_summary=failure_summary or "REVERIFYING failed after RESOLVING", tree_fp=tree_fp, evidence_paths=paths,
+        )
+    return _route_retry(
+        state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds",
+        target=State.CI_FIXING, event="reverify_failed_to_ci_fix",
+        failure_summary=failure_summary or "REVERIFYING failed after CI_FIXING", tree_fp=tree_fp, evidence_paths=paths,
+    )
+
+
+def on_ci_result(
+    state: RunState, *, ci_status: CIStatus, repo_cfg: RepoConfig,
+    tree_fp: str | None = None, evidence_paths: list[str] | None = None,
+) -> RunState:
+    """Advance CI_WAITING -> MERGING (success), CI_WAITING (pending), or CI_FIXING / ESCALATED."""
+    _require_state(state, State.CI_WAITING, "on_ci_result")
+    if state.head_sha and ci_status.head_sha.strip() != state.head_sha.strip():
+        raise ValueError(f"CIStatus head_sha mismatch: state={state.head_sha!r}, ci={ci_status.head_sha!r}")
+    paths, ci_state = list(evidence_paths or []), ci_status.state.strip().upper()
+    if ci_state == "PENDING":
+        return copy.deepcopy(state)
+    if ci_state == "SUCCESS":
+        nxt = _transition(state, State.MERGING, "ci_passed")
+        nxt.last_error_summary = None
+        return nxt
+    if ci_state == "TIMED_OUT":
+        return escalate(state, "CI_TIMEOUT", ci_status.summary or "CI checks timed out", paths)
+    if ci_state in {"FAILURE", "ERROR"}:
+        return _route_retry(
+            state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds",
+            target=State.CI_FIXING, event="ci_failed",
+            failure_summary=ci_status.summary or "Required CI checks failed", tree_fp=tree_fp, evidence_paths=paths,
+        )
+    raise ValueError(f"Unsupported CIStatus.state: {ci_status.state!r}")
+
+
+def on_ci_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", evidence_paths: list[str] | None = None) -> RunState:
+    """Advance CI_FIXING -> REVERIFYING(origin=CI_FIXING) or ESCALATED(NO_PROGRESS)."""
+    return _finish_fix(state, expected=State.CI_FIXING, origin=ReverifyOrigin.CI_FIXING, tree_fp=tree_fp, status=status, fail_code="CI_FIX_FAILED", event="ci_fix_done", evidence_paths=evidence_paths)
+
+
+def on_merge_behind_rebased(
+    state: RunState, *, repo_cfg: RepoConfig, head_sha: str | None = None,
+    tree_fp: str | None = None, conflict: bool = False, evidence_paths: list[str] | None = None,
+) -> RunState:
+    """Handle BEHIND auto-rebase in MERGING -> REVERIFYING(MERGING_REBASE) or ESCALATED."""
+    _require_state(state, State.MERGING, "on_merge_behind_rebased")
+    paths = list(evidence_paths or [])
+    if conflict:
+        return escalate(state, "MERGE_CONFLICT", "Rebase onto base branch had conflicts", paths)
+    nxt = _route_retry(
+        state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds",
+        target=State.REVERIFYING, event="merge_behind_rebased",
+        failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths,
+    )
+    if nxt.state == State.REVERIFYING:
+        nxt.reverify_origin, nxt.last_error_summary = ReverifyOrigin.MERGING_REBASE, None
+        if head_sha is not None:
+            nxt.head_sha = head_sha
+    return nxt
+
+
+def on_merged(state: RunState, *, merge_commit_sha: str | None = None) -> RunState:
+    """Transition MERGING -> MERGED (terminal)."""
+    nxt = _transition(state, State.MERGED, "merged", merge_commit_sha=merge_commit_sha)
+    nxt.escalation = None
+    return nxt
+
+
+def on_aborted(state: RunState, *, reason: str = "Aborted by user") -> RunState:
+    """Transition any non-terminal state -> ABORTED (terminal)."""
+    return _transition(state, State.ABORTED, "aborted", reason=reason)
+
+
+def _infer_budget_key(state: RunState, escalation: EscalationInfo) -> str | None:
+    for key in _BUDGET_KEYS:
+        if key in escalation.reason:
+            return key
+    mapping = {
+        State.VERIFYING: "dev_fix_rounds", State.REVIEWING: "review_rounds",
+        State.CI_WAITING: "ci_fix_rounds", State.MERGING: "rebase_rounds",
+    }
+    if escalation.paused_from_state in mapping:
+        return mapping[escalation.paused_from_state]
+    if escalation.paused_from_state == State.REVERIFYING:
+        return "ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds"
+    return None
+
+
+def apply_resume(
+    state: RunState, repo_cfg: RepoConfig, *, decision_note: str | None = None,
+    decision_file: str | None = None, extra_rounds: int = 0,
+    allow_ratchet_fp: str | None = None, reverify: bool = False,
+) -> RunState:
+    """Resume a WAITING_HUMAN or ESCALATED run according to Spec §6.6."""
+    del repo_cfg
+    if state.state not in PAUSED_STATES:
+        raise ValueError(f"Cannot resume run in non-paused state {state.state.value}")
+    if extra_rounds < 0:
+        raise ValueError(f"extra_rounds must be >= 0, got {extra_rounds}")
+    if state.escalation is None and not reverify:
+        raise ValueError("Paused run is missing escalation.paused_from_state")
+
+    esc = state.escalation
+    target = State.REVERIFYING if reverify else (esc.paused_from_state if esc else State.REVERIFYING)
+    granted_key, granted_rounds = None, 0
+    if state.state == State.ESCALATED and esc is not None:
+        if esc.code == "BUDGET_EXHAUSTED":
+            granted_key, granted_rounds = _infer_budget_key(state, esc), (extra_rounds if extra_rounds > 0 else 1)
+        elif extra_rounds > 0:
+            granted_key, granted_rounds = _infer_budget_key(state, esc), extra_rounds
+
+    nxt = _transition(state, target, "resume", extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
+    nxt.escalation = None
+    if allow_ratchet_fp is not None:
+        if not allow_ratchet_fp.strip():
+            raise ValueError("allow_ratchet_fp must be non-empty when provided")
+        nxt.allowed_ratchet_fingerprint = allow_ratchet_fp.strip()
+    parts = [p for p in [decision_note.strip() if decision_note else ""] if p]
+    if decision_file and decision_file.strip():
+        parts.append(f"decision_file: {decision_file.strip()}")
+    if parts:
+        nxt.pending_human_decision = "\n".join(parts)
+    if target == State.REVERIFYING:
+        nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
+    elif target == State.VERIFYING and nxt.verify_substep is None:
+        nxt.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+    if granted_key is not None and granted_rounds > 0:
+        setattr(nxt.extra_budgets, granted_key, getattr(nxt.extra_budgets, granted_key) + granted_rounds)
+    if state.state == State.ESCALATED and target == State.REVIEWING:
+        nxt.last_review_head_sha, nxt.last_review_blocking_fps = None, []
+    return nxt

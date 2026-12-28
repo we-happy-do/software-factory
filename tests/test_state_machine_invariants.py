@@ -1,0 +1,1092 @@
+"""Invariants & adversarial tests for L2 pure state machine, CSR bridge, and context packager."""
+
+from __future__ import annotations
+
+import copy
+import unittest
+
+from factory.context_pack import render_stage_brief
+from factory.csr_bridge import (
+    CSRVerificationError,
+    evaluate_csr_review,
+    parse_csr_resolve_result,
+)
+from factory.machine import (
+    apply_resume,
+    begin_design,
+    escalate,
+    freeze_design,
+    on_aborted,
+    on_ci_fix_done,
+    on_ci_result,
+    on_implementing_done,
+    on_local_fix_done,
+    on_merge_behind_rebased,
+    on_merged,
+    on_planning_done,
+    on_pr_opened,
+    on_resolve_done,
+    on_reverify_done,
+    on_review_done,
+    on_verifying_step_done,
+    on_workspace_ready,
+    start_planning,
+    validate_commit_message,
+)
+from factory.models import (
+    BudgetsConfig,
+    CIStatus,
+    CSRResolveOutcome,
+    CSRReviewOutcome,
+    DesignRef,
+    IntakeOverrides,
+    IntakeSource,
+    IntakeSpec,
+    RepoConfig,
+    RunState,
+    TargetRepoRef,
+)
+from factory.states import InvalidTransitionError, ReverifyOrigin, State, VerifySubstep
+
+
+def _make_repo_cfg(**budget_overrides: int) -> RepoConfig:
+    budgets = BudgetsConfig(**budget_overrides)
+    return RepoConfig(
+        name="traceboard",
+        root="/tmp/traceboard",
+        base_branch="main",
+        stage_skills={
+            "planning": ["writing-plans"],
+            "implementing": ["subagent-driven-development", "test-driven-development"],
+            "verifying_audit": ["verification-before-completion"],
+            "verifying_visual": ["verification-before-completion"],
+            "reviewing": ["csr::swarm-review"],
+            "resolving": [
+                "csr::pr-comment-resolver",
+                "receiving-code-review",
+                "test-driven-development",
+            ],
+            "local_fixing": ["systematic-debugging", "verification-before-completion"],
+            "ci_fixing": ["systematic-debugging", "verification-before-completion"],
+        },
+        commands={
+            "check": ["npm", "run", "check"],
+            "verify": ["npm", "run", "verify"],
+            "wiki_index_check": ["npm", "run", "wiki:index", "--", "--check"],
+        },
+        budgets=budgets,
+    )
+
+
+def _make_intake(
+    *,
+    frozen: bool = False,
+    spec_path: str = ".factory/runs/r1/design.md",
+    risk_tier: str = "tier_a",
+    ui_touched: bool = False,
+    overrides: IntakeOverrides | None = None,
+) -> IntakeSpec:
+    return IntakeSpec(
+        run_id="20261228-100000-test",
+        created_at="2026-12-28T10:00:00+08:00",
+        source=IntakeSource(type="conversation", ref="session:test", author="owner"),
+        target_repo=TargetRepoRef(name="traceboard", root="/tmp/traceboard", base_branch="main"),
+        title="Add filter preset toolbar",
+        summary="Allow saving and switching filter presets in the workspace table.",
+        design=DesignRef(spec_path=spec_path, frozen=frozen),
+        risk_tier=risk_tier,
+        ui_touched=ui_touched,
+        acceptance_criteria=[
+            "No toolbar wrapping at 1280x800 and 1920x1080",
+            "Filter presets persist across page reloads",
+        ],
+        overrides=overrides or IntakeOverrides(),
+    )
+
+
+def _make_state_in_reviewing(head_sha: str = "sha1", tree_fp: str = "tree1") -> RunState:
+    return RunState(
+        run_id="20261228-100000-test",
+        repo_name="traceboard",
+        state=State.REVIEWING,
+        worktree_path="/tmp/traceboard/.worktrees/factory-test",
+        branch="factory/add-filter-preset",
+        pr_number=42,
+        pr_url="https://github.com/example/traceboard/pull/42",
+        head_sha=head_sha,
+        last_verified_head_sha=head_sha,
+        last_verified_tree_sha="git-tree-1",
+        last_stage_tree_fp=tree_fp,
+    )
+
+
+class TestStateMachineInvariants(unittest.TestCase):
+    def test_freeze_requires_non_empty_design_and_blocks_premature_advance(self) -> None:
+        state = RunState(run_id="r1", repo_name="traceboard", state=State.INTAKE)
+        intake = _make_intake(frozen=False)
+
+        # Cannot freeze directly from INTAKE
+        with self.assertRaises(InvalidTransitionError):
+            freeze_design(state, intake, frozen_at="2026-12-28T10:05:00+08:00")
+
+        designing = begin_design(state)
+        self.assertEqual(designing.state, State.DESIGNING)
+        # Input state must remain immutable
+        self.assertEqual(state.state, State.INTAKE)
+
+        # Unfrozen DESIGNING cannot advance to WORKSPACE_READY
+        with self.assertRaises(InvalidTransitionError):
+            on_workspace_ready(
+                designing,
+                worktree_path="/tmp/wt",
+                branch="factory/x",
+            )
+
+        # Empty design_text or empty spec_path is rejected
+        with self.assertRaises(ValueError):
+            freeze_design(
+                designing,
+                intake,
+                frozen_at="2026-12-28T10:05:00+08:00",
+                design_text="   \n\t  ",
+            )
+        empty_spec_intake = _make_intake(spec_path="   ")
+        with self.assertRaises(ValueError):
+            freeze_design(
+                designing,
+                empty_spec_intake,
+                frozen_at="2026-12-28T10:05:00+08:00",
+            )
+
+        # Valid freeze unlocks WORKSPACE_READY -> PLANNING -> IMPLEMENTING
+        frozen = freeze_design(
+            designing,
+            intake,
+            frozen_at="2026-12-28T10:05:00+08:00",
+            frozen_by="human",
+            design_text="# Approved Design\nDetails...",
+        )
+        self.assertEqual(frozen.state, State.DESIGN_FROZEN)
+
+        # Even in DESIGN_FROZEN, if caller passes an unfrozen intake, fail closed
+        with self.assertRaises(ValueError):
+            on_workspace_ready(
+                frozen,
+                worktree_path="/tmp/wt",
+                branch="factory/x",
+                intake=intake,
+            )
+
+        ready = on_workspace_ready(
+            frozen,
+            worktree_path="/tmp/wt",
+            branch="factory/x",
+            intake=_make_intake(frozen=True),
+        )
+        self.assertEqual(ready.state, State.WORKSPACE_READY)
+        planning = start_planning(ready)
+        self.assertEqual(planning.state, State.PLANNING)
+        impl = on_planning_done(
+            planning,
+            commit_message="feat(table): add filter preset toolbar",
+            tree_fp="tree0",
+        )
+        self.assertEqual(impl.state, State.IMPLEMENTING)
+        self.assertEqual(impl.commit_message, "feat(table): add filter preset toolbar")
+
+    def test_verifying_four_substeps_and_dev_fix_budget(self) -> None:
+        cfg = _make_repo_cfg(max_dev_fix_rounds=2)
+        state = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.IMPLEMENTING,
+            last_stage_tree_fp="tree0",
+        )
+
+        # First implementing succeeds -> VERIFYING(AUDIT_AND_WIKI)
+        v1 = on_implementing_done(state, tree_fp="tree1")
+        self.assertEqual(v1.state, State.VERIFYING)
+        self.assertEqual(v1.verify_substep, VerifySubstep.AUDIT_AND_WIKI)
+
+        # Fail twice -> routes back to IMPLEMENTING, increments dev_fix_rounds
+        retry1 = on_verifying_step_done(
+            v1,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="missing wiki page",
+        )
+        self.assertEqual(retry1.state, State.IMPLEMENTING)
+        self.assertEqual(retry1.budgets.dev_fix_rounds, 1)
+
+        # Retry with unchanged tree_fp triggers NO_PROGRESS
+        stagnant = on_implementing_done(retry1, tree_fp="tree1")
+        self.assertEqual(stagnant.state, State.ESCALATED)
+        self.assertIsNotNone(stagnant.escalation)
+        assert stagnant.escalation is not None
+        self.assertEqual(stagnant.escalation.code, "NO_PROGRESS")
+
+        # Retry with new tree_fp succeeds -> fail again (round 2)
+        v2 = on_implementing_done(retry1, tree_fp="tree2")
+        retry2 = on_verifying_step_done(
+            v2,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="test failure",
+        )
+        self.assertEqual(retry2.state, State.IMPLEMENTING)
+        self.assertEqual(retry2.budgets.dev_fix_rounds, 2)
+
+        # Third failure exceeds max_dev_fix_rounds -> BUDGET_EXHAUSTED
+        v3 = on_implementing_done(retry2, tree_fp="tree3")
+        exhausted = on_verifying_step_done(
+            v3,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="still failing",
+        )
+        self.assertEqual(exhausted.state, State.ESCALATED)
+        assert exhausted.escalation is not None
+        self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
+        self.assertEqual(exhausted.escalation.paused_from_state, State.VERIFYING)
+
+        # Full 4-substep pass with UI evidence enabled -> PR_OPENING
+        s = on_verifying_step_done(
+            v3,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            passed=True,
+            repo_cfg=cfg,
+            commit_message="wip: bad commit msg",
+            fallback_title="add filter preset",
+        )
+        self.assertEqual(s.state, State.VERIFYING)
+        self.assertEqual(s.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
+        self.assertEqual(s.commit_message, "feat(traceboard): add filter preset")
+
+        s = on_verifying_step_done(
+            s,
+            substep=VerifySubstep.COMMIT_AND_VERIFY,
+            passed=True,
+            repo_cfg=cfg,
+            head_sha="sha-verified",
+            tree_sha="tree-verified",
+            ui_evidence_required=True,
+        )
+        self.assertEqual(s.verify_substep, VerifySubstep.CAPTURE_AND_CHECK_UI)
+
+        s = on_verifying_step_done(
+            s,
+            substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+            passed=True,
+            repo_cfg=cfg,
+        )
+        self.assertEqual(s.verify_substep, VerifySubstep.GATES)
+
+        pr_open = on_verifying_step_done(
+            s,
+            substep=VerifySubstep.GATES,
+            passed=True,
+            repo_cfg=cfg,
+        )
+        self.assertEqual(pr_open.state, State.PR_OPENING)
+        self.assertIsNone(pr_open.verify_substep)
+
+        reviewing = on_pr_opened(
+            pr_open,
+            pr_number=10,
+            pr_url="https://github.com/example/traceboard/pull/10",
+            head_sha="sha-verified",
+            ui_evidence_gist_id="gist123",
+        )
+        self.assertEqual(reviewing.state, State.REVIEWING)
+        self.assertEqual(reviewing.ui_evidence_gist_id, "gist123")
+
+    def test_orthogonal_budgets_and_ci_fix_rereview_pass_not_penalized(self) -> None:
+        cfg = _make_repo_cfg(max_review_rounds=3, max_ci_fix_rounds=2)
+        state = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
+
+        # 3 failed review rounds -> review_rounds == 3
+        for idx in range(1, 4):
+            sha = f"sha{idx}"
+            next_sha = f"sha{idx + 1}"
+            state = on_review_done(
+                state,
+                CSRReviewOutcome(
+                    head_sha=sha,
+                    merge_allowed=False,
+                    score=3,
+                    open_blocking_fps=[f"fp-{idx}"],
+                    blocking_count=1,
+                ),
+                cfg,
+            )
+            self.assertEqual(state.state, State.RESOLVING)
+            self.assertEqual(state.budgets.review_rounds, idx)
+
+            state = on_resolve_done(
+                state,
+                CSRResolveOutcome(status="resolved", modified_working_tree=True),
+                tree_fp=f"tree-fix-{idx}",
+                repo_cfg=cfg,
+            )
+            self.assertEqual(state.state, State.REVERIFYING)
+            state = on_reverify_done(
+                state,
+                passed=True,
+                repo_cfg=cfg,
+                head_sha=next_sha,
+                tree_sha=f"git-tree-{idx + 1}",
+                tree_fp=f"tree-fix-{idx}",
+            )
+            self.assertEqual(state.state, State.REVIEWING)
+
+        self.assertEqual(state.budgets.review_rounds, 3)
+
+        # Round 4 passes -> advances to CI_WAITING without escalation
+        ci_wait = on_review_done(
+            state,
+            CSRReviewOutcome(
+                head_sha="sha4",
+                merge_allowed=True,
+                score=5,
+                open_blocking_fps=[],
+                blocking_count=0,
+            ),
+            cfg,
+        )
+        self.assertEqual(ci_wait.state, State.CI_WAITING)
+        self.assertEqual(ci_wait.budgets.review_rounds, 3)
+
+        # CI fails -> CI_FIXING -> REVERIFYING -> mandatory REVIEWING
+        ci_fix = on_ci_result(
+            ci_wait,
+            ci_status=CIStatus(head_sha="sha4", state="FAILURE", summary="lint failed"),
+            repo_cfg=cfg,
+        )
+        self.assertEqual(ci_fix.state, State.CI_FIXING)
+        self.assertEqual(ci_fix.budgets.ci_fix_rounds, 1)
+
+        reverify = on_ci_fix_done(ci_fix, tree_fp="tree-ci-fix-1")
+        self.assertEqual(reverify.state, State.REVERIFYING)
+        self.assertEqual(reverify.reverify_origin, ReverifyOrigin.CI_FIXING)
+
+        rereview = on_reverify_done(
+            reverify,
+            passed=True,
+            repo_cfg=cfg,
+            head_sha="sha5",
+            tree_sha="git-tree-5",
+            tree_fp="tree-ci-fix-1",
+        )
+        self.assertEqual(rereview.state, State.REVIEWING)
+        self.assertEqual(rereview.budgets.review_rounds, 3)
+
+        # Post-CI re-review PASSES -> must advance to CI_WAITING despite review_rounds == 3!
+        ci_wait_again = on_review_done(
+            rereview,
+            CSRReviewOutcome(
+                head_sha="sha5",
+                merge_allowed=True,
+                score=5,
+                open_blocking_fps=[],
+                blocking_count=0,
+            ),
+            cfg,
+        )
+        self.assertEqual(ci_wait_again.state, State.CI_WAITING)
+        self.assertEqual(ci_wait_again.budgets.review_rounds, 3)
+
+        # Conversely, if post-CI re-review FAILS -> escalates BUDGET_EXHAUSTED
+        escalated = on_review_done(
+            rereview,
+            CSRReviewOutcome(
+                head_sha="sha5",
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp-new"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(escalated.state, State.ESCALATED)
+        assert escalated.escalation is not None
+        self.assertEqual(escalated.escalation.code, "BUDGET_EXHAUSTED")
+        self.assertEqual(escalated.escalation.paused_from_state, State.REVIEWING)
+
+    def test_reverify_failure_from_resolving_routes_to_local_fixing_not_resolving(self) -> None:
+        cfg = _make_repo_cfg(max_review_rounds=3, max_local_fix_rounds=2)
+        state = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
+
+        # Enter RESOLVING (review_rounds -> 1), resolve with code changes -> REVERIFYING(RESOLVING)
+        state = on_review_done(
+            state,
+            CSRReviewOutcome(
+                head_sha="sha1",
+                merge_allowed=False,
+                score=3,
+                open_blocking_fps=["fp-1"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        state = on_resolve_done(
+            state,
+            CSRResolveOutcome(status="resolved", modified_working_tree=True),
+            tree_fp="tree2",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(state.state, State.REVERIFYING)
+        self.assertEqual(state.reverify_origin, ReverifyOrigin.RESOLVING)
+        self.assertEqual(state.budgets.review_rounds, 1)
+        self.assertEqual(state.budgets.local_fix_rounds, 0)
+
+        # Failure 1 -> LOCAL_FIXING (NEVER RESOLVING), review_rounds preserved
+        lf1 = on_reverify_done(
+            state,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="unit test failed",
+        )
+        self.assertEqual(lf1.state, State.LOCAL_FIXING)
+        self.assertEqual(lf1.budgets.local_fix_rounds, 1)
+        self.assertEqual(lf1.budgets.review_rounds, 1)
+
+        # LOCAL_FIXING with unchanged tree triggers NO_PROGRESS
+        stagnant = on_local_fix_done(lf1, tree_fp="tree2")
+        self.assertEqual(stagnant.state, State.ESCALATED)
+        assert stagnant.escalation is not None
+        self.assertEqual(stagnant.escalation.code, "NO_PROGRESS")
+
+        # LOCAL_FIXING with new tree -> REVERIFYING -> Failure 2 -> LOCAL_FIXING (round 2)
+        rv2 = on_local_fix_done(lf1, tree_fp="tree3")
+        self.assertEqual(rv2.state, State.REVERIFYING)
+        lf2 = on_reverify_done(
+            rv2,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="typecheck failed",
+        )
+        self.assertEqual(lf2.state, State.LOCAL_FIXING)
+        self.assertEqual(lf2.budgets.local_fix_rounds, 2)
+        self.assertEqual(lf2.budgets.review_rounds, 1)
+
+        # Failure 3 exceeds max_local_fix_rounds -> BUDGET_EXHAUSTED
+        rv3 = on_local_fix_done(lf2, tree_fp="tree4")
+        exhausted = on_reverify_done(
+            rv3,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="still failing",
+        )
+        self.assertEqual(exhausted.state, State.ESCALATED)
+        assert exhausted.escalation is not None
+        self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
+        self.assertEqual(exhausted.escalation.paused_from_state, State.REVERIFYING)
+
+        # Passing REVERIFYING -> REVIEWING -> next failing review resets local_fix_rounds to 0
+        back_to_review = on_reverify_done(
+            rv3,
+            passed=True,
+            repo_cfg=cfg,
+            head_sha="sha2",
+            tree_sha="git-tree-2",
+            tree_fp="tree4",
+        )
+        self.assertEqual(back_to_review.budgets.local_fix_rounds, 2)
+        next_resolve = on_review_done(
+            back_to_review,
+            CSRReviewOutcome(
+                head_sha="sha2",
+                merge_allowed=False,
+                score=3,
+                open_blocking_fps=["fp-2"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(next_resolve.state, State.RESOLVING)
+        self.assertEqual(next_resolve.budgets.local_fix_rounds, 0)
+
+    def test_dismissed_only_routes_directly_to_reviewing_and_fingerprint_stagnation_triggers_no_progress(
+        self,
+    ) -> None:
+        cfg = _make_repo_cfg(max_review_rounds=3)
+        state = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
+
+        # Review 1 fails with ["fp-a", "fp-b"]
+        resolving = on_review_done(
+            state,
+            CSRReviewOutcome(
+                head_sha="sha1",
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp-b", "fp-a"],
+                blocking_count=2,
+            ),
+            cfg,
+        )
+        self.assertEqual(resolving.state, State.RESOLVING)
+        self.assertEqual(resolving.last_review_blocking_fps, ["fp-a", "fp-b"])
+
+        # dismissed_only with unchanged tree_fp routes directly to REVIEWING (no false NO_PROGRESS)
+        rereview = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(status="dismissed_only", modified_working_tree=False),
+            tree_fp="tree1",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(rereview.state, State.REVIEWING)
+
+        # Consecutive review with identical (head_sha, open_blocking_fps) -> immediate NO_PROGRESS
+        stagnant = on_review_done(
+            rereview,
+            CSRReviewOutcome(
+                head_sha="sha1",
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp-a", "fp-b"],
+                blocking_count=2,
+            ),
+            cfg,
+        )
+        self.assertEqual(stagnant.state, State.ESCALATED)
+        assert stagnant.escalation is not None
+        self.assertEqual(stagnant.escalation.code, "NO_PROGRESS")
+        # Must NOT burn additional review rounds
+        self.assertEqual(stagnant.budgets.review_rounds, 1)
+
+    def test_tree_stagnation_triggers_no_progress(self) -> None:
+        cfg = _make_repo_cfg()
+
+        # RESOLVING(status="resolved") with unchanged tree_fp -> NO_PROGRESS
+        resolving = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.RESOLVING,
+            last_stage_tree_fp="tree-same",
+        )
+        esc1 = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(status="resolved", modified_working_tree=True),
+            tree_fp="tree-same",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(esc1.state, State.ESCALATED)
+        assert esc1.escalation is not None
+        self.assertEqual(esc1.escalation.code, "NO_PROGRESS")
+
+        # RESOLVING(status="no_actionable_changes") -> NO_PROGRESS
+        esc2 = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(status="no_actionable_changes", modified_working_tree=False),
+            tree_fp="tree-same",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(esc2.state, State.ESCALATED)
+        assert esc2.escalation is not None
+        self.assertEqual(esc2.escalation.code, "NO_PROGRESS")
+
+        # CI_FIXING with unchanged tree_fp -> NO_PROGRESS
+        ci_fixing = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.CI_FIXING,
+            last_stage_tree_fp="tree-ci",
+        )
+        esc3 = on_ci_fix_done(ci_fixing, tree_fp="tree-ci")
+        self.assertEqual(esc3.state, State.ESCALATED)
+        assert esc3.escalation is not None
+        self.assertEqual(esc3.escalation.code, "NO_PROGRESS")
+
+    def test_behind_auto_rebase_respects_max_rebase_rounds(self) -> None:
+        cfg = _make_repo_cfg(max_rebase_rounds=2)
+        state = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.MERGING,
+            head_sha="sha1",
+            last_stage_tree_fp="tree1",
+        )
+
+        # Conflict during rebase immediately escalates MERGE_CONFLICT
+        conflict = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=True)
+        self.assertEqual(conflict.state, State.ESCALATED)
+        assert conflict.escalation is not None
+        self.assertEqual(conflict.escalation.code, "MERGE_CONFLICT")
+
+        # Rebase round 1 -> REVERIFYING(MERGING_REBASE)
+        rv1 = on_merge_behind_rebased(state, repo_cfg=cfg, head_sha="sha2", tree_fp="tree2")
+        self.assertEqual(rv1.state, State.REVERIFYING)
+        self.assertEqual(rv1.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+        self.assertEqual(rv1.budgets.rebase_rounds, 1)
+
+        # Post-rebase verify failure immediately escalates POST_REBASE_VERIFY_FAILED
+        post_fail = on_reverify_done(
+            rv1,
+            passed=False,
+            repo_cfg=cfg,
+            failure_summary="tests broke after rebase",
+        )
+        self.assertEqual(post_fail.state, State.ESCALATED)
+        assert post_fail.escalation is not None
+        self.assertEqual(post_fail.escalation.code, "POST_REBASE_VERIFY_FAILED")
+
+        # Complete round 1 -> back to MERGING -> Rebase round 2 -> back to MERGING -> Round 3 exhausts budget
+        s = on_reverify_done(rv1, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="t2")
+        s = on_review_done(
+            s, CSRReviewOutcome(head_sha="sha2", merge_allowed=True, score=5), cfg
+        )
+        s = on_ci_result(s, ci_status=CIStatus(head_sha="sha2", state="SUCCESS"), repo_cfg=cfg)
+        self.assertEqual(s.state, State.MERGING)
+
+        rv2 = on_merge_behind_rebased(s, repo_cfg=cfg, head_sha="sha3", tree_fp="tree3")
+        self.assertEqual(rv2.budgets.rebase_rounds, 2)
+        s2 = on_reverify_done(rv2, passed=True, repo_cfg=cfg, head_sha="sha3", tree_sha="t3")
+        s2 = on_review_done(
+            s2, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg
+        )
+        s2 = on_ci_result(s2, ci_status=CIStatus(head_sha="sha3", state="SUCCESS"), repo_cfg=cfg)
+
+        exhausted = on_merge_behind_rebased(s2, repo_cfg=cfg, head_sha="sha4", tree_fp="tree4")
+        self.assertEqual(exhausted.state, State.ESCALATED)
+        assert exhausted.escalation is not None
+        self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
+
+        # Merging succeeds -> MERGED terminal state; abort from active -> ABORTED terminal state
+        merged = on_merged(s2, merge_commit_sha="merge-sha-99")
+        self.assertEqual(merged.state, State.MERGED)
+        with self.assertRaises(InvalidTransitionError):
+            on_aborted(merged)
+
+    def test_resume_semantics_waiting_human_and_escalated(self) -> None:
+        cfg = _make_repo_cfg(max_review_rounds=3)
+
+        # 1) WAITING_HUMAN resume re-enters RESOLVING without penalizing review_rounds
+        resolving = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.RESOLVING,
+            head_sha="sha1",
+            last_stage_tree_fp="tree1",
+        )
+        resolving.budgets.review_rounds = 1
+        waiting = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(
+                status="needs_human",
+                triage_report_path="/tmp/triage.md",
+                summary="Confirm P1 fix scope",
+            ),
+            tree_fp="tree1",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(waiting.state, State.WAITING_HUMAN)
+
+        resumed_human = apply_resume(
+            waiting,
+            cfg,
+            decision_note="Adopt P0 and P1, dismiss P2",
+        )
+        self.assertEqual(resumed_human.state, State.RESOLVING)
+        self.assertEqual(resumed_human.budgets.review_rounds, 1)
+        self.assertEqual(resumed_human.pending_human_decision, "Adopt P0 and P1, dismiss P2")
+        self.assertIsNone(resumed_human.escalation)
+
+        # 2) ESCALATED(BUDGET_EXHAUSTED) adds extra_rounds and re-enters paused_from_state
+        reviewing = _make_state_in_reviewing(head_sha="sha4", tree_fp="tree4")
+        reviewing.budgets.review_rounds = 3
+        esc_budget = on_review_done(
+            reviewing,
+            CSRReviewOutcome(
+                head_sha="sha4",
+                merge_allowed=False,
+                score=3,
+                open_blocking_fps=["fp-4"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(esc_budget.state, State.ESCALATED)
+        assert esc_budget.escalation is not None
+        self.assertEqual(esc_budget.escalation.code, "BUDGET_EXHAUSTED")
+
+        # Default extra_rounds=0 grants +1 on BUDGET_EXHAUSTED
+        resumed_default = apply_resume(esc_budget, cfg)
+        self.assertEqual(resumed_default.state, State.REVIEWING)
+        self.assertEqual(resumed_default.extra_budgets.review_rounds, 1)
+
+        # Explicit extra_rounds=2 grants +2
+        resumed_extra = apply_resume(esc_budget, cfg, extra_rounds=2)
+        self.assertEqual(resumed_extra.state, State.REVIEWING)
+        self.assertEqual(resumed_extra.extra_budgets.review_rounds, 2)
+
+        # Re-evaluating the same failing review now succeeds in routing to RESOLVING
+        after_grant = on_review_done(
+            resumed_extra,
+            CSRReviewOutcome(
+                head_sha="sha4",
+                merge_allowed=False,
+                score=3,
+                open_blocking_fps=["fp-4"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(after_grant.state, State.RESOLVING)
+        self.assertEqual(after_grant.budgets.review_rounds, 4)
+
+        # 3) --reverify jumps directly to REVERIFYING; --allow-ratchet-once sets allowed_ratchet_fingerprint
+        esc_ratchet = escalate(
+            RunState(run_id="r1", repo_name="traceboard", state=State.VERIFYING),
+            code="RATCHET_VIOLATION",
+            reason="ratchet-baseline.json modified",
+            evidence_paths=["tests/arch/ratchet-baseline.json"],
+        )
+        resumed_reverify = apply_resume(
+            esc_ratchet,
+            cfg,
+            allow_ratchet_fp="sha256:abc123",
+            reverify=True,
+            decision_file="/tmp/approval.txt",
+        )
+        self.assertEqual(resumed_reverify.state, State.REVERIFYING)
+        self.assertEqual(resumed_reverify.reverify_origin, ReverifyOrigin.RESOLVING)
+        self.assertEqual(resumed_reverify.allowed_ratchet_fingerprint, "sha256:abc123")
+        self.assertIn("/tmp/approval.txt", resumed_reverify.pending_human_decision or "")
+
+        # Resuming an active state must fail
+        with self.assertRaises(ValueError):
+            apply_resume(resumed_reverify, cfg)
+
+    def test_csr_bridge_rejects_stale_sha_and_malformed_final_json(self) -> None:
+        valid_review_result = {
+            "status": "completed",
+            "csr_run_dir": "/tmp/csr/run-1",
+            "final_json_path": "/tmp/csr/run-1/final.json",
+            "publish_json_path": "/tmp/csr/run-1/publish.json",
+            "summary": "Review complete",
+        }
+        valid_preflight = {
+            "pr_info": {
+                "number": 42,
+                "head_sha": "abcdef1234567890",
+            }
+        }
+        valid_final = {
+            "strictness": 2,
+            "score_result": {
+                "score": 3,
+                "verdict": "Implementation issues",
+                "merge_allowed": False,
+                "blocking_counts": {"P0": 0, "P1": 1, "P2": 0},
+            },
+            "findings": [
+                {
+                    "id": "F-1",
+                    "fp": "fp-p1-open",
+                    "severity": "P1",
+                    "diff_scope": "in_diff",
+                    "status": "open",
+                },
+                {
+                    "id": "F-2",
+                    "fp": "fp-p2-advisory",
+                    "severity": "P2",
+                    "diff_scope": "in_diff",
+                    "status": "open",
+                },
+                {
+                    "id": "F-3",
+                    "fp": "fp-p0-addressed",
+                    "severity": "P0",
+                    "diff_scope": "in_diff",
+                    "status": "addressed",
+                },
+            ],
+        }
+
+        outcome = evaluate_csr_review(
+            valid_review_result,
+            valid_preflight,
+            valid_final,
+            expected_head_sha="abcdef1234567890",
+        )
+        self.assertFalse(outcome.merge_allowed)
+        self.assertEqual(outcome.score, 3)
+        self.assertEqual(outcome.blocking_count, 1)
+        self.assertEqual(outcome.open_blocking_fps, ["fp-p1-open"])
+        self.assertEqual(outcome.csr_run_dir, "/tmp/csr/run-1")
+
+        # Strictness=1 makes in_diff P2 blocking too
+        strict_final = copy.deepcopy(valid_final)
+        strict_final["strictness"] = 1
+        strict_final["score_result"]["blocking_counts"] = {"P0": 0, "P1": 1, "P2": 1}
+        strict_outcome = evaluate_csr_review(
+            valid_review_result,
+            valid_preflight,
+            strict_final,
+            expected_head_sha="abcdef1234567890",
+        )
+        self.assertEqual(strict_outcome.open_blocking_fps, ["fp-p1-open", "fp-p2-advisory"])
+        self.assertEqual(strict_outcome.blocking_count, 2)
+
+        # Mismatched head_sha -> CSRVerificationError (Review Focus #5)
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                valid_review_result,
+                valid_preflight,
+                valid_final,
+                expected_head_sha="0000000000000000",
+            )
+
+        # Missing merge_allowed -> CSRVerificationError
+        bad_missing_merge = copy.deepcopy(valid_final)
+        del bad_missing_merge["score_result"]["merge_allowed"]
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                valid_review_result,
+                valid_preflight,
+                bad_missing_merge,
+                expected_head_sha="abcdef1234567890",
+            )
+
+        # Non-bool merge_allowed (e.g. "true" or 1) -> CSRVerificationError
+        for bad_val in ("true", 1, None):
+            bad_type = copy.deepcopy(valid_final)
+            bad_type["score_result"]["merge_allowed"] = bad_val
+            with self.assertRaises(CSRVerificationError):
+                evaluate_csr_review(
+                    valid_review_result,
+                    valid_preflight,
+                    bad_type,
+                    expected_head_sha="abcdef1234567890",
+                )
+
+        # Contradictory merge_allowed=True with blocking_counts > 0 -> CSRVerificationError
+        contradictory = copy.deepcopy(valid_final)
+        contradictory["score_result"]["merge_allowed"] = True
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                valid_review_result,
+                valid_preflight,
+                contradictory,
+                expected_head_sha="abcdef1234567890",
+            )
+
+        # Malformed findings container -> CSRVerificationError
+        bad_findings = copy.deepcopy(valid_final)
+        bad_findings["findings"] = "not-a-list"
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                valid_review_result,
+                valid_preflight,
+                bad_findings,
+                expected_head_sha="abcdef1234567890",
+            )
+
+        # Resolve result parser checks
+        res = parse_csr_resolve_result(
+            {
+                "status": "resolved",
+                "modified_working_tree": True,
+                "triage_report_path": "/tmp/triage.md",
+                "csr_post_push_resolve": {"thread_ids": ["t1"]},
+                "summary": "Fixed P1",
+            }
+        )
+        self.assertEqual(res.status, "resolved")
+        self.assertTrue(res.modified_working_tree)
+        self.assertEqual(res.csr_post_push_resolve, {"thread_ids": ["t1"]})
+
+        with self.assertRaises(CSRVerificationError):
+            parse_csr_resolve_result({"status": "unknown_status"})
+        with self.assertRaises(CSRVerificationError):
+            parse_csr_resolve_result({"status": "dismissed_only", "modified_working_tree": True})
+
+    def test_context_pack_embeds_superpowers_headless_contract_and_caps_bytes(self) -> None:
+        cfg = _make_repo_cfg(brief_max_bytes=4096)
+        intake = _make_intake(frozen=True, risk_tier="tier_b", ui_touched=True)
+        state = RunState(
+            run_id=intake.run_id,
+            repo_name=cfg.name,
+            state=State.IMPLEMENTING,
+            branch="factory/add-filter-preset",
+            worktree_path="/tmp/traceboard/.worktrees/factory-test",
+        )
+
+        # Long failure summary with multibyte UTF-8 characters to force truncation
+        huge_failure = ("错误日志行：测试失败细节 " * 400).strip()
+        brief = render_stage_brief(
+            stage=State.IMPLEMENTING,
+            substep=None,
+            intake=intake,
+            state=state,
+            repo_cfg=cfg,
+            result_path="/tmp/run/results/implementing-r1.json",
+            failure_summary=huge_failure,
+            human_decision="保持现有表格列宽不变",
+        )
+
+        self.assertLessEqual(len(brief.encode("utf-8")), cfg.budgets.brief_max_bytes)
+        self.assertIn("subagent-driven-development", brief)
+        self.assertIn("test-driven-development", brief)
+        self.assertIn("git commit", brief)
+        self.assertIn("git push", brief)
+        self.assertIn("finishing-a-development-branch", brief)
+        self.assertIn("/tmp/run/results/implementing-r1.json", brief)
+        self.assertIn("保持现有表格列宽不变", brief)
+
+        # Verify tier_b vs tier_a audit depth in VERIFYING(AUDIT_AND_WIKI)
+        audit_b = render_stage_brief(
+            stage=State.VERIFYING,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            intake=_make_intake(frozen=True, risk_tier="tier_b"),
+            state=state,
+            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
+            result_path="/tmp/run/results/audit.json",
+        )
+        audit_a = render_stage_brief(
+            stage=State.VERIFYING,
+            substep=VerifySubstep.AUDIT_AND_WIKI,
+            intake=_make_intake(frozen=True, risk_tier="tier_a"),
+            state=state,
+            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
+            result_path="/tmp/run/results/audit.json",
+        )
+        self.assertIn("verification-before-completion", audit_b)
+        self.assertIn("tier_b", audit_b)
+        self.assertIn("tier_a", audit_a)
+        self.assertNotEqual(audit_b, audit_a)
+
+        # Verify intake skill override applies to REVIEWING / RESOLVING
+        override_intake = _make_intake(
+            frozen=True,
+            overrides=IntakeOverrides(
+                csr_review_skill="csr::custom-review",
+                csr_resolve_skill="csr::auto-resolver",
+            ),
+        )
+        rev_brief = render_stage_brief(
+            stage=State.REVIEWING,
+            substep=None,
+            intake=override_intake,
+            state=_make_state_in_reviewing(),
+            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
+            result_path="/tmp/run/results/review.json",
+        )
+        self.assertIn("csr::custom-review", rev_brief)
+
+        res_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=override_intake,
+            state=_make_state_in_reviewing(),
+            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
+            result_path="/tmp/run/results/resolve.json",
+        )
+        self.assertIn("csr::auto-resolver", res_brief)
+        self.assertIn("receiving-code-review", res_brief)
+
+    def test_validate_commit_message(self) -> None:
+        self.assertEqual(
+            validate_commit_message("feat(ui): add filter presets", "traceboard", "fallback"),
+            "feat(ui): add filter presets",
+        )
+        self.assertEqual(
+            validate_commit_message("wip: temporary hack", "traceboard", "Add filter presets"),
+            "feat(traceboard): Add filter presets",
+        )
+        self.assertEqual(
+            validate_commit_message("Merge branch 'main'", "traceboard", "Add filter presets"),
+            "feat(traceboard): Add filter presets",
+        )
+        self.assertEqual(
+            validate_commit_message(None, "traceboard", "Add filter presets"),
+            "feat(traceboard): Add filter presets",
+        )
+
+    def test_ci_edge_cases_and_reverify_from_ci_fixing_budget(self) -> None:
+        cfg = _make_repo_cfg(max_ci_fix_rounds=2)
+        ci_wait = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.CI_WAITING,
+            head_sha="sha1",
+            last_stage_tree_fp="tree1",
+        )
+
+        # PENDING keeps state in CI_WAITING
+        still_waiting = on_ci_result(
+            ci_wait, ci_status=CIStatus(head_sha="sha1", state="PENDING"), repo_cfg=cfg
+        )
+        self.assertEqual(still_waiting.state, State.CI_WAITING)
+
+        # Stale CIStatus head_sha rejected
+        with self.assertRaises(ValueError):
+            on_ci_result(
+                ci_wait, ci_status=CIStatus(head_sha="other-sha", state="SUCCESS"), repo_cfg=cfg
+            )
+
+        # TIMED_OUT escalates CI_TIMEOUT
+        timed_out = on_ci_result(
+            ci_wait, ci_status=CIStatus(head_sha="sha1", state="TIMED_OUT"), repo_cfg=cfg
+        )
+        self.assertEqual(timed_out.state, State.ESCALATED)
+        assert timed_out.escalation is not None
+        self.assertEqual(timed_out.escalation.code, "CI_TIMEOUT")
+
+        # CI failure -> CI_FIXING (1) -> REVERIFYING(CI_FIXING) failure -> CI_FIXING (2) -> exhausts
+        fix1 = on_ci_result(
+            ci_wait, ci_status=CIStatus(head_sha="sha1", state="FAILURE"), repo_cfg=cfg
+        )
+        self.assertEqual(fix1.budgets.ci_fix_rounds, 1)
+        rv1 = on_ci_fix_done(fix1, tree_fp="tree2")
+        fix2 = on_reverify_done(rv1, passed=False, repo_cfg=cfg, failure_summary="still broken")
+        self.assertEqual(fix2.state, State.CI_FIXING)
+        self.assertEqual(fix2.budgets.ci_fix_rounds, 2)
+        rv2 = on_ci_fix_done(fix2, tree_fp="tree3")
+        exhausted = on_reverify_done(rv2, passed=False, repo_cfg=cfg, failure_summary="still broken")
+        self.assertEqual(exhausted.state, State.ESCALATED)
+        assert exhausted.escalation is not None
+        self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
+
+    def test_csr_bridge_alternate_findings_keys_and_id_fallback(self) -> None:
+        outcome = evaluate_csr_review(
+            {"status": "completed"},
+            {"pr_info": {"head_sha": "sha99"}},
+            {
+                "score_result": {
+                    "score": 2,
+                    "merge_allowed": False,
+                    "blocking_counts": {"P0": 1, "P1": 0, "P2": 0},
+                },
+                "open_findings": [
+                    {"id": "FIND-001", "severity": "P0", "status": "still_open"},
+                ],
+            },
+            expected_head_sha="sha99",
+        )
+        self.assertEqual(outcome.open_blocking_fps, ["FIND-001"])
+        self.assertEqual(outcome.blocking_count, 1)
+
+        # Missing both fp and id on an open blocking finding -> CSRVerificationError
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                {"status": "completed"},
+                {"pr_info": {"head_sha": "sha99"}},
+                {
+                    "score_result": {
+                        "score": 2,
+                        "merge_allowed": False,
+                        "blocking_counts": {"P0": 1},
+                    },
+                    "tracked_findings": [{"severity": "P0", "status": "open"}],
+                },
+                expected_head_sha="sha99",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
