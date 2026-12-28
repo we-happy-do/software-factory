@@ -289,8 +289,8 @@ def render_stage_brief(
         body_bytes = len(body.encode("utf-8"))
         avail_for_this = remaining - sec_overhead
         if slots_left > 1:
-            fair_cap = max(avail_for_this // slots_left, 256)
-            budget = min(avail_for_this, body_bytes) if body_bytes <= fair_cap else fair_cap
+            fair_cap = min(avail_for_this, max(avail_for_this // slots_left, 256))
+            budget = min(avail_for_this, body_bytes, fair_cap)
         else:
             budget = avail_for_this
         clipped_body = _truncate_utf8(body, budget)

@@ -11,7 +11,7 @@ OPEN_FINDING_STATUSES: frozenset[str] = frozenset({"open", "still_open", "author
 VALID_RESOLVE_STATUSES: frozenset[str] = frozenset(
     {"resolved", "dismissed_only", "needs_human", "no_actionable_changes"}
 )
-_FAILED_REVIEW_STATUSES: frozenset[str] = frozenset({"failed", "error"})
+_ALLOWED_REVIEW_STATUSES: frozenset[str] = frozenset({"completed", "ok", "passed"})
 _FINDINGS_KEYS: tuple[str, ...] = ("findings", "open_findings", "tracked_findings")
 
 
@@ -144,8 +144,11 @@ def evaluate_csr_review(
     fin_map = _require_mapping(final_data, "final_data")
 
     review_status = _optional_str(res_map, "status", "review_result")
-    if review_status is not None and review_status.lower() in _FAILED_REVIEW_STATUSES:
-        raise CSRVerificationError(f"CSR review stage reported failure status: {review_status!r}")
+    if review_status is not None and review_status.lower() not in _ALLOWED_REVIEW_STATUSES:
+        allowed = ", ".join(sorted(_ALLOWED_REVIEW_STATUSES))
+        raise CSRVerificationError(
+            f"Unsupported CSR review_result.status {review_status!r}; expected one of: {allowed}"
+        )
 
     pr_info = _require_mapping(pre_map.get("pr_info"), "preflight_data.pr_info")
     preflight_sha = _require_non_empty_str(pr_info, "head_sha", "preflight_data.pr_info")
@@ -186,6 +189,11 @@ def evaluate_csr_review(
         raise CSRVerificationError(
             "Inconsistent CSR final.json: merge_allowed=True while blocking findings remain "
             f"(blocking_total={blocking_total}, open_blocking_fps={len(open_blocking_fps)})"
+        )
+    if blocking_total > 0 and not open_blocking_fps:
+        raise CSRVerificationError(
+            "Inconsistent CSR final.json: blocking_counts indicates blocking findings "
+            f"(blocking_total={blocking_total}) but no open blocking findings with fingerprints were found"
         )
 
     effective_blocking_count = (

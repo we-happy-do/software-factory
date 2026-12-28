@@ -50,7 +50,9 @@ def _require_state(state: RunState, expected: State, fn_name: str) -> None:
         raise InvalidTransitionError(state.state, expected, f"{fn_name} requires {expected.value}")
 
 
-def _transition(state: RunState, dst: State, event: str, **extra: Any) -> RunState:
+def _transition(state: RunState, dst: State, event: str, *, expected: State | None = None, **extra: Any) -> RunState:
+    if expected is not None:
+        _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
     nxt.state, nxt.active_agent = dst, None
@@ -72,10 +74,7 @@ def _effective_max(state: RunState, repo_cfg: RepoConfig, counter: str, max_attr
 
 def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
     nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", reason=reason)
-    nxt.escalation = EscalationInfo(
-        code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state,
-        evidence_paths=list(evidence_paths), suggested_actions=list(actions),
-    )
+    nxt.escalation = EscalationInfo(code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(actions))
     return nxt
 
 
@@ -101,16 +100,19 @@ def _route_retry(
 
 def _finish_fix(
     state: RunState, *, expected: State, origin: ReverifyOrigin, tree_fp: str, status: str,
-    fail_code: str, event: str, evidence_paths: list[str] | None,
+    fail_code: str, event: str, needs_human_reason: str | None, evidence_paths: list[str] | None,
 ) -> RunState:
     _require_state(state, expected, event)
-    paths = list(evidence_paths or [])
-    if status.strip().lower() not in _SUCCESS_STATUSES:
+    paths, norm = list(evidence_paths or []), status.strip().lower()
+    if norm == "needs_human":
+        return _pause_for_human(state, needs_human_reason or f"{expected.value} stage requested human decision", paths, ["Run factory.cli resume --note '<instruction>' --detach"])
+    if norm not in _SUCCESS_STATUSES:
         return escalate(state, fail_code, f"{expected.value} failed: {status!r}", paths)
     if state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
         return escalate(state, "NO_PROGRESS", f"{expected.value} made no working-tree changes", paths)
     nxt = _transition(state, State.REVERIFYING, event)
-    nxt.reverify_origin, nxt.last_stage_tree_fp, nxt.last_error_summary = origin, tree_fp, None
+    nxt.reverify_origin, nxt.last_stage_tree_fp = origin, tree_fp
+    nxt.last_error_summary = nxt.pending_human_decision = None
     return nxt
 
 
@@ -127,14 +129,14 @@ def validate_commit_message(msg: str | None, fallback_scope: str, fallback_title
 
 def begin_design(state: RunState) -> RunState:
     """Transition INTAKE -> DESIGNING."""
-    return _transition(state, State.DESIGNING, "begin_design")
+    return _transition(state, State.DESIGNING, "begin_design", expected=State.INTAKE)
 
 
 def freeze_design(
     state: RunState, intake: IntakeSpec, *, frozen_at: str, frozen_by: str = "human", design_text: str | None = None,
 ) -> RunState:
     """Freeze a non-empty approved design: DESIGNING -> DESIGN_FROZEN."""
-    assert_transition(state.state, State.DESIGN_FROZEN)
+    _require_state(state, State.DESIGNING, "freeze_design")
     intake.validate()
     if design_text is not None and not design_text.strip():
         raise ValueError("Design document content must be non-empty before freezing")
@@ -150,7 +152,7 @@ def on_workspace_ready(
     base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None,
 ) -> RunState:
     """Transition DESIGN_FROZEN -> WORKSPACE_READY once worktree and setup succeed."""
-    assert_transition(state.state, State.WORKSPACE_READY)
+    _require_state(state, State.DESIGN_FROZEN, "on_workspace_ready")
     if intake is not None and not intake.design.frozen:
         raise ValueError("Cannot advance to WORKSPACE_READY while intake.design.frozen is False")
     if not worktree_path.strip() or not branch.strip():
@@ -166,7 +168,7 @@ def on_workspace_ready(
 
 def start_planning(state: RunState) -> RunState:
     """Transition WORKSPACE_READY -> PLANNING."""
-    return _transition(state, State.PLANNING, "start_planning")
+    return _transition(state, State.PLANNING, "start_planning", expected=State.WORKSPACE_READY)
 
 
 def on_planning_done(
@@ -174,7 +176,7 @@ def on_planning_done(
     fallback_title: str = "", tree_fp: str | None = None,
 ) -> RunState:
     """Transition PLANNING -> IMPLEMENTING."""
-    nxt = _transition(state, State.IMPLEMENTING, "planning_done")
+    nxt = _transition(state, State.IMPLEMENTING, "planning_done", expected=State.PLANNING)
     if commit_message is not None or fallback_title:
         nxt.commit_message = validate_commit_message(commit_message, fallback_scope or state.repo_name, fallback_title or state.repo_name)
     if tree_fp is not None:
@@ -182,15 +184,10 @@ def on_planning_done(
     return nxt
 
 
-def escalate(
-    state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None,
-) -> RunState:
+def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None) -> RunState:
     """Transition any active state -> ESCALATED while recording paused_from_state."""
     nxt = _transition(state, State.ESCALATED, "escalate", code=code)
-    nxt.escalation = EscalationInfo(
-        code=code, reason=reason, paused_from_state=state.state,
-        evidence_paths=list(evidence_paths), suggested_actions=list(suggested_actions or []),
-    )
+    nxt.escalation = EscalationInfo(code=code, reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(suggested_actions or []))
     nxt.last_error_summary = reason
     return nxt
 
@@ -200,6 +197,7 @@ def on_implementing_done(
     needs_human_reason: str | None = None, evidence_paths: list[str] | None = None,
 ) -> RunState:
     """Advance IMPLEMENTING -> VERIFYING, WAITING_HUMAN, or ESCALATED(NO_PROGRESS)."""
+    _require_state(state, State.IMPLEMENTING, "on_implementing_done")
     paths, norm = list(evidence_paths or []), status.strip().lower()
     if norm == "needs_human":
         return _pause_for_human(state, needs_human_reason or "IMPLEMENTING stage requested human decision", paths, ["Run factory.cli resume --note '<instruction>' --detach"])
@@ -257,6 +255,7 @@ def on_pr_opened(
     state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None,
 ) -> RunState:
     """Transition PR_OPENING -> REVIEWING."""
+    _require_state(state, State.PR_OPENING, "on_pr_opened")
     if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
         raise ValueError("pr_number (>0), pr_url, and head_sha are required")
     nxt = _transition(state, State.REVIEWING, "pr_opened", pr_number=pr_number)
@@ -333,9 +332,9 @@ def on_resolve_done(
     raise ValueError(f"Unsupported CSRResolveOutcome.status: {outcome.status!r}")
 
 
-def on_local_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", evidence_paths: list[str] | None = None) -> RunState:
-    """Advance LOCAL_FIXING -> REVERIFYING(origin=RESOLVING) or ESCALATED(NO_PROGRESS)."""
-    return _finish_fix(state, expected=State.LOCAL_FIXING, origin=ReverifyOrigin.RESOLVING, tree_fp=tree_fp, status=status, fail_code="LOCAL_FIX_FAILED", event="local_fix_done", evidence_paths=evidence_paths)
+def on_local_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
+    """Advance LOCAL_FIXING -> REVERIFYING(origin=RESOLVING), WAITING_HUMAN, or ESCALATED."""
+    return _finish_fix(state, expected=State.LOCAL_FIXING, origin=ReverifyOrigin.RESOLVING, tree_fp=tree_fp, status=status, fail_code="LOCAL_FIX_FAILED", event="local_fix_done", needs_human_reason=needs_human_reason, evidence_paths=evidence_paths)
 
 
 def on_reverify_done(
@@ -396,9 +395,9 @@ def on_ci_result(
     raise ValueError(f"Unsupported CIStatus.state: {ci_status.state!r}")
 
 
-def on_ci_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", evidence_paths: list[str] | None = None) -> RunState:
-    """Advance CI_FIXING -> REVERIFYING(origin=CI_FIXING) or ESCALATED(NO_PROGRESS)."""
-    return _finish_fix(state, expected=State.CI_FIXING, origin=ReverifyOrigin.CI_FIXING, tree_fp=tree_fp, status=status, fail_code="CI_FIX_FAILED", event="ci_fix_done", evidence_paths=evidence_paths)
+def on_ci_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
+    """Advance CI_FIXING -> REVERIFYING(origin=CI_FIXING), WAITING_HUMAN, or ESCALATED."""
+    return _finish_fix(state, expected=State.CI_FIXING, origin=ReverifyOrigin.CI_FIXING, tree_fp=tree_fp, status=status, fail_code="CI_FIX_FAILED", event="ci_fix_done", needs_human_reason=needs_human_reason, evidence_paths=evidence_paths)
 
 
 def on_merge_behind_rebased(
@@ -435,18 +434,16 @@ def on_aborted(state: RunState, *, reason: str = "Aborted by user") -> RunState:
 
 
 def _infer_budget_key(state: RunState, escalation: EscalationInfo) -> str | None:
-    for key in _BUDGET_KEYS:
-        if key in escalation.reason:
-            return key
+    first_tok = escalation.reason.split(None, 1)[0] if escalation.reason.strip() else ""
+    if first_tok in _BUDGET_KEYS:
+        return first_tok
     mapping = {
         State.VERIFYING: "dev_fix_rounds", State.REVIEWING: "review_rounds",
         State.CI_WAITING: "ci_fix_rounds", State.MERGING: "rebase_rounds",
     }
     if escalation.paused_from_state in mapping:
         return mapping[escalation.paused_from_state]
-    if escalation.paused_from_state == State.REVERIFYING:
-        return "ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds"
-    return None
+    return ("ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds") if escalation.paused_from_state == State.REVERIFYING else None
 
 
 def apply_resume(

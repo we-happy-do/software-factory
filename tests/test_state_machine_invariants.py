@@ -1087,6 +1087,227 @@ class TestStateMachineInvariants(unittest.TestCase):
                 expected_head_sha="sha99",
             )
 
+    def test_source_state_guards_block_bypassing_apply_resume_and_wrong_origin(self) -> None:
+        intake = _make_intake(frozen=True)
+        paused_human = RunState(run_id="r1", repo_name="traceboard", state=State.WAITING_HUMAN)
+        paused_esc = RunState(run_id="r1", repo_name="traceboard", state=State.ESCALATED)
+        wrong_active = RunState(run_id="r1", repo_name="traceboard", state=State.VERIFYING)
+
+        for bad in (paused_human, paused_esc, wrong_active):
+            with self.assertRaises(InvalidTransitionError):
+                begin_design(bad)
+            with self.assertRaises(InvalidTransitionError):
+                freeze_design(bad, intake, frozen_at="2026-12-28T10:05:00+08:00")
+            with self.assertRaises(InvalidTransitionError):
+                on_workspace_ready(bad, worktree_path="/tmp/wt", branch="factory/x")
+            with self.assertRaises(InvalidTransitionError):
+                start_planning(bad)
+            with self.assertRaises(InvalidTransitionError):
+                on_planning_done(bad, tree_fp="t1")
+            with self.assertRaises(InvalidTransitionError):
+                on_implementing_done(bad, tree_fp="t1")
+            with self.assertRaises(InvalidTransitionError):
+                on_implementing_done(bad, tree_fp="t1", status="needs_human")
+            with self.assertRaises(InvalidTransitionError):
+                on_pr_opened(bad, pr_number=1, pr_url="https://example.com/pr/1", head_sha="sha1")
+
+        # Also block valid target edge from wrong active source (e.g. REVERIFYING -> REVIEWING via on_pr_opened)
+        reverify_state = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.REVERIFYING,
+            reverify_origin=ReverifyOrigin.RESOLVING,
+        )
+        with self.assertRaises(InvalidTransitionError):
+            on_pr_opened(reverify_state, pr_number=1, pr_url="https://example.com/pr/1", head_sha="sha1")
+
+    def test_context_pack_tight_budget_never_truncates_required_json_output(self) -> None:
+        intake = _make_intake(frozen=True, risk_tier="tier_b", ui_touched=True)
+        state = RunState(
+            run_id=intake.run_id,
+            repo_name="traceboard",
+            state=State.IMPLEMENTING,
+            branch="factory/add-filter-preset",
+            worktree_path="/tmp/traceboard/.worktrees/factory-test",
+        )
+        result_path = "/tmp/run/results/implementing-tight.json"
+        # Measure baseline overhead with large budget and empty optional sections, then set a tight budget
+        # just above fixed_overhead (fixed_overhead < brief_max_bytes < fixed_overhead + 300).
+        full_brief = render_stage_brief(
+            stage=State.IMPLEMENTING,
+            substep=None,
+            intake=intake,
+            state=state,
+            repo_cfg=_make_repo_cfg(brief_max_bytes=20000),
+            result_path=result_path,
+            failure_summary="F" * 1500,
+            human_decision="D" * 800,
+        )
+        prefix_part, _, rest = full_brief.partition("## Human Decision")
+        _, _, suffix_part = rest.partition("## Required JSON Output")
+        fixed_overhead = len(f"{prefix_part.rstrip()}\n\n## Required JSON Output{suffix_part}".encode())
+
+        for extra in (40, 120, 220, 280):
+            tight_max = fixed_overhead + extra
+            brief = render_stage_brief(
+                stage=State.IMPLEMENTING,
+                substep=None,
+                intake=intake,
+                state=state,
+                repo_cfg=_make_repo_cfg(brief_max_bytes=tight_max),
+                result_path=result_path,
+                failure_summary="失败详情 " * 300,
+                human_decision="人工确认决策内容 " * 100,
+            )
+            self.assertLessEqual(len(brief.encode("utf-8")), tight_max)
+            self.assertIn("## Required JSON Output", brief)
+            self.assertIn(result_path, brief)
+            self.assertTrue(brief.rstrip().endswith("```"))
+
+    def test_infer_budget_key_ignores_other_budget_names_in_failure_summary(self) -> None:
+        cfg = _make_repo_cfg(max_ci_fix_rounds=2, max_dev_fix_rounds=2)
+        ci_wait = RunState(
+            run_id="r1",
+            repo_name="software-factory",
+            state=State.CI_WAITING,
+            head_sha="sha1",
+            last_stage_tree_fp="tree1",
+        )
+        ci_wait.budgets.ci_fix_rounds = 2
+
+        exhausted = on_ci_result(
+            ci_wait,
+            ci_status=CIStatus(
+                head_sha="sha1",
+                state="FAILURE",
+                summary="pytest failure in test_dev_fix_rounds_budget: dev_fix_rounds assertion error",
+            ),
+            repo_cfg=cfg,
+        )
+        self.assertEqual(exhausted.state, State.ESCALATED)
+        resumed = apply_resume(exhausted, cfg, extra_rounds=1)
+        self.assertEqual(resumed.extra_budgets.ci_fix_rounds, 1)
+        self.assertEqual(resumed.extra_budgets.dev_fix_rounds, 0)
+
+        # Even if a custom reason does not start with a budget token but mentions dev_fix_rounds,
+        # fallback must use paused_from_state (CI_WAITING -> ci_fix_rounds).
+        custom_esc = escalate(
+            ci_wait,
+            code="BUDGET_EXHAUSTED",
+            reason="Exhausted retries while testing dev_fix_rounds behavior",
+            evidence_paths=[],
+        )
+        resumed_custom = apply_resume(custom_esc, cfg, extra_rounds=2)
+        self.assertEqual(resumed_custom.extra_budgets.ci_fix_rounds, 2)
+        self.assertEqual(resumed_custom.extra_budgets.dev_fix_rounds, 0)
+
+    def test_local_fixing_and_ci_fixing_needs_human_and_resume(self) -> None:
+        cfg = _make_repo_cfg()
+
+        # LOCAL_FIXING -> needs_human -> WAITING_HUMAN -> resume -> REVERIFYING (clears decision)
+        local_fix = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.LOCAL_FIXING,
+            last_stage_tree_fp="tree1",
+        )
+        waiting_local = on_local_fix_done(
+            local_fix,
+            tree_fp="tree1",
+            status="needs_human",
+            needs_human_reason="Need confirmation on API breaking change",
+        )
+        self.assertEqual(waiting_local.state, State.WAITING_HUMAN)
+        assert waiting_local.escalation is not None
+        self.assertEqual(waiting_local.escalation.paused_from_state, State.LOCAL_FIXING)
+
+        resumed_local = apply_resume(waiting_local, cfg, decision_note="Keep API backwards-compatible")
+        self.assertEqual(resumed_local.state, State.LOCAL_FIXING)
+        self.assertEqual(resumed_local.pending_human_decision, "Keep API backwards-compatible")
+
+        reverify_local = on_local_fix_done(resumed_local, tree_fp="tree2", status="completed")
+        self.assertEqual(reverify_local.state, State.REVERIFYING)
+        self.assertEqual(reverify_local.reverify_origin, ReverifyOrigin.RESOLVING)
+        self.assertIsNone(reverify_local.pending_human_decision)
+
+        # CI_FIXING -> needs_human -> WAITING_HUMAN -> resume -> REVERIFYING (clears decision)
+        ci_fix = RunState(
+            run_id="r1",
+            repo_name="traceboard",
+            state=State.CI_FIXING,
+            last_stage_tree_fp="tree10",
+        )
+        waiting_ci = on_ci_fix_done(
+            ci_fix,
+            tree_fp="tree10",
+            status="needs_human",
+            needs_human_reason="CI secret rotation required",
+        )
+        self.assertEqual(waiting_ci.state, State.WAITING_HUMAN)
+        assert waiting_ci.escalation is not None
+        self.assertEqual(waiting_ci.escalation.paused_from_state, State.CI_FIXING)
+
+        resumed_ci = apply_resume(waiting_ci, cfg, decision_note="Use mock fixture in CI")
+        self.assertEqual(resumed_ci.state, State.CI_FIXING)
+        self.assertEqual(resumed_ci.pending_human_decision, "Use mock fixture in CI")
+
+        reverify_ci = on_ci_fix_done(resumed_ci, tree_fp="tree11", status="completed")
+        self.assertEqual(reverify_ci.state, State.REVERIFYING)
+        self.assertEqual(reverify_ci.reverify_origin, ReverifyOrigin.CI_FIXING)
+        self.assertIsNone(reverify_ci.pending_human_decision)
+
+    def test_csr_bridge_rejects_missing_blocking_findings_and_unknown_review_status(self) -> None:
+        preflight = {"pr_info": {"head_sha": "sha123"}}
+        valid_final = {
+            "score_result": {
+                "score": 5,
+                "merge_allowed": True,
+                "blocking_counts": {"P0": 0, "P1": 0, "P2": 0},
+            },
+            "findings": [],
+        }
+
+        # Unknown / non-whitelisted review_result.status must fail closed
+        for bad_status in ("needs_human", "partial", "failed", "error", "unknown"):
+            with self.assertRaises(CSRVerificationError):
+                evaluate_csr_review(
+                    {"status": bad_status},
+                    preflight,
+                    valid_final,
+                    expected_head_sha="sha123",
+                )
+
+        # blocking_total > 0 with missing findings key -> CSRVerificationError
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                {"status": "completed"},
+                preflight,
+                {
+                    "score_result": {
+                        "score": 2,
+                        "merge_allowed": False,
+                        "blocking_counts": {"P0": 1, "P1": 0, "P2": 0},
+                    },
+                },
+                expected_head_sha="sha123",
+            )
+
+        # blocking_total > 0 with empty findings list -> CSRVerificationError
+        with self.assertRaises(CSRVerificationError):
+            evaluate_csr_review(
+                {"status": "completed"},
+                preflight,
+                {
+                    "score_result": {
+                        "score": 3,
+                        "merge_allowed": False,
+                        "blocking_counts": {"P0": 0, "P1": 1, "P2": 0},
+                    },
+                    "findings": [],
+                },
+                expected_head_sha="sha123",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
