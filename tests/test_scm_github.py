@@ -1,0 +1,450 @@
+"""Unit tests for L3 GitHubAdapter and SCM adapter factory (100% mocked subprocess)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory.git_ops import GitError
+from factory.models import CIStatus, PRSnapshot, UploadedAsset
+from factory.scm import (
+    create_scm_adapter,
+    register_scm_adapter,
+    unregister_scm_adapter,
+)
+from factory.scm.base import SCMAdapter, SCMError
+from factory.scm.github import GitHubAdapter
+
+
+def _completed(
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+    args: list[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=args or ["gh"],
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def _pr_payload(
+    *,
+    number: int = 42,
+    state: str = "OPEN",
+    head_sha: str = "a" * 40,
+    head_branch: str = "factory/demo",
+    base_branch: str = "main",
+    mergeable: str = "MERGEABLE",
+    merge_state_status: str = "CLEAN",
+    title: str = "feat(demo): add thing",
+    body: str = "PR body",
+) -> dict[str, object]:
+    return {
+        "number": number,
+        "url": f"https://github.com/owner/repo/pull/{number}",
+        "state": state,
+        "isDraft": False,
+        "headRefName": head_branch,
+        "baseRefName": base_branch,
+        "headRefOid": head_sha,
+        "mergeable": mergeable,
+        "mergeStateStatus": merge_state_status,
+        "title": title,
+        "body": body,
+    }
+
+
+class TestGitHubAdapter(unittest.TestCase):
+    def test_github_find_open_pr_and_idempotent_create_or_update(self) -> None:
+        adapter = GitHubAdapter()
+        repo_root = Path("/tmp/fake-repo")
+
+        # 1. find_open_pr returns None when empty
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout="[]"),
+        ):
+            self.assertIsNone(adapter.find_open_pr(repo_root, "factory/demo"))
+
+        # 2. create_or_update_pr edits existing PR instead of creating a duplicate
+        existing = _pr_payload(number=42, title="old title")
+        updated = _pr_payload(number=42, title="new title", body="new body")
+        responses = [
+            _completed(stdout=json.dumps([existing])),  # find_open_pr -> gh pr list
+            _completed(stdout="https://github.com/owner/repo/pull/42\n"),  # gh pr edit
+            _completed(stdout=json.dumps(updated)),  # get_pr_status -> gh pr view
+        ]
+        with patch("factory.scm.github.subprocess.run", side_effect=responses) as mock_run:
+            snap = adapter.create_or_update_pr(
+                repo_root,
+                "main",
+                "factory/demo",
+                "new title",
+                "new body",
+            )
+            self.assertEqual(snap.number, 42)
+            self.assertEqual(snap.title, "new title")
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertEqual(cmds[0][:3], ["gh", "pr", "list"])
+            self.assertEqual(
+                cmds[1],
+                ["gh", "pr", "edit", "42", "--title", "new title", "--body", "new body"],
+            )
+            self.assertEqual(cmds[2][:4], ["gh", "pr", "view", "42"])
+
+        # 3. create_or_update_pr creates PR when absent
+        created = _pr_payload(number=99, title="fresh", body="body")
+        create_responses = [
+            _completed(stdout="[]"),  # find_open_pr
+            _completed(stdout="https://github.com/owner/repo/pull/99\n"),  # gh pr create
+            _completed(stdout=json.dumps(created)),  # get_pr_status
+        ]
+        with patch("factory.scm.github.subprocess.run", side_effect=create_responses) as mock_run:
+            snap = adapter.create_or_update_pr(
+                repo_root,
+                "main",
+                "factory/demo",
+                "fresh",
+                "body",
+            )
+            self.assertEqual(snap.number, 99)
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertEqual(
+                cmds[1],
+                [
+                    "gh",
+                    "pr",
+                    "create",
+                    "--base",
+                    "main",
+                    "--head",
+                    "factory/demo",
+                    "--title",
+                    "fresh",
+                    "--body",
+                    "body",
+                ],
+            )
+
+    def test_github_get_pr_status_maps_behind_and_merge_pr_passes_method(self) -> None:
+        adapter = GitHubAdapter()
+        repo_root = Path("/tmp/fake-repo")
+
+        behind_payload = _pr_payload(
+            number=7,
+            mergeable="MERGEABLE",
+            merge_state_status="BEHIND",
+        )
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=json.dumps(behind_payload)),
+        ):
+            snap = adapter.get_pr_status(repo_root, 7)
+            self.assertEqual(snap.number, 7)
+            self.assertEqual(snap.merge_state_status, "BEHIND")
+            self.assertEqual(snap.mergeable, "MERGEABLE")
+
+        merge_sha = "b" * 40
+        with patch(
+            "factory.scm.github.subprocess.run",
+            side_effect=[
+                _completed(stdout="Merged pull request #7\n"),
+                _completed(stdout=json.dumps({"mergeCommit": {"oid": merge_sha}})),
+            ],
+        ) as mock_run:
+            sha = adapter.merge_pr(repo_root, 7, "squash", delete_branch=True)
+            self.assertEqual(sha, merge_sha)
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            self.assertEqual(cmds[0], ["gh", "pr", "merge", "7", "--squash", "--delete-branch"])
+            self.assertEqual(cmds[1], ["gh", "pr", "view", "7", "--json", "mergeCommit"])
+
+        with patch(
+            "factory.scm.github.subprocess.run",
+            side_effect=[
+                _completed(stdout="Merged\n"),
+                _completed(stdout=json.dumps({"mergeCommit": {"oid": merge_sha}})),
+            ],
+        ) as mock_run:
+            adapter.merge_pr(repo_root, 7, "rebase", delete_branch=False)
+            self.assertEqual(mock_run.call_args_list[0].args[0], ["gh", "pr", "merge", "7", "--rebase"])
+
+        with self.assertRaises(SCMError) as ctx_bad:
+            adapter.merge_pr(repo_root, 7, "fast-forward", delete_branch=True)
+        self.assertEqual(ctx_bad.exception.code, "INVALID_MERGE_METHOD")
+
+    def test_github_get_ci_status_success_pending_and_failure_log_tail(self) -> None:
+        adapter = GitHubAdapter(log_tail_lines=3)
+        repo_root = Path("/tmp/fake-repo")
+        head_sha = "c" * 40
+
+        # Success
+        success_rollup = {
+            "headRefOid": head_sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "deploy-preview", "state": "SUCCESS"},
+            ],
+        }
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=json.dumps(success_rollup)),
+        ):
+            ci = adapter.get_ci_status(repo_root, 12, head_sha)
+            self.assertEqual(ci.state, "SUCCESS")
+            self.assertEqual(ci.total_checks, 2)
+            self.assertEqual(ci.passed_checks, 2)
+            self.assertEqual(ci.failed_checks, [])
+            self.assertEqual(ci.pending_checks, [])
+
+        # Pending
+        pending_rollup = {
+            "headRefOid": head_sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "tests", "status": "IN_PROGRESS", "conclusion": ""},
+            ],
+        }
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=json.dumps(pending_rollup)),
+        ):
+            ci = adapter.get_ci_status(repo_root, 12, head_sha)
+            self.assertEqual(ci.state, "PENDING")
+            self.assertEqual(ci.pending_checks, ["tests"])
+
+        # Stale headRefOid -> PENDING
+        stale_rollup = {"headRefOid": "d" * 40, "statusCheckRollup": []}
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=json.dumps(stale_rollup)),
+        ):
+            ci = adapter.get_ci_status(repo_root, 12, head_sha)
+            self.assertEqual(ci.state, "PENDING")
+
+        # Failure fetches failed run log tail and truncates to last 3 lines
+        fail_rollup = {
+            "headRefOid": head_sha,
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "unit-tests",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/owner/repo/actions/runs/987654321/job/111",
+                }
+            ],
+        }
+        long_log = "\n".join([f"log line {i}" for i in range(1, 11)])
+        with patch(
+            "factory.scm.github.subprocess.run",
+            side_effect=[
+                _completed(stdout=json.dumps(fail_rollup)),
+                _completed(stdout=long_log),
+            ],
+        ) as mock_run:
+            ci = adapter.get_ci_status(repo_root, 12, head_sha)
+            self.assertEqual(ci.state, "FAILURE")
+            self.assertEqual(len(ci.failed_checks), 1)
+            self.assertEqual(ci.failed_checks[0]["name"], "unit-tests")
+            self.assertEqual(ci.failed_checks[0]["log_tail"], "log line 8\nlog line 9\nlog line 10")
+            self.assertEqual(
+                mock_run.call_args_list[1].args[0],
+                ["gh", "run", "view", "987654321", "--log-failed"],
+            )
+
+    def test_github_upload_evidence_gist_git_creates_and_reuses_gist_id(self) -> None:
+        adapter = GitHubAdapter()
+        commit_sha_1 = "1" * 40
+        commit_sha_2 = "2" * 40
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "shot.png"
+            png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+            # 1. First upload creates secret gist and pushes via git_ops.push_files_to_gist_repo
+            with (
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    return_value=_completed(stdout="https://gist.github.com/alice/abcdef123456\n"),
+                ) as mock_gh,
+                patch(
+                    "factory.scm.github.push_files_to_gist_repo",
+                    return_value=commit_sha_1,
+                ) as mock_push,
+            ):
+                gist_id, assets = adapter.upload_evidence([png], gist_id=None, description="UI evidence")
+                self.assertEqual(gist_id, "abcdef123456")
+                self.assertEqual(len(assets), 1)
+                self.assertEqual(assets[0].filename, "shot.png")
+                self.assertEqual(
+                    assets[0].raw_url,
+                    f"https://gist.githubusercontent.com/alice/abcdef123456/raw/{commit_sha_1}/shot.png",
+                )
+                self.assertEqual(assets[0].commit_sha, commit_sha_1)
+                self.assertEqual(assets[0].gist_id, "abcdef123456")
+                gh_cmd = mock_gh.call_args.args[0]
+                self.assertEqual(gh_cmd[:4], ["gh", "gist", "create", "--desc"])
+                self.assertNotIn("--public", gh_cmd)
+                self.assertEqual(
+                    mock_push.call_args.args[0],
+                    "https://gist.github.com/abcdef123456.git",
+                )
+
+            # 2. Second upload with existing gist_id skips gh gist create
+            with (
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    return_value=_completed(stdout="alice\n"),
+                ) as mock_gh,
+                patch(
+                    "factory.scm.github.push_files_to_gist_repo",
+                    return_value=commit_sha_2,
+                ) as mock_push,
+            ):
+                gist_id_2, assets_2 = adapter.upload_evidence(
+                    [png], gist_id="abcdef123456", description="UI evidence r2"
+                )
+                self.assertEqual(gist_id_2, "abcdef123456")
+                self.assertEqual(
+                    assets_2[0].raw_url,
+                    f"https://gist.githubusercontent.com/alice/abcdef123456/raw/{commit_sha_2}/shot.png",
+                )
+                self.assertEqual(mock_gh.call_args.args[0], ["gh", "api", "user", "--jq", ".login"])
+                self.assertEqual(
+                    mock_push.call_args.args[0],
+                    "https://gist.github.com/abcdef123456.git",
+                )
+
+            # 3. No-owner gist URL falls back to gh api user --jq .login
+            with (
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    side_effect=[
+                        _completed(stdout="https://gist.github.com/112233445566\n"),
+                        _completed(stdout="bob\n"),
+                    ],
+                ),
+                patch(
+                    "factory.scm.github.push_files_to_gist_repo",
+                    return_value=commit_sha_1,
+                ),
+            ):
+                gist_id_3, assets_3 = adapter.upload_evidence([png], gist_id=None, description="UI")
+                self.assertEqual(gist_id_3, "112233445566")
+                self.assertEqual(
+                    assets_3[0].raw_url,
+                    f"https://gist.githubusercontent.com/bob/112233445566/raw/{commit_sha_1}/shot.png",
+                )
+
+            # 4. Failure in push_files_to_gist_repo after gist creation preserves gist_id on SCMError
+            with (
+                patch(
+                    "factory.scm.github.subprocess.run",
+                    return_value=_completed(stdout="https://gist.github.com/alice/deadbeef9999\n"),
+                ),
+                patch(
+                    "factory.scm.github.push_files_to_gist_repo",
+                    side_effect=GitError("push rejected"),
+                ),
+                self.assertRaises(SCMError) as ctx_fail,
+            ):
+                adapter.upload_evidence([png], gist_id=None, description="UI evidence")
+            self.assertEqual(ctx_fail.exception.code, "EVIDENCE_UPLOAD_FAILED")
+            self.assertEqual(getattr(ctx_fail.exception, "gist_id", None), "deadbeef9999")
+
+    def test_github_check_auth_health(self) -> None:
+        adapter = GitHubAdapter()
+        auth_ok_with_gist = (
+            "github.com\n"
+            "  ✓ Logged in to github.com account alice\n"
+            "  - Token scopes: 'gist', 'read:org', 'repo'\n"
+        )
+        auth_ok_no_gist = (
+            "github.com\n"
+            "  ✓ Logged in to github.com account alice\n"
+            "  - Token scopes: 'read:org', 'repo'\n"
+        )
+
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=auth_ok_no_gist),
+        ):
+            ok, _ = adapter.check_auth_health(require_gist_push=False)
+            self.assertTrue(ok)
+
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stdout=auth_ok_no_gist),
+        ):
+            ok, msg = adapter.check_auth_health(require_gist_push=True)
+            self.assertFalse(ok)
+            self.assertIn("gist", msg.lower())
+
+        with patch(
+            "factory.scm.github.subprocess.run",
+            side_effect=[
+                _completed(stdout=auth_ok_with_gist),
+                _completed(stdout="alice\n"),
+            ],
+        ):
+            ok, msg = adapter.check_auth_health(require_gist_push=True)
+            self.assertTrue(ok)
+            self.assertIn("alice", msg)
+
+        with patch(
+            "factory.scm.github.subprocess.run",
+            return_value=_completed(stderr="not logged in", returncode=1),
+        ):
+            ok, msg = adapter.check_auth_health(require_gist_push=False)
+            self.assertFalse(ok)
+            self.assertIn("not logged in", msg)
+
+    def test_scm_factory_and_protocol_conformance(self) -> None:
+        adapter = create_scm_adapter("github")
+        self.assertIsInstance(adapter, GitHubAdapter)
+        self.assertIsInstance(adapter, SCMAdapter)
+
+        class _StubSCM:
+            def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
+                return None
+
+            def create_or_update_pr(
+                self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str
+            ) -> PRSnapshot:
+                return PRSnapshot(number=1, url="https://example/1", state="OPEN", head_sha="a" * 40)
+
+            def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
+                return PRSnapshot(number=pr_number, url="https://example/1", state="OPEN", head_sha="a" * 40)
+
+            def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
+                return CIStatus(head_sha=head_sha, state="SUCCESS")
+
+            def upload_evidence(
+                self, png_paths: list[Path], gist_id: str | None = None, description: str = ""
+            ) -> tuple[str, list[UploadedAsset]]:
+                return "g1", []
+
+            def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool) -> str:
+                return "e" * 40
+
+        register_scm_adapter("stub_scm", lambda **_: _StubSCM())
+        try:
+            stub = create_scm_adapter("stub_scm")
+            self.assertIsInstance(stub, SCMAdapter)
+            self.assertEqual(stub.merge_pr(Path("."), 1, "squash", True), "e" * 40)
+        finally:
+            unregister_scm_adapter("stub_scm")
+
+        with self.assertRaises(SCMError) as ctx:
+            create_scm_adapter("gitlab")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_SCM")
+
+
+if __name__ == "__main__":
+    unittest.main()
