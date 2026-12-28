@@ -27,6 +27,7 @@ from factory.states import PAUSED_STATES, TERMINAL_STATES, InvalidTransitionErro
 from factory.store import RunLockError, RunStore, StoreCorruptionError, ensure_factory_excluded
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_DEFAULT_SYNC_SKILLS_SCRIPT = "~/code/home_repo/scripts/sync-repo-skills.sh"
 _DETACH_BOOT = (
     "import os,subprocess,sys;"
     "lp,cmd=sys.argv[1],sys.argv[2:];"
@@ -63,8 +64,6 @@ class _StubRunner:
         return None
     def archive(self, agent_id: str) -> None:
         return None
-    def check_daemon_health(self) -> tuple[bool, str]:
-        return True, "stub runner healthy"
 
 
 class _StubSCM:
@@ -82,19 +81,15 @@ class _StubSCM:
         return gist_id or "stub-gist", []
     def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool) -> str:
         return "0" * 40
-    def check_auth_health(self, require_gist_push: bool = False) -> tuple[bool, str]:
-        return True, "stub scm healthy"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
     pretty = json.dumps(payload, ensure_ascii=False, indent=2)
-    text = pretty if len(pretty.splitlines()) <= 25 else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    sys.stdout.write(text + "\n")
+    sys.stdout.write((pretty if len(pretty.splitlines()) <= 25 else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + "\n")
     sys.stdout.flush()
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _resolve_config_path(raw: str | None) -> Path | None:
@@ -105,13 +100,20 @@ def _resolve_config_path(raw: str | None) -> Path | None:
         raise _CliError("CONFIG_NOT_FOUND", f"Config file not found: {path}")
     return path
 
+def _is_stub_mode() -> bool:
+    return os.environ.get("FACTORY_TEST_STUB_MODE", "").strip().lower() in {"1", "true", "yes"}
+
+def _resolve_sync_skills_script() -> Path | None:
+    if _is_stub_mode():
+        return None
+    cand = Path(os.environ.get("FACTORY_SYNC_SKILLS_SCRIPT") or _DEFAULT_SYNC_SKILLS_SCRIPT).expanduser().resolve()
+    return cand if cand.is_file() else None
 
 def _build_runtime_adapters(repo_cfg: models.RepoConfig) -> tuple[AgentRunner, SCMAdapter]:
-    if os.environ.get("FACTORY_TEST_STUB_MODE", "").strip().lower() in {"1", "true", "yes"}:
+    if _is_stub_mode():
         repo_cfg.desktop_notify = False
         return _StubRunner(), _StubSCM()
     return create_runner(repo_cfg.runner.type), create_scm_adapter("github")
-
 
 def _load_run_repo_config(intake: models.IntakeSpec, config_path: Path | None) -> models.RepoConfig:
     try:
@@ -122,12 +124,10 @@ def _load_run_repo_config(intake: models.IntakeSpec, config_path: Path | None) -
         cfg.base_branch = intake.target_repo.base_branch
     return cfg
 
-
 def _copy_if_distinct(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.resolve() != dst.resolve():
         shutil.copy2(src, dst)
-
 
 def _ensure_excluded_or_error(path: Path) -> None:
     try:
@@ -152,29 +152,42 @@ def _spawn_detached_worker(run_dir: Path, config_path: Path | None) -> tuple[int
     return pid, log_path
 
 
-def _read_active_lock_pid(lock_path: Path) -> int | None:
+def _parse_other_pid(raw: str) -> int | None:
+    txt = raw.strip().removeprefix("pid=").strip()
+    return int(txt) if txt.isdigit() and int(txt) > 0 and int(txt) != os.getpid() else None
+
+
+def _probe_lock(lock_path: Path) -> tuple[bool, int | None]:
     if not lock_path.is_file():
-        return None
+        return False, None
     fd = os.open(lock_path, os.O_RDWR)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                return None
-            txt = lock_path.read_text(encoding="utf-8", errors="replace").strip().removeprefix("pid=").strip()
-            return int(txt) if txt.isdigit() and int(txt) > 0 and int(txt) != os.getpid() else None
+                return False, None
+            return True, _parse_other_pid(lock_path.read_text(encoding="utf-8", errors="replace"))
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
-        return None
+        return False, None
     finally:
         os.close(fd)
 
 
+def _is_factory_cli_process(pid: int) -> bool:
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    with contextlib.suppress(OSError):
+        return cmdline.is_file() and "factory.cli" in cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    return False
+
+
 def _terminate_worker_if_alive(store: RunStore, timeout_sec: float = 2.0) -> int | None:
-    pid_file = store.run_dir / "worker.pid"
-    txt = pid_file.read_text(encoding="utf-8", errors="replace").strip() if pid_file.is_file() else ""
-    pid = int(txt) if txt.isdigit() and int(txt) > 0 and int(txt) != os.getpid() else _read_active_lock_pid(store.lock_path)
+    locked, pid = _probe_lock(store.lock_path)
+    if not locked or pid is None:
+        pid_file = store.run_dir / "worker.pid"
+        cand = _parse_other_pid(pid_file.read_text(encoding="utf-8", errors="replace")) if pid_file.is_file() else None
+        pid = cand if (cand is not None and _is_factory_cli_process(cand)) else None
     if pid is None:
         return None
     try:
@@ -193,18 +206,37 @@ def _terminate_worker_if_alive(store: RunStore, timeout_sec: float = 2.0) -> int
     return pid
 
 
-def _copy_design_if_provided(args: argparse.Namespace, raw_design: dict[str, Any], dest: Path) -> None:
+def _resolve_design_source(args: argparse.Namespace, raw_design: dict[str, Any]) -> Path | None:
     if args.design_file:
         src = Path(args.design_file).expanduser().resolve()
         if not src.is_file():
             raise _CliError("DESIGN_FILE_NOT_FOUND", f"Design file not found: {src}")
-        _copy_if_distinct(src, dest)
-    elif isinstance(raw_design.get("spec_path"), str) and raw_design["spec_path"].strip():
-        cand = Path(raw_design["spec_path"]).expanduser()
+        return src
+    spec_path = raw_design.get("spec_path")
+    if isinstance(spec_path, str) and spec_path.strip():
+        cand = Path(spec_path).expanduser()
         if not cand.is_absolute() and getattr(args, "intake", None):
             cand = (Path(args.intake).expanduser().resolve().parent / cand).resolve()
         if cand.is_file():
-            _copy_if_distinct(cand, dest)
+            return cand
+    return None
+
+
+def _validate_run_id(raw_run_id: Any, title: str, runs_root: Path) -> tuple[str, Path]:
+    if raw_run_id is not None:
+        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+            raise _CliError("INVALID_RUN_ID", "Intake run_id must be a non-empty string")
+        run_id = raw_run_id.strip()
+    else:
+        slug = _SLUG_RE.sub("-", title.strip().lower()).strip("-")[:24] or "run"
+        run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{slug}-{secrets.token_hex(2)}"
+    if "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id or run_id in {".", ".."}:
+        raise _CliError("INVALID_RUN_ID", f"Invalid run_id (path traversal forbidden): {run_id!r}")
+    root_resolved = runs_root.resolve()
+    run_dir = (root_resolved / run_id).resolve()
+    if run_dir.parent != root_resolved:
+        raise _CliError("INVALID_RUN_ID", f"run_id escapes runs directory: {run_id!r}")
+    return run_id, run_dir
 
 
 def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
@@ -214,7 +246,6 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         if not intake_file.is_file():
             raise _CliError("INTAKE_NOT_FOUND", f"Intake JSON file not found: {intake_file}")
         raw = RunStore.read_json_strict(intake_file)
-
     raw_target = raw.get("target_repo") if isinstance(raw.get("target_repo"), dict) else {}
     repo_arg = args.repo or raw_target.get("root") or raw_target.get("name")
     if not isinstance(repo_arg, str) or not repo_arg.strip():
@@ -222,27 +253,20 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     repo_cfg = repo_registry.load_repo_config(repo_arg, user_config_path=cfg_path)
     repo_root = Path(repo_cfg.root).resolve()
     base_branch, repo_name = str(raw_target.get("base_branch") or repo_cfg.base_branch), str(raw_target.get("name") or repo_cfg.name)
-
     title = args.title if args.title is not None else raw.get("title")
     if not isinstance(title, str) or not title.strip():
         raise _CliError("MISSING_TITLE", "Specify --title or provide title in --intake")
-    now, slug = _utc_now_iso(), (_SLUG_RE.sub("-", title.strip().lower()).strip("-")[:24] or "run")
-    run_id = str(raw.get("run_id") or f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{slug}-{secrets.token_hex(2)}").strip()
-    created_at, run_dir = str(raw.get("created_at") or now), repo_root / ".factory" / "runs" / run_id
-    store = RunStore(run_dir)
+    now = _utc_now_iso()
+    run_id, run_dir = _validate_run_id(raw.get("run_id"), title, repo_root / ".factory" / "runs")
+    created_at, store = str(raw.get("created_at") or now), RunStore(run_dir)
     if store.intake_path.exists() or store.state_path.exists():
         raise _CliError("RUN_ALREADY_EXISTS", f"Run directory already initialized: {run_dir}")
-
-    _ensure_excluded_or_error(repo_root)
-    store.ensure_layout()
     design_dest, raw_design = run_dir / "design.md", (raw.get("design") if isinstance(raw.get("design"), dict) else {})
-    _copy_design_if_provided(args, raw_design, design_dest)
-
-    pre_frozen = bool(raw_design.get("frozen", False))
-    design_ref = models.DesignRef(str(design_dest), pre_frozen, str(raw_design.get("frozen_by") or "policy") if pre_frozen else None, str(raw_design.get("frozen_at") or now) if pre_frozen else None)
-    if pre_frozen and (not design_dest.is_file() or not design_dest.read_text(encoding="utf-8").strip()):
+    src_design, pre_frozen = _resolve_design_source(args, raw_design), bool(raw_design.get("frozen", False))
+    design_text = src_design.read_text(encoding="utf-8") if (pre_frozen and src_design is not None) else ""
+    if pre_frozen and not design_text.strip():
         raise _CliError("DESIGN_EMPTY_OR_MISSING", "Pre-frozen intake requires an existing non-empty design file")
-
+    design_ref = models.DesignRef(str(design_dest), pre_frozen, str(raw_design.get("frozen_by") or "policy") if pre_frozen else None, str(raw_design.get("frozen_at") or now) if pre_frozen else None)
     intake = models.IntakeSpec(
         run_id=run_id, created_at=created_at, design=design_ref, title=title.strip(),
         source=models.IntakeSource.from_dict(raw["source"]) if isinstance(raw.get("source"), dict) else models.IntakeSource(),
@@ -256,14 +280,19 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     intake.validate()
     state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch))
     if pre_frozen:
-        state = machine.freeze_design(state, intake, frozen_at=design_ref.frozen_at or now, frozen_by=design_ref.frozen_by or "policy", design_text=design_dest.read_text(encoding="utf-8"))
+        state = machine.freeze_design(state, intake, frozen_at=design_ref.frozen_at or now, frozen_by=design_ref.frozen_by or "policy", design_text=design_text)
+    wt_to_exclude: Path | None = None
     if args.use_existing_worktree:
         wt = Path(args.use_existing_worktree).expanduser().resolve()
         if not wt.is_dir():
             raise _CliError("WORKTREE_NOT_FOUND", f"Existing worktree directory not found: {wt}")
-        _ensure_excluded_or_error(wt)
-        state.worktree_path, state.created_worktree_by_factory = str(wt), False
-
+        wt_to_exclude, state.worktree_path, state.created_worktree_by_factory = wt, str(wt), False
+    if wt_to_exclude is not None:
+        _ensure_excluded_or_error(wt_to_exclude)
+    _ensure_excluded_or_error(repo_root)
+    store.ensure_layout()
+    if src_design is not None:
+        _copy_if_distinct(src_design, design_dest)
     store.save_intake(intake)
     store.save_state(state)
     return {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type}
@@ -273,8 +302,12 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
     store = RunStore(Path(args.run).expanduser().resolve())
     with store.acquire_lock():
         intake, state = store.load_intake(), store.load_state()
+        if state.state != State.DESIGNING:
+            raise InvalidTransitionError(state.state, State.DESIGN_FROZEN, "freeze requires DESIGNING")
         design_dest = store.run_dir / "design.md"
-        _copy_design_if_provided(args, {"spec_path": "" if design_dest.is_file() else intake.design.spec_path}, design_dest)
+        src = _resolve_design_source(args, {"spec_path": "" if design_dest.is_file() else intake.design.spec_path})
+        if src is not None:
+            _copy_if_distinct(src, design_dest)
         if not design_dest.is_file() or not (design_text := design_dest.read_text(encoding="utf-8")).strip():
             raise _CliError("DESIGN_EMPTY_OR_MISSING", f"Design file missing or empty: {design_dest}")
         now = _utc_now_iso()
@@ -286,8 +319,7 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
-    cfg_path = _resolve_config_path(args.config)
-    store = RunStore(Path(args.run).expanduser().resolve())
+    cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
     intake, state = store.load_intake(), store.load_state()
     if args.detach:
         if state.state in {State.INTAKE, State.DESIGNING}:
@@ -296,13 +328,13 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             raise _CliError("RUN_PAUSED", f"Run is paused in {state.state.value}; use resume instead")
         if state.state in TERMINAL_STATES:
             raise _CliError("RUN_ALREADY_TERMINAL", f"Run already finished in {state.state.value}")
+        if _probe_lock(store.lock_path)[0]:
+            raise _CliError("RUN_ALREADY_LOCKED", f"Run lock already held: {store.lock_path}")
         pid, log_path = _spawn_detached_worker(store.run_dir, cfg_path)
         return {"ok": True, "run_id": state.run_id, "pid": pid, "log_path": str(log_path), "state": state.state.value}
-
     repo_cfg = _load_run_repo_config(intake, cfg_path)
-    runner, scm = _build_runtime_adapters(repo_cfg)
     try:
-        final_state = FactoryEngine(store, repo_cfg, runner, scm).run_until_pause()
+        final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script()).run_until_pause()
     finally:
         pid_file = store.run_dir / "worker.pid"
         if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="replace").strip() == str(os.getpid()):
@@ -379,18 +411,14 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         checks.append({"name": "git", "ok": gp.returncode == 0, "detail": (gp.stdout or gp.stderr).strip() or f"rc={gp.returncode}"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         checks.append({"name": "git", "ok": False, "detail": str(exc)})
-
     any_ui_evidence, csr_homes, runner_type = False, [], "paseo"
     try:
         user_cfg = _resolve_config_path(args.config) if args.config else repo_registry.DEFAULT_USER_CONFIG_PATH
         ex_raw = json.loads(repo_registry.DEFAULT_EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
         user_raw = json.loads(user_cfg.read_text(encoding="utf-8")) if user_cfg.is_file() else {}
-        if not isinstance(ex_raw, dict) or not isinstance(user_raw, dict):
-            raise repo_registry.ConfigError("Config files must contain top-level JSON objects")
-        ex_repos, user_repos = ex_raw.get("repos") or {}, user_raw.get("repos") or {}
-        if not isinstance(ex_repos, dict) or not isinstance(user_repos, dict):
-            raise repo_registry.ConfigError("'repos' section in config must be a JSON object")
-        repo_names = sorted(set(ex_repos) | set(user_repos))
+        if not isinstance(ex_raw, dict) or not isinstance(user_raw, dict) or not isinstance(ex_raw.get("repos") or {}, dict) or not isinstance(user_raw.get("repos") or {}, dict):
+            raise repo_registry.ConfigError("Config files and 'repos' sections must be JSON objects")
+        repo_names = sorted(set(ex_raw.get("repos") or {}) | set(user_raw.get("repos") or {}))
         if not repo_names:
             raise repo_registry.ConfigError("No repositories configured in config")
         for name in repo_names:
@@ -403,22 +431,16 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         checks.append({"name": "config", "ok": True, "detail": f"Validated {len(repo_names)} repo configs"})
     except (_CliError, repo_registry.ConfigError, OSError, json.JSONDecodeError) as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
-
-    for name, fn, kwargs in (
-        ("gh_auth", lambda: getattr(create_scm_adapter("github"), "check_auth_health", None), {"require_gist_push": any_ui_evidence}),
-        ("paseo_daemon", lambda: getattr(create_runner(runner_type), "check_daemon_health", None), {}),
-    ):
+    for name, fn, kwargs in (("gh_auth", lambda: getattr(create_scm_adapter("github"), "check_auth_health", None), {"require_gist_push": any_ui_evidence}), ("paseo_daemon", lambda: getattr(create_runner(runner_type), "check_daemon_health", None), {})):
         try:
             probe = fn()
             ok, detail = probe(**kwargs) if callable(probe) else (False, f"Adapter lacks health check for {name}")
         except (SCMError, RunnerError) as exc:
             ok, detail = False, str(exc)
         checks.append({"name": name, "ok": ok, "detail": detail})
-
     missing = [str(p) for p in csr_homes if not p.is_dir()]
     csr_ok = bool(csr_homes) and not missing
-    csr_detail = "No CSR home configured (config invalid)" if not csr_homes else (f"CSR home ready: {', '.join(str(p) for p in csr_homes)}" if csr_ok else f"Missing CSR home: {', '.join(missing)}")
-    checks.append({"name": "csr_home", "ok": csr_ok, "detail": csr_detail})
+    checks.append({"name": "csr_home", "ok": csr_ok, "detail": "No CSR home configured (config invalid)" if not csr_homes else (f"CSR home ready: {', '.join(str(p) for p in csr_homes)}" if csr_ok else f"Missing CSR home: {', '.join(missing)}")})
     all_ok = all(bool(c["ok"]) for c in checks)
     return (0 if all_ok else 1), {"ok": all_ok, "checks": checks}
 
@@ -428,26 +450,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _JsonArgumentParser(prog="factory", description="Software Factory deterministic CLI")
     sub = parser.add_subparsers(dest="command", required=True)
     specs: dict[str, tuple[str, tuple[tuple[str, dict[str, Any]], ...]]] = {
-        "init": ("Initialize a new factory run", (
-            *[(f, {"default": None}) for f in ("--repo", "--title", "--summary", "--design-file", "--intake", "--use-existing-worktree", "--config")],
-            ("--risk-tier", {"choices": ("tier_a", "tier_b"), "default": None}),
-            ("--ui-touched", {"action": "store_true"}), ("--acceptance", {"action": "append", "default": None}),
-        )),
-        "freeze": ("Freeze design document before background execution", (
-            ("--run", {"required": True}), ("--design-file", {"default": None}),
-            ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}),
-        )),
-        "run": ("Run orchestration loop (foreground or --detach)", (
-            ("--run", {"required": True}), ("--detach", {"action": "store_true"}), ("--config", {"default": None}),
-        )),
-        "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (
-            ("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")],
-            ("--extra-rounds", {"type": int, "default": 0}),
-            *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--detach")],
-        )),
-        "abort": ("Stop active worker/agent and abort a run", (
-            ("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}),
-        )),
+        "init": ("Initialize a new factory run", (*[(f, {"default": None}) for f in ("--repo", "--title", "--summary", "--design-file", "--intake", "--use-existing-worktree", "--config")], ("--risk-tier", {"choices": ("tier_a", "tier_b"), "default": None}), ("--ui-touched", {"action": "store_true"}), ("--acceptance", {"action": "append", "default": None}))),
+        "freeze": ("Freeze design document before background execution", (("--run", {"required": True}), ("--design-file", {"default": None}), ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}))),
+        "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"required": True}), ("--detach", {"action": "store_true"}), ("--config", {"default": None}))),
+        "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")], ("--extra-rounds", {"type": int, "default": 0}), *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--detach")])),
+        "abort": ("Stop active worker/agent and abort a run", (("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}))),
         "doctor": ("Check runtime environment, auth, daemon, and config", (("--config", {"default": None}),)),
     }
     for cmd_name, (help_txt, arg_specs) in specs.items():

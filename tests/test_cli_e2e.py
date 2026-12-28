@@ -434,11 +434,25 @@ class TestFactoryCLIE2E(unittest.TestCase):
             )
             store.save_state(st2)
 
+            # Spawn a dummy worker holding worker.lock (flock-verified active worker)
+            locker_code = (
+                "import fcntl, os, sys, time; "
+                "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "os.ftruncate(fd, 0); os.lseek(fd, 0, os.SEEK_SET); "
+                "os.write(fd, f'pid={os.getpid()}\\n'.encode('ascii')); "
+                "sys.stdout.write('locked\\n'); sys.stdout.flush(); "
+                "time.sleep(30)"
+            )
             sleeper = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
+                [sys.executable, "-c", locker_code, str(store.lock_path)],
+                stdout=subprocess.PIPE,
+                text=True,
                 start_new_session=True,
             )
-            (run_dir / "worker.pid").write_text(f"{sleeper.pid}\n", encoding="utf-8")
+            assert sleeper.stdout is not None
+            self.assertEqual(sleeper.stdout.readline().strip(), "locked")
+            sleeper.stdout.close()
 
             abort_runner = _RecordingAbortRunner()
             register_runner("paseo", lambda **_: abort_runner)
@@ -455,6 +469,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(rc, 0, ab_out)
             self.assertTrue(ab_out["ok"])
             self.assertEqual(ab_out["state"], State.ABORTED.value)
+            self.assertEqual(ab_out["terminated_pid"], sleeper.pid)
             self.assertEqual(abort_runner.stopped, ["agent-abort-1"])
             self.assertTrue(_wait_for_pid_exit(sleeper.pid, timeout_sec=5.0))
             self.assertFalse(wt_dir.exists(), "Factory-created worktree should be removed on abort")
@@ -557,6 +572,174 @@ class TestFactoryCLIE2E(unittest.TestCase):
             assert isinstance(broken_checks, list)
             broken_by_name = {c["name"]: c for c in broken_checks}
             self.assertFalse(broken_by_name["config"]["ok"])
+
+    def test_cli_freeze_rejects_already_frozen_without_mutating_design(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-freeze-guard-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "freeze-repo")
+            design_v1 = tmp_path / "v1.md"
+            design_v2 = tmp_path / "v2.md"
+            design_v1.write_text("# Original Frozen Design\n", encoding="utf-8")
+            design_v2.write_text("# Overwrite Attempt\n", encoding="utf-8")
+
+            rc, init_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Freeze immutability", "--design-file", str(design_v1)]
+            )
+            self.assertEqual(rc, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            rc_f1, out_f1, _ = _invoke_cli(["freeze", "--run", str(run_dir)])
+            self.assertEqual(rc_f1, 0, out_f1)
+
+            rc_f2, out_f2, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--design-file", str(design_v2)]
+            )
+            self.assertNotEqual(rc_f2, 0)
+            self.assertFalse(out_f2["ok"])
+            self.assertEqual(
+                (run_dir / "design.md").read_text(encoding="utf-8"),
+                "# Original Frozen Design\n",
+            )
+
+    def test_cli_run_detach_locked_and_abort_ignores_stale_unrelated_pid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-lock-pid-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "lock-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text("# Lock Guard Design\n", encoding="utf-8")
+            rc, init_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Lock guard", "--design-file", str(design_src)]
+            )
+            self.assertEqual(rc, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(run_dir)])[0], 0)
+            store = RunStore(run_dir)
+
+            # 1. run --detach while worker.lock is held fails with RUN_ALREADY_LOCKED
+            with store.acquire_lock():
+                rc_locked, out_locked, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])
+            self.assertNotEqual(rc_locked, 0)
+            self.assertFalse(out_locked["ok"])
+            self.assertEqual(out_locked["error_code"], "RUN_ALREADY_LOCKED")
+
+            # 2. Stale worker.pid pointing to an unrelated process is NOT signaled on abort
+            unrelated = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            (run_dir / "worker.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
+            try:
+                with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                    rc_ab, out_ab, _ = _invoke_cli(["abort", "--run", str(run_dir), "--reason", "stale pid check"])
+                self.assertEqual(rc_ab, 0, out_ab)
+                self.assertIsNone(out_ab["terminated_pid"])
+                self.assertIsNone(unrelated.poll(), "Unrelated process must not be signaled by stale worker.pid")
+            finally:
+                if unrelated.poll() is None:
+                    unrelated.kill()
+                unrelated.wait(timeout=5)
+
+    def test_cli_init_intake_rejects_traversal_and_blank_run_id_without_creating_dirs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-init-sec-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "sec-repo")
+            for label, bad_id in (("traversal", "../../outside"), ("blank", "   ")):
+                intake_file = tmp_path / f"intake-{label}.json"
+                intake_file.write_text(
+                    json.dumps(
+                        {
+                            "run_id": bad_id,
+                            "target_repo": {"name": "sec-repo", "root": str(repo_dir), "base_branch": "main"},
+                            "title": f"Bad {label}",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rc, out, _ = _invoke_cli(["init", "--intake", str(intake_file)])
+                self.assertNotEqual(rc, 0, out)
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["error_code"], "INVALID_RUN_ID")
+                self.assertFalse((repo_dir / ".factory").exists())
+                self.assertFalse((tmp_path / "outside").exists())
+
+            # Invalid risk_tier or missing --use-existing-worktree fails before creating run dir
+            bad_tier_intake = tmp_path / "intake-bad-tier.json"
+            bad_tier_intake.write_text(
+                json.dumps(
+                    {
+                        "run_id": "bad-tier-run",
+                        "target_repo": {"name": "sec-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "title": "Bad tier",
+                        "risk_tier": "tier_z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_tier_intake)])
+            self.assertNotEqual(rc_t, 0)
+            self.assertFalse(out_t["ok"])
+            self.assertFalse((repo_dir / ".factory" / "runs" / "bad-tier-run").exists())
+
+            rc_wt, out_wt, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Missing wt",
+                    "--use-existing-worktree",
+                    str(tmp_path / "no-such-wt"),
+                ]
+            )
+            self.assertNotEqual(rc_wt, 0)
+            self.assertEqual(out_wt["error_code"], "WORKTREE_NOT_FOUND")
+            self.assertFalse((repo_dir / ".factory" / "runs").exists())
+
+    def test_cli_run_passes_sync_skills_script_in_non_stub_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-sync-script-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "sync-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text("# Sync Script Design\n", encoding="utf-8")
+            rc, init_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Sync script test", "--design-file", str(design_src)]
+            )
+            self.assertEqual(rc, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(run_dir)])[0], 0)
+            frozen_state = RunStore(run_dir).load_state()
+
+            fake_home = tmp_path / "home"
+            default_script = fake_home / "code" / "home_repo" / "scripts" / "sync-repo-skills.sh"
+            default_script.parent.mkdir(parents=True, exist_ok=True)
+            default_script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+            captured_kwargs: list[dict[str, object]] = []
+
+            class _FakeEngine:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    del args
+                    captured_kwargs.append(dict(kwargs))
+
+                def run_until_pause(self) -> RunState:
+                    return frozen_state
+
+            env_clean = {k: v for k, v in os.environ.items() if k not in {"FACTORY_TEST_STUB_MODE", "FACTORY_SYNC_SKILLS_SCRIPT"}}
+            env_clean["HOME"] = str(fake_home)
+            register_runner("paseo", lambda **_: _RecordingAbortRunner())
+            register_scm_adapter("github", lambda **_: _HealthySCMStub())
+            try:
+                with (
+                    mock.patch.dict(os.environ, env_clean, clear=True),
+                    mock.patch("factory.cli.FactoryEngine", _FakeEngine),
+                ):
+                    rc_run, out_run, _ = _invoke_cli(["run", "--run", str(run_dir)])
+            finally:
+                unregister_runner("paseo")
+                unregister_scm_adapter("github")
+
+            self.assertEqual(rc_run, 0, out_run)
+            self.assertEqual(len(captured_kwargs), 1)
+            self.assertEqual(captured_kwargs[0].get("sync_skills_script"), default_script.resolve())
 
 
 if __name__ == "__main__":
