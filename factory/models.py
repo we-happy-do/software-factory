@@ -221,6 +221,7 @@ class RunnerConfig(SerializableModel):
     type: str = "paseo"
     default_provider: str = "better-paseo-antigravity"
     default_model: str | None = None
+    default_thinking: str | None = None
     provider_modes: dict[str, str] = field(default_factory=dict)
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_timeout_sec: int = 1800
@@ -401,6 +402,7 @@ class AgentLaunchSpec(SerializableModel):
     title: str
     provider: str
     model: str | None = None
+    thinking: str | None = None
     mode: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
     timeout_sec: int = 1800

@@ -154,14 +154,17 @@ class FactoryEngine:
             content = f"[factory:engine] Failed to retrieve logs for {agent_id}: {exc}\n"
         return self.store.write_log(log_name, content)
 
-    def _resolve_runner_params(self, intake: IntakeSpec, stage_key: str) -> tuple[str, str | None, str | None, int]:
+    def _resolve_runner_params(
+        self, intake: IntakeSpec, stage_key: str
+    ) -> tuple[str, str | None, str | None, str | None, int]:
         rcfg = self.repo_cfg.runner
         override = rcfg.stage_overrides.get(stage_key, {})
         provider = str(intake.overrides.provider or override.get("provider") or rcfg.default_provider)
         model = override.get("model") or rcfg.default_model
+        thinking = override.get("thinking") or rcfg.default_thinking
         mode = override.get("mode") or rcfg.provider_modes.get(provider)
         timeout_sec = int(override.get("timeout_sec") or rcfg.stage_timeout_sec)
-        return provider, model, mode, timeout_sec
+        return provider, model, thinking, mode, timeout_sec
 
     def _dispatch_stage_agent(
         self,
@@ -182,7 +185,7 @@ class FactoryEngine:
         stem = f"{stage_key}-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
         result_path = self.store.results_dir / f"{stem}.json"
-        provider, model, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
+        provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
 
         active = state.active_agent
         reusing = (
@@ -227,6 +230,7 @@ class FactoryEngine:
                 title=f"[factory:{self.repo_cfg.name}] {stage_label} r{round_num}",
                 provider=provider,
                 model=model,
+                thinking=thinking,
                 mode=mode,
                 labels={"factory_run": intake.run_id, "factory_stage": stage_key, "factory_round": str(round_num)},
                 timeout_sec=timeout_sec,
