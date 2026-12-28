@@ -1,0 +1,1029 @@
+"""End-to-end orchestration tests for L4 FactoryEngine (with real temp Git repos)."""
+
+from __future__ import annotations
+
+import json
+import stat
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from factory.engine import FactoryEngine
+from factory.git_ops import current_head_sha, current_head_tree
+from factory.machine import apply_resume
+from factory.models import (
+    ActiveAgentRef,
+    AgentLaunchSpec,
+    AgentStatus,
+    BudgetsConfig,
+    CIStatus,
+    DesignRef,
+    IntakeSource,
+    IntakeSpec,
+    PRSnapshot,
+    RepoConfig,
+    RunnerConfig,
+    RunState,
+    TargetRepoRef,
+    UIEvidenceConfig,
+    UploadedAsset,
+)
+from factory.runner.base import RunnerError
+from factory.scm.github import EvidenceUploadError
+from factory.states import State
+from factory.store import RunStore
+
+_MINIMAL_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _extract_result_path(prompt: str) -> Path:
+    marker = "结束前必须将合法 UTF-8 JSON 写入 `"
+    idx = prompt.find(marker)
+    assert idx != -1, f"Prompt missing result_path marker:\n{prompt}"
+    start = idx + len(marker)
+    end = prompt.find("`", start)
+    assert end != -1, "Prompt missing closing backtick for result_path"
+    return Path(prompt[start:end])
+
+
+class StubRunner:
+    """Deterministic in-memory AgentRunner for E2E engine tests."""
+
+    def __init__(
+        self,
+        handler: Callable[[AgentLaunchSpec, Path, str], dict[str, Any] | str | None],
+    ) -> None:
+        self.handler = handler
+        self.launches: list[tuple[str, AgentLaunchSpec]] = []
+        self.stopped: list[str] = []
+        self.archived: list[str] = []
+        self.agents: dict[str, AgentStatus] = {}
+        self.agent_logs: dict[str, str] = {}
+        self.wait_hooks: dict[str, Callable[[], AgentStatus]] = {}
+        self._seq = 0
+
+    def launch(self, spec: AgentLaunchSpec) -> str:
+        self._seq += 1
+        agent_id = f"stub-agent-{self._seq}"
+        self.launches.append((agent_id, spec))
+        result_path = _extract_result_path(spec.prompt)
+        outcome = self.handler(spec, result_path, agent_id)
+        if outcome == "timeout":
+            self.agents[agent_id] = AgentStatus(agent_id=agent_id, status="timeout")
+            self.agent_logs[agent_id] = f"[timeout] agent {agent_id} exceeded deadline"
+        elif outcome == "missing_result":
+            self.agents[agent_id] = AgentStatus(agent_id=agent_id, status="idle", exit_code=0)
+            self.agent_logs[agent_id] = f"[logs] agent {agent_id} exited without writing result"
+        elif isinstance(outcome, dict):
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text(json.dumps(outcome, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.agents[agent_id] = AgentStatus(agent_id=agent_id, status="idle", exit_code=0)
+            self.agent_logs[agent_id] = f"[ok] agent {agent_id} wrote {result_path.name}"
+        else:
+            self.agents[agent_id] = AgentStatus(agent_id=agent_id, status="idle", exit_code=0)
+            self.agent_logs[agent_id] = f"[ok] agent {agent_id} settled"
+        return agent_id
+
+    def wait(self, agent_id: str, timeout_sec: int) -> AgentStatus:
+        del timeout_sec
+        if agent_id in self.wait_hooks:
+            status = self.wait_hooks.pop(agent_id)()
+            self.agents[agent_id] = status
+            return status
+        return self.agents[agent_id]
+
+    def inspect(self, agent_id: str) -> AgentStatus:
+        return self.agents[agent_id]
+
+    def logs(self, agent_id: str, tail: int = 40) -> str:
+        del tail
+        return self.agent_logs.get(agent_id, f"[stub logs for {agent_id}]")
+
+    def stop(self, agent_id: str) -> None:
+        self.stopped.append(agent_id)
+        self.agents[agent_id] = AgentStatus(agent_id=agent_id, status="stopped")
+
+    def archive(self, agent_id: str) -> None:
+        self.archived.append(agent_id)
+
+    def launch_count_for_stage(self, stage_label: str) -> int:
+        return sum(1 for _, spec in self.launches if spec.labels.get("factory_stage") == stage_label)
+
+
+class StubSCM:
+    """Deterministic SCMAdapter wired against a real temp bare Git origin."""
+
+    def __init__(self, origin_bare: Path) -> None:
+        self.origin_bare = origin_bare
+        self.prs: dict[int, PRSnapshot] = {}
+        self.pr_create_calls = 0
+        self.pr_update_calls = 0
+        self.gist_uploads: list[tuple[str | None, list[str]]] = []
+        self.ci_queue: list[Callable[[str], CIStatus]] = []
+        self.behind_once_hook: Callable[[], None] | None = None
+        self.upload_error_once: Exception | None = None
+        self.merged_calls: list[tuple[int, str, bool]] = []
+        self._next_pr = 100
+        self._gist_seq = 0
+        self._gist_commit_seq = 0
+
+    def _remote_branch_sha(self, branch: str) -> str:
+        return _git(self.origin_bare, "rev-parse", f"refs/heads/{branch}")
+
+    def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
+        del repo_root
+        for pr in self.prs.values():
+            if pr.head_branch == head_branch and pr.state == "OPEN":
+                return pr
+        return None
+
+    def create_or_update_pr(
+        self,
+        repo_root: Path,
+        base_branch: str,
+        head_branch: str,
+        title: str,
+        body: str,
+    ) -> PRSnapshot:
+        del repo_root
+        head_sha = self._remote_branch_sha(head_branch)
+        existing = self.find_open_pr(self.origin_bare, head_branch)
+        if existing is not None:
+            self.pr_update_calls += 1
+            updated = PRSnapshot(
+                number=existing.number,
+                url=existing.url,
+                state="OPEN",
+                head_sha=head_sha,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                is_draft=False,
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+                title=title,
+                body=body,
+            )
+            self.prs[existing.number] = updated
+            return updated
+
+        self.pr_create_calls += 1
+        self._next_pr += 1
+        num = self._next_pr
+        pr = PRSnapshot(
+            number=num,
+            url=f"https://github.com/example/demo/pull/{num}",
+            state="OPEN",
+            head_sha=head_sha,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            is_draft=False,
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            title=title,
+            body=body,
+        )
+        self.prs[num] = pr
+        return pr
+
+    def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
+        del repo_root
+        pr = self.prs[pr_number]
+        if pr.state == "OPEN":
+            head_sha = self._remote_branch_sha(pr.head_branch)
+            if self.behind_once_hook is not None:
+                hook = self.behind_once_hook
+                self.behind_once_hook = None
+                hook()
+                pr = PRSnapshot(
+                    number=pr.number,
+                    url=pr.url,
+                    state=pr.state,
+                    head_sha=head_sha,
+                    head_branch=pr.head_branch,
+                    base_branch=pr.base_branch,
+                    is_draft=pr.is_draft,
+                    mergeable="MERGEABLE",
+                    merge_state_status="BEHIND",
+                    title=pr.title,
+                    body=pr.body,
+                )
+            else:
+                pr = PRSnapshot(
+                    number=pr.number,
+                    url=pr.url,
+                    state=pr.state,
+                    head_sha=head_sha,
+                    head_branch=pr.head_branch,
+                    base_branch=pr.base_branch,
+                    is_draft=pr.is_draft,
+                    mergeable=pr.mergeable,
+                    merge_state_status="CLEAN",
+                    title=pr.title,
+                    body=pr.body,
+                )
+            self.prs[pr_number] = pr
+        return pr
+
+    def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
+        del repo_root, pr_number
+        if self.ci_queue:
+            return self.ci_queue.pop(0)(head_sha)
+        return CIStatus(
+            head_sha=head_sha,
+            state="SUCCESS",
+            total_checks=2,
+            passed_checks=2,
+            summary="All 2 checks passed",
+        )
+
+    def upload_evidence(
+        self,
+        png_paths: list[Path],
+        gist_id: str | None = None,
+        description: str = "",
+    ) -> tuple[str, list[UploadedAsset]]:
+        del description
+        if self.upload_error_once is not None:
+            err = self.upload_error_once
+            self.upload_error_once = None
+            raise err
+        self.gist_uploads.append((gist_id, [p.name for p in png_paths]))
+        if not gist_id:
+            self._gist_seq += 1
+            gist_id = f"gist-{self._gist_seq:04d}"
+        self._gist_commit_seq += 1
+        sha = f"{self._gist_commit_seq:040x}"
+        assets = [
+            UploadedAsset(
+                filename=p.name,
+                raw_url=f"https://gist.githubusercontent.com/tester/{gist_id}/raw/{sha}/{p.name}",
+                commit_sha=sha,
+                gist_id=gist_id,
+            )
+            for p in png_paths
+        ]
+        return gist_id, assets
+
+    def merge_pr(
+        self,
+        repo_root: Path,
+        pr_number: int,
+        method: str,
+        delete_branch: bool,
+    ) -> str:
+        del repo_root
+        self.merged_calls.append((pr_number, method, delete_branch))
+        pr = self.prs[pr_number]
+        head_sha = self._remote_branch_sha(pr.head_branch)
+        self.prs[pr_number] = PRSnapshot(
+            number=pr.number,
+            url=pr.url,
+            state="MERGED",
+            head_sha=head_sha,
+            head_branch=pr.head_branch,
+            base_branch=pr.base_branch,
+            is_draft=False,
+            mergeable="UNKNOWN",
+            merge_state_status="CLEAN",
+            title=pr.title,
+            body=pr.body,
+        )
+        return head_sha
+
+
+def _create_temp_git_env(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create a real bare origin, a target repo clone with mock scripts, and a mock CSR dir."""
+    origin_bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin_bare)], check=True, capture_output=True)
+
+    target_repo = tmp_path / "target-repo"
+    subprocess.run(["git", "clone", str(origin_bare), str(target_repo)], check=True, capture_output=True)
+    _git(target_repo, "config", "user.name", "Factory Test")
+    _git(target_repo, "config", "user.email", "factory-test@example.com")
+
+    (target_repo / ".gitignore").write_text("test-results/\n.setup-done\n", encoding="utf-8")
+    (target_repo / ".env.example").write_text("DEMO_MODE=test\n", encoding="utf-8")
+    (target_repo / "README.md").write_text("# Demo Repo\n", encoding="utf-8")
+    (target_repo / "tests" / "arch").mkdir(parents=True, exist_ok=True)
+    (target_repo / "tests" / "arch" / "ratchet-baseline.json").write_text(
+        '{"defaultMaxSourceLines": 500}\n', encoding="utf-8"
+    )
+    (target_repo / "src" / "ui").mkdir(parents=True, exist_ok=True)
+    (target_repo / "src" / "ui" / "toolbar.tsx").write_text("export const Toolbar = () => 'v0';\n", encoding="utf-8")
+
+    # Mock verify script: fails if `.fail-verify` exists in worktree; otherwise writes verify-pass-tree stamp.
+    _write_exec(
+        target_repo / "scripts" / "verify.py",
+        """#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+if os.environ.get("DEMO_MODE") != "test":
+    print("missing DEMO_MODE from .env.example", file=sys.stderr)
+    sys.exit(2)
+if Path(".fail-verify").exists():
+    print("mock verify failure: failing test_toolbar_edge_case", file=sys.stderr)
+    sys.exit(1)
+tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+stamp = Path(subprocess.check_output(["git", "rev-parse", "--git-path", "verify-pass-tree"], text=True).strip())
+stamp.write_text(tree + "\\n", encoding="utf-8")
+print(f"verify passed and stamped {tree}")
+""",
+    )
+    _write_exec(
+        target_repo / "scripts" / "wiki_check.py",
+        "#!/usr/bin/env python3\nprint('wiki ok')\n",
+    )
+    _write_exec(
+        target_repo / "scripts" / "pr_docs_check.py",
+        "#!/usr/bin/env python3\nprint('pr docs ok')\n",
+    )
+    _write_exec(
+        target_repo / "scripts" / "pr_commits_check.py",
+        """#!/usr/bin/env python3
+import subprocess, sys
+base = subprocess.check_output(["git", "merge-base", "origin/main", "HEAD"], text=True).strip()
+count = int(subprocess.check_output(["git", "rev-list", "--count", f"{base}..HEAD"], text=True).strip())
+if count != 1:
+    print(f"expected single logical commit, found {count}", file=sys.stderr)
+    sys.exit(1)
+print("single commit ok")
+""",
+    )
+    _write_exec(
+        target_repo / "scripts" / "ui_evidence.py",
+        f"""#!/usr/bin/env python3
+from pathlib import Path
+out = Path("test-results/evidence")
+out.mkdir(parents=True, exist_ok=True)
+data = {_MINIMAL_PNG!r}
+(out / "toolbar-1280x800.png").write_bytes(data)
+(out / "toolbar-1920x1080.png").write_bytes(data)
+print("captured 2 png screenshots")
+""",
+    )
+
+    _git(target_repo, "add", "-A")
+    _git(target_repo, "commit", "-m", "chore: initial repo")
+    _git(target_repo, "push", "-u", "origin", "main")
+
+    # Mock CSR home supporting `python3 -m core.cli resolve-comments ...`
+    csr_home = tmp_path / "mock-csr"
+    (csr_home / "core").mkdir(parents=True, exist_ok=True)
+    (csr_home / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (csr_home / "core" / "cli.py").write_text(
+        """import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args and args[0] == "resolve-comments", f"unexpected args: {args}"
+marker = Path(args[args.index("--resolutions") + 1]).parent / "resolve-comments-called.json"
+marker.write_text(json.dumps({"argv": args}), encoding="utf-8")
+print(json.dumps({"resolved_count": 1}))
+""",
+        encoding="utf-8",
+    )
+    return origin_bare, target_repo, csr_home
+
+
+def _make_repo_cfg(target_repo: Path, csr_home: Path, *, ui: bool = True) -> RepoConfig:
+    return RepoConfig(
+        name="demo",
+        root=str(target_repo),
+        base_branch="main",
+        merge_method="squash",
+        delete_branch_on_merge=True,
+        workspace_setup=[["python3", "-c", "from pathlib import Path; Path('.setup-done').write_text('ok')"]],
+        command_env_template_files=[".env.example"],
+        commands={
+            "verify": ["python3", "scripts/verify.py"],
+            "wiki_index_check": ["python3", "scripts/wiki_check.py"],
+            "pr_docs_check": ["python3", "scripts/pr_docs_check.py"],
+            "pr_commits_check": ["python3", "scripts/pr_commits_check.py"],
+            "ui_evidence": ["python3", "scripts/ui_evidence.py"] if ui else None,
+        },
+        ui_evidence=UIEvidenceConfig(
+            path_globs=["src/ui/**"],
+            output_dir="test-results/evidence",
+            embed_in_pr_body=True,
+            upload_strategy="gist_git",
+        )
+        if ui
+        else None,
+        runner=RunnerConfig(default_provider="codex", stage_timeout_sec=120),
+        csr_home=str(csr_home),
+        budgets=BudgetsConfig(ci_poll_interval_sec=1, ci_timeout_sec=30),
+        desktop_notify=False,
+    )
+
+
+def _seed_frozen_run(
+    target_repo: Path,
+    run_id: str = "20261228-100000-toolbar",
+    *,
+    ui_touched: bool = True,
+) -> tuple[RunStore, IntakeSpec, RunState]:
+    RunStore.ensure_factory_excluded(target_repo)
+    run_dir = target_repo / ".factory" / "runs" / run_id
+    store = RunStore(run_dir)
+    store.ensure_layout()
+    design_path = run_dir / "design.md"
+    design_path.write_text("# Design\nAdd toolbar filter presets.\n", encoding="utf-8")
+    intake = IntakeSpec(
+        run_id=run_id,
+        created_at="2026-12-28T10:00:00Z",
+        source=IntakeSource(type="conversation", ref="session:test", author="tester"),
+        target_repo=TargetRepoRef(name="demo", root=str(target_repo), base_branch="main"),
+        title="Add toolbar filter presets",
+        summary="Support preset buttons on toolbar.",
+        design=DesignRef(
+            spec_path=str(design_path),
+            frozen=True,
+            frozen_by="human",
+            frozen_at="2026-12-28T10:05:00Z",
+        ),
+        ui_touched=ui_touched,
+        acceptance_criteria=["Toolbar renders presets cleanly at 1280x800 and 1920x1080"],
+    )
+    state = RunState(
+        run_id=run_id,
+        repo_name="demo",
+        state=State.DESIGN_FROZEN,
+        base_branch="main",
+        created_at="2026-12-28T10:00:00Z",
+        updated_at="2026-12-28T10:05:00Z",
+    )
+    store.save_intake(intake)
+    store.save_state(state)
+    return store, intake, state
+
+
+def _write_csr_artifacts(
+    csr_dir: Path,
+    *,
+    head_sha: str,
+    merge_allowed: bool,
+    blocking_fps: list[str] | None = None,
+) -> tuple[Path, Path]:
+    csr_dir.mkdir(parents=True, exist_ok=True)
+    preflight = csr_dir / "preflight.json"
+    final = csr_dir / "final.json"
+    preflight.write_text(json.dumps({"pr_info": {"head_sha": head_sha}}), encoding="utf-8")
+    fps = blocking_fps or []
+    findings = [{"fp": fp, "severity": "P1", "status": "open"} for fp in fps]
+    final_data = {
+        "strictness": 2,
+        "score_result": {
+            "score": 96 if merge_allowed else 72,
+            "merge_allowed": merge_allowed,
+            "blocking_counts": {"P1": len(fps)},
+            "verdict": "APPROVE" if merge_allowed else "REQUEST_CHANGES",
+        },
+        "findings": findings,
+    }
+    final.write_text(json.dumps(final_data), encoding="utf-8")
+    return preflight, final
+
+
+class TestFactoryEngineE2E(unittest.TestCase):
+    def test_e2e_golden_ui_path_with_review_fix_and_behind_rebase(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-golden-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=True)
+            store, _, _ = _seed_frozen_run(target_repo, ui_touched=True)
+
+            review_calls = 0
+            resolve_comments_marker: Path | None = None
+
+            def push_upstream_commit() -> None:
+                upstream = tmp / "upstream-clone"
+                subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+                _git(upstream, "config", "user.name", "Upstream")
+                _git(upstream, "config", "user.email", "upstream@example.com")
+                (upstream / "UPSTREAM.md").write_text("main advanced\n", encoding="utf-8")
+                _git(upstream, "add", "UPSTREAM.md")
+                _git(upstream, "commit", "-m", "docs: advance main")
+                _git(upstream, "push", "origin", "main")
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_calls, resolve_comments_marker
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    self.assertTrue((wt / ".setup-done").is_file())
+                    return {"status": "completed", "commit_message": "feat(ui): add toolbar filter presets"}
+                if stage == "implementing":
+                    (wt / "src" / "ui" / "toolbar.tsx").write_text(
+                        "export const Toolbar = () => 'presets-v1';\n", encoding="utf-8"
+                    )
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {
+                        "status": "passed",
+                        "commit_message": "feat(ui): add toolbar filter presets",
+                        "summary": "Audit and wiki checks passed",
+                    }
+                if stage == "verifying_visual":
+                    self.assertIn("toolbar-1280x800.png", spec.prompt)
+                    return {"status": "passed", "summary": "Both desktop viewports look clean"}
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-r{review_calls}"
+                    if review_calls == 1:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp-null-guard"]
+                        )
+                    else:
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                        "summary": f"CSR review round {review_calls}",
+                    }
+                if stage == "resolving":
+                    (wt / "src" / "ui" / "toolbar.tsx").write_text(
+                        "export const Toolbar = () => 'presets-v2-null-safe';\n", encoding="utf-8"
+                    )
+                    res_dir = result_path.parent / "csr-resolve"
+                    res_dir.mkdir(parents=True, exist_ok=True)
+                    comments_p = res_dir / "comments.json"
+                    triage_p = res_dir / "triage.json"
+                    resolutions_p = res_dir / "resolutions.json"
+                    comments_p.write_text('{"items": []}', encoding="utf-8")
+                    triage_p.write_text('{"decisions": []}', encoding="utf-8")
+                    resolutions_p.write_text('{"resolved": []}', encoding="utf-8")
+                    resolve_comments_marker = res_dir / "resolve-comments-called.json"
+                    return {
+                        "status": "resolved",
+                        "modified_working_tree": True,
+                        "csr_post_push_resolve": {
+                            "comments": str(comments_p),
+                            "decisions": str(triage_p),
+                            "resolutions": str(resolutions_p),
+                        },
+                        "summary": "Applied null guard fix",
+                    }
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            scm.behind_once_hook = push_upstream_commit
+            scm.ci_queue = [
+                lambda sha: CIStatus(head_sha=sha, state="PENDING", summary="ci running"),
+                lambda sha: CIStatus(head_sha=sha, state="SUCCESS", total_checks=2, passed_checks=2),
+            ]
+            runner = StubRunner(handle_agent)
+            sleeps: list[float] = []
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=sleeps.append)
+
+            final_state = engine.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(final_state.budgets.review_rounds, 1)
+            self.assertEqual(final_state.budgets.rebase_rounds, 1)
+            self.assertEqual(review_calls, 3)  # fail -> pass -> post-rebase pass
+            self.assertGreaterEqual(len(sleeps), 1)
+            self.assertIsNotNone(final_state.pr_number)
+            pr = scm.prs[final_state.pr_number]
+            self.assertIn("<img ", pr.body)
+            self.assertIn(final_state.ui_evidence_gist_id, pr.body)
+            # Same Gist reused on REVERIFYING (PR_OPENING + resolve REVERIFYING + rebase REVERIFYING)
+            self.assertEqual(len(scm.gist_uploads), 3)
+            self.assertIsNone(scm.gist_uploads[0][0])
+            self.assertEqual(scm.gist_uploads[1][0], final_state.ui_evidence_gist_id)
+            self.assertEqual(scm.gist_uploads[2][0], final_state.ui_evidence_gist_id)
+            # Single commit on remote branch relative to main
+            base = _git(origin_bare, "merge-base", "refs/heads/main", f"refs/heads/{final_state.branch}")
+            commit_count = int(_git(origin_bare, "rev-list", "--count", f"{base}..refs/heads/{final_state.branch}"))
+            self.assertEqual(commit_count, 1)
+            # Post-push CSR resolve-comments invoked
+            self.assertIsNotNone(resolve_comments_marker)
+            self.assertTrue(resolve_comments_marker.is_file())
+            # Worktree cleaned up & delivery-report written
+            self.assertIsNotNone(final_state.worktree_path)
+            self.assertFalse(Path(final_state.worktree_path).exists())
+            report = store.run_dir / "delivery-report.md"
+            self.assertTrue(report.is_file())
+            self.assertIn(pr.url, report.read_text(encoding="utf-8"))
+
+    def test_e2e_human_triage_local_fix_and_ci_fix_resume(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-resume-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(target_repo, run_id="20261228-100100-resume", ui_touched=False)
+
+            review_calls = 0
+            resolve_calls = 0
+            seen_human_decision: list[str] = []
+            seen_local_fix_prompt: list[str] = []
+            seen_ci_fix_prompt: list[str] = []
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_calls, resolve_calls
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "fix(core): stabilize parser"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nv1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "fix(core): stabilize parser"}
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-r{review_calls}"
+                    if review_calls == 1:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp-edge"]
+                        )
+                    else:
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                if stage == "resolving":
+                    resolve_calls += 1
+                    if resolve_calls == 1:
+                        triage_md = result_path.parent / "triage-report.md"
+                        triage_md.write_text("# Triage\n- T-001: up?\n", encoding="utf-8")
+                        return {
+                            "status": "needs_human",
+                            "modified_working_tree": False,
+                            "triage_report_path": str(triage_md),
+                            "summary": "Waiting for human approval of triage table",
+                        }
+                    seen_human_decision.append(spec.prompt)
+                    (wt / "README.md").write_text("# Demo Repo\nv2-needs-local-fix\n", encoding="utf-8")
+                    # Trigger local verify failure during REVERIFYING -> LOCAL_FIXING
+                    (wt / ".fail-verify").write_text("boom\n", encoding="utf-8")
+                    return {"status": "resolved", "modified_working_tree": True, "summary": "Applied fix"}
+                if stage == "local_fixing":
+                    seen_local_fix_prompt.append(spec.prompt)
+                    (wt / ".fail-verify").unlink()
+                    (wt / "README.md").write_text("# Demo Repo\nv3-local-fixed\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "ci_fixing":
+                    seen_ci_fix_prompt.append(spec.prompt)
+                    (wt / "README.md").write_text("# Demo Repo\nv4-ci-fixed\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            scm.ci_queue = [
+                lambda sha: CIStatus(
+                    head_sha=sha,
+                    state="FAILURE",
+                    total_checks=1,
+                    passed_checks=0,
+                    failed_checks=[{"name": "unit-tests", "status": "FAILURE", "log_tail": "AssertionError: ci flake"}],
+                    summary="1/1 checks failed: unit-tests",
+                ),
+                lambda sha: CIStatus(head_sha=sha, state="SUCCESS", total_checks=1, passed_checks=1),
+            ]
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            paused = engine.run_until_pause()
+            self.assertEqual(paused.state, State.WAITING_HUMAN)
+            self.assertTrue((store.run_dir / "escalation-report.md").is_file())
+
+            resumed = apply_resume(paused, repo_cfg, decision_note="Approve T-001 fix")
+            store.save_state(resumed)
+
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(final_state.budgets.review_rounds, 1)
+            self.assertEqual(final_state.budgets.local_fix_rounds, 1)
+            self.assertEqual(final_state.budgets.ci_fix_rounds, 1)
+            self.assertEqual(len(seen_human_decision), 1)
+            self.assertIn("Approve T-001 fix", seen_human_decision[0])
+            self.assertEqual(len(seen_local_fix_prompt), 1)
+            self.assertIn("test_toolbar_edge_case", seen_local_fix_prompt[0])
+            self.assertEqual(len(seen_ci_fix_prompt), 1)
+            self.assertIn("AssertionError: ci flake", seen_ci_fix_prompt[0])
+
+    def test_e2e_crash_recovery_reuses_active_agent_without_relaunch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-crash-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100200-crash", ui_touched=False)
+
+            # Seed worktree directly on a feature branch
+            _git(target_repo, "checkout", "-b", "factory/crash-test")
+            (target_repo / "README.md").write_text("# Demo Repo\npre-crash edit\n", encoding="utf-8")
+
+            result_path = store.results_dir / "implementing-r1.json"
+            result_path.write_text(json.dumps({"status": "completed", "modified_working_tree": True}), encoding="utf-8")
+
+            state.state = State.IMPLEMENTING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/crash-test"
+            state.created_worktree_by_factory = False
+            state.commit_message = "fix(core): crash recovery"
+            state.active_agent = ActiveAgentRef(
+                agent_id="preexisting-agent-42",
+                state=State.IMPLEMENTING,
+                substep=None,
+                round_num=1,
+                provider="codex",
+                result_path=str(result_path),
+                launched_at="2026-12-28T10:06:00Z",
+            )
+            store.save_state(state)
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                stage = spec.labels["factory_stage"]
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "fix(core): crash recovery"}
+                if stage == "reviewing":
+                    head = current_head_sha(Path(spec.cwd))
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected launch for stage {stage}")
+
+            runner = StubRunner(handle_agent)
+            runner.agents["preexisting-agent-42"] = AgentStatus(
+                agent_id="preexisting-agent-42", status="idle", exit_code=0
+            )
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(runner.launch_count_for_stage("implementing"), 0)
+
+    def test_e2e_missing_result_json_escalates_with_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-missing-res-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(target_repo, run_id="20261228-100300-missing", ui_touched=False)
+
+            runner = StubRunner(lambda spec, res_p, aid: "missing_result")
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            escalated = engine.run_until_pause()
+            self.assertEqual(escalated.state, State.ESCALATED)
+            self.assertIsNotNone(escalated.escalation)
+            self.assertEqual(escalated.escalation.code, "INVALID_STAGE_OUTPUT")
+            self.assertEqual(escalated.escalation.paused_from_state, State.PLANNING)
+            self.assertIsNone(escalated.active_agent)
+            self.assertTrue(escalated.escalation.evidence_paths)
+            log_file = Path(escalated.escalation.evidence_paths[0])
+            self.assertTrue(log_file.is_file())
+            self.assertIn("without writing result", log_file.read_text(encoding="utf-8"))
+            self.assertTrue((store.run_dir / "escalation-report.md").is_file())
+
+    def test_e2e_pr_opening_retry_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-pr-idem-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=True)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100400-idem", ui_touched=True)
+
+            _git(target_repo, "checkout", "-b", "factory/idem-branch")
+            (target_repo / "src" / "ui" / "toolbar.tsx").write_text("export const T = 1;\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "-m", "feat(ui): idempotent pr open")
+            _git(target_repo, "push", "-u", "origin", "factory/idem-branch")
+            head = current_head_sha(target_repo)
+            tree = current_head_tree(target_repo)
+            # Capture PNGs in output_dir & write verify stamp
+            subprocess.run(["python3", "scripts/ui_evidence.py"], cwd=target_repo, check=True, capture_output=True)
+            raw_stamp = Path(_git(target_repo, "rev-parse", "--git-path", "verify-pass-tree"))
+            stamp = raw_stamp if raw_stamp.is_absolute() else (target_repo / raw_stamp)
+            stamp.write_text(tree + "\n", encoding="utf-8")
+
+            scm = StubSCM(origin_bare)
+            # Pre-seed an existing open PR for this branch (simulating crash between gh pr create & save_state)
+            scm.prs[77] = PRSnapshot(
+                number=77,
+                url="https://github.com/example/demo/pull/77",
+                state="OPEN",
+                head_sha=head,
+                head_branch="factory/idem-branch",
+                base_branch="main",
+                title="Old title",
+                body="Old body",
+            )
+            # First upload fails AFTER creating gist_id -> must persist ui_evidence_gist_id before escalating
+            scm.upload_error_once = EvidenceUploadError("git push to gist failed", gist_id="persisted-gist-77")
+
+            state.state = State.PR_OPENING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/idem-branch"
+            state.created_worktree_by_factory = False
+            state.commit_message = "feat(ui): idempotent pr open"
+            state.head_sha = head
+            state.last_verified_head_sha = head
+            state.last_verified_tree_sha = tree
+            store.save_state(state)
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                del aid
+                if spec.labels["factory_stage"] == "reviewing":
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage {spec.labels['factory_stage']}")
+
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            # First run fails on gist push, persisting gist_id
+            esc = engine.run_until_pause()
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertEqual(esc.ui_evidence_gist_id, "persisted-gist-77")
+
+            # Resume re-enters PR_OPENING, reuses persisted gist_id AND existing PR #77
+            resumed = apply_resume(esc, repo_cfg)
+            store.save_state(resumed)
+            final_state = engine.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(final_state.pr_number, 77)
+            self.assertEqual(scm.pr_create_calls, 0)
+            self.assertEqual(scm.pr_update_calls, 1)
+            self.assertEqual(scm.gist_uploads[0][0], "persisted-gist-77")
+            self.assertIn("<img ", scm.prs[77].body)
+
+    def test_timeout_runner_error_and_abort_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-ctrl-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+
+            # 1) Timeout -> runner.stop + logs + STAGE_TIMEOUT
+            store1, _, _ = _seed_frozen_run(target_repo, run_id="20261228-100500-timeout", ui_touched=False)
+            runner1 = StubRunner(lambda spec, res_p, aid: "timeout")
+            scm1 = StubSCM(origin_bare)
+            eng1 = FactoryEngine(store1, repo_cfg, runner1, scm1, sleep_fn=lambda _: None)
+            s1 = eng1.run_until_pause()
+            self.assertEqual(s1.state, State.ESCALATED)
+            self.assertEqual(s1.escalation.code, "STAGE_TIMEOUT")
+            self.assertEqual(len(runner1.stopped), 1)
+            self.assertTrue(Path(s1.escalation.evidence_paths[0]).is_file())
+
+            # 2) Abort stops active_agent and removes factory-created worktree
+            wt1 = Path(s1.worktree_path)
+            self.assertTrue(wt1.exists())
+            s1.active_agent = ActiveAgentRef(agent_id="live-99", state=State.PLANNING)
+            store1.save_state(s1)
+            aborted = eng1.abort("user cancelled")
+            self.assertEqual(aborted.state, State.ABORTED)
+            self.assertIn("live-99", runner1.stopped)
+            self.assertFalse(wt1.exists())
+
+            # 3) RunnerError(RUNNER_UNAVAILABLE) -> ESCALATED(RUNNER_UNAVAILABLE)
+            store2, _, _ = _seed_frozen_run(target_repo, run_id="20261228-100600-down", ui_touched=False)
+
+            class FailingRunner(StubRunner):
+                def launch(self, spec: AgentLaunchSpec) -> str:
+                    del spec
+                    raise RunnerError("paseo daemon unreachable", code="RUNNER_UNAVAILABLE")
+
+            eng2 = FactoryEngine(store2, repo_cfg, FailingRunner(lambda *_: None), StubSCM(origin_bare), sleep_fn=lambda _: None)
+            s2 = eng2.run_until_pause()
+            self.assertEqual(s2.state, State.ESCALATED)
+            self.assertEqual(s2.escalation.code, "RUNNER_UNAVAILABLE")
+            eng2.abort("cleanup")
+
+    def test_merging_fail_closed_on_stale_stamp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-gates-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100700-gate", ui_touched=False)
+
+            _git(target_repo, "checkout", "-b", "factory/gate-branch")
+            (target_repo / "README.md").write_text("# Demo Repo\ngate test\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "-m", "chore: gate test")
+            _git(target_repo, "push", "-u", "origin", "factory/gate-branch")
+            head = current_head_sha(target_repo)
+            tree = current_head_tree(target_repo)
+            # Corrupt verify-pass-tree stamp
+            raw_stamp = Path(_git(target_repo, "rev-parse", "--git-path", "verify-pass-tree"))
+            stamp = raw_stamp if raw_stamp.is_absolute() else (target_repo / raw_stamp)
+            stamp.write_text("0" * 40 + "\n", encoding="utf-8")
+
+            scm = StubSCM(origin_bare)
+            scm.prs[88] = PRSnapshot(
+                number=88,
+                url="https://github.com/example/demo/pull/88",
+                state="OPEN",
+                head_sha=head,
+                head_branch="factory/gate-branch",
+                base_branch="main",
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+            )
+            state.state = State.MERGING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/gate-branch"
+            state.created_worktree_by_factory = False
+            state.pr_number = 88
+            state.pr_url = scm.prs[88].url
+            state.head_sha = head
+            state.last_verified_head_sha = head
+            state.last_verified_tree_sha = tree
+            state.last_review_head_sha = head
+            state.last_review_merge_allowed = True
+            store.save_state(state)
+
+            eng = FactoryEngine(store, repo_cfg, StubRunner(lambda *_: None), scm, sleep_fn=lambda _: None)
+            esc = eng.run_until_pause()
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertEqual(esc.escalation.code, "MERGE_GATE_STAMP_INVALID")
+            self.assertEqual(scm.merged_calls, [])
+
+    def test_crash_recovery_waits_running_agent_and_csr_head_mismatch_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-csr-fc-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100800-csr", ui_touched=False)
+
+            _git(target_repo, "checkout", "-b", "factory/csr-fc")
+            (target_repo / "README.md").write_text("# Demo Repo\ncsr fc\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "-m", "chore: csr fc")
+            _git(target_repo, "push", "-u", "origin", "factory/csr-fc")
+            head = current_head_sha(target_repo)
+
+            res_path = store.results_dir / "reviewing-r1.json"
+            csr_dir = store.results_dir / "csr-mismatch"
+            _, final_p = _write_csr_artifacts(csr_dir, head_sha="f" * 40, merge_allowed=True)
+
+            waited: list[str] = []
+
+            def on_wait() -> AgentStatus:
+                waited.append("running-review-7")
+                res_path.write_text(
+                    json.dumps({"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}),
+                    encoding="utf-8",
+                )
+                return AgentStatus(agent_id="running-review-7", status="idle", exit_code=0)
+
+            runner = StubRunner(lambda *_: None)
+            runner.agents["running-review-7"] = AgentStatus(agent_id="running-review-7", status="running")
+            runner.wait_hooks["running-review-7"] = on_wait
+
+            state.state = State.REVIEWING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/csr-fc"
+            state.created_worktree_by_factory = False
+            state.pr_number = 91
+            state.pr_url = "https://github.com/example/demo/pull/91"
+            state.head_sha = head
+            state.active_agent = ActiveAgentRef(
+                agent_id="running-review-7",
+                state=State.REVIEWING,
+                substep=None,
+                round_num=1,
+                provider="codex",
+                result_path=str(res_path),
+                launched_at="2026-12-28T10:08:00Z",
+            )
+            store.save_state(state)
+
+            eng = FactoryEngine(store, repo_cfg, runner, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            esc = eng.run_until_pause()
+            self.assertEqual(waited, ["running-review-7"])
+            self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertEqual(esc.escalation.code, "CSR_VERIFICATION_FAILED")
+            self.assertFalse(esc.last_review_merge_allowed)
+
+
+if __name__ == "__main__":
+    unittest.main()

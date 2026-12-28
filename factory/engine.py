@@ -1,0 +1,449 @@
+"""L4 background orchestration engine: loop, crash-safe agent dispatch, abort, and reports."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from factory.context_pack import render_stage_brief, stage_config_key
+from factory.csr_bridge import (
+    CSRVerificationError,
+    evaluate_csr_review,
+    parse_csr_resolve_result,
+)
+from factory.engine_stages import (
+    StageContext,
+    handle_ci_waiting,
+    handle_merging,
+    handle_pr_opening,
+    handle_reverifying,
+    handle_verifying,
+    handle_workspace_ready,
+    stage_attempt_num,
+)
+from factory.git_ops import GitError, cleanup_worktree, current_head_sha, working_tree_fingerprint
+from factory.machine import (
+    escalate,
+    on_aborted,
+    on_ci_fix_done,
+    on_implementing_done,
+    on_local_fix_done,
+    on_planning_done,
+    on_resolve_done,
+    on_review_done,
+    start_planning,
+)
+from factory.models import (
+    ActiveAgentRef,
+    AgentLaunchSpec,
+    IntakeSpec,
+    RepoConfig,
+    RunState,
+    StageResult,
+)
+from factory.notify import send_desktop_notification
+from factory.runner.base import AgentRunner, RunnerError
+from factory.scm.base import SCMAdapter
+from factory.states import PAUSED_STATES, TERMINAL_STATES, State, VerifySubstep
+from factory.store import RunStore, StoreCorruptionError
+
+_RUNNING_AGENT_STATUSES: frozenset[str] = frozenset(
+    {"running", "queued", "starting", "pending", "in_progress", "active", "busy"}
+)
+_FAILED_AGENT_STATUSES: frozenset[str] = frozenset({"error", "failed", "crashed", "killed"})
+_PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_report(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
+    merge_sha = next(
+        (str(e["merge_commit_sha"]) for e in reversed(state.history) if e.get("event") == "merged" and e.get("merge_commit_sha")),
+        "",
+    )
+    lines = [
+        f"# 交付报告 — {intake.title}",
+        "",
+        f"- **Run ID**: `{state.run_id}`",
+        f"- **Repo**: `{state.repo_name}` (`{state.base_branch}`)",
+        f"- **Branch**: `{state.branch or ''}`",
+        f"- **PR**: `#{state.pr_number}` ({state.pr_url or ''})",
+        f"- **HEAD SHA**: `{state.head_sha or ''}`",
+        f"- **Merge Commit SHA**: `{merge_sha}`",
+        f"- **UI Evidence Gist**: `{state.ui_evidence_gist_id or 'none'}`",
+        "",
+        "## 预算消耗统计",
+        f"- `dev_fix_rounds`: {state.budgets.dev_fix_rounds}",
+        f"- `review_rounds`: {state.budgets.review_rounds}",
+        f"- `local_fix_rounds`: {state.budgets.local_fix_rounds}",
+        f"- `ci_fix_rounds`: {state.budgets.ci_fix_rounds}",
+        f"- `rebase_rounds`: {state.budgets.rebase_rounds}",
+        "",
+        "## 状态迁移轨迹",
+        *[f"{i}. `{e.get('from')}` -> `{e.get('to')}` ({e.get('event')})" for i, e in enumerate(state.history, 1)],
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path) -> str:
+    esc = state.escalation
+    code = esc.code if esc else "UNKNOWN"
+    reason = esc.reason if esc else (state.last_error_summary or "未提供原因")
+    paused_from = esc.paused_from_state.value if esc else state.state.value
+    evidence = esc.evidence_paths if esc else []
+    actions = esc.suggested_actions if esc else []
+    lines = [
+        f"# 挂起 / 熔断报告 — {intake.title}",
+        "",
+        f"- **Run ID**: `{state.run_id}` | **Repo**: `{state.repo_name}`",
+        f"- **当前状态**: `{state.state.value}` | **暂停来源阶段**: `{paused_from}`",
+        f"- **原因代码**: `{code}`",
+        f"- **详细说明**: {reason}",
+        "",
+        "## 证据与日志路径",
+        *([f"- `{p}`" for p in evidence] or ["- （无附加文件）"]),
+        "",
+        "## 建议恢复操作",
+        *([f"- {act}" for act in actions] or [f"- `python3 -m factory.cli resume --run {run_dir} --detach`"]),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+class FactoryEngine:
+    """Deterministic L4 background orchestration loop with crash-safe agent dispatch."""
+
+    def __init__(
+        self,
+        store: RunStore,
+        repo_cfg: RepoConfig,
+        runner: AgentRunner,
+        scm: SCMAdapter,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        sync_skills_script: Path | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.store = store
+        self.repo_cfg = repo_cfg
+        self.runner = runner
+        self.scm = scm
+        self.sleep_fn = sleep_fn
+        self.sync_skills_script = sync_skills_script
+        self.clock_fn = clock_fn
+
+    def _save_state(self, state: RunState) -> None:
+        state.updated_at = _utc_now_iso()
+        self.store.save_state(state)
+
+    def _capture_agent_logs(self, agent_id: str, log_name: str) -> Path:
+        try:
+            content = self.runner.logs(agent_id, tail=40)
+        except RunnerError as exc:
+            content = f"[factory:engine] Failed to retrieve logs for {agent_id}: {exc}\n"
+        return self.store.write_log(log_name, content)
+
+    def _resolve_runner_params(self, intake: IntakeSpec, stage_key: str) -> tuple[str, str | None, str | None, int]:
+        rcfg = self.repo_cfg.runner
+        override = rcfg.stage_overrides.get(stage_key, {})
+        provider = str(intake.overrides.provider or override.get("provider") or rcfg.default_provider)
+        model = override.get("model") or rcfg.default_model
+        mode = override.get("mode") or rcfg.provider_modes.get(provider)
+        timeout_sec = int(override.get("timeout_sec") or rcfg.stage_timeout_sec)
+        return provider, model, mode, timeout_sec
+
+    def _dispatch_stage_agent(
+        self,
+        intake: IntakeSpec,
+        state: RunState,
+        stage: State,
+        substep: VerifySubstep | None,
+        round_num: int,
+        *,
+        failure_summary: str | None = None,
+        human_decision: str | None = None,
+        extra_prompt_note: str | None = None,
+    ) -> tuple[dict[str, Any], Path] | RunState:
+        """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
+        stage_key = stage_config_key(stage, substep)
+        stem = f"{stage_key}-r{round_num}"
+        brief_path = self.store.prompts_dir / f"{stem}-brief.md"
+        result_path = self.store.results_dir / f"{stem}.json"
+        provider, model, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
+
+        active = state.active_agent
+        reusing = (
+            active is not None
+            and active.state == stage
+            and active.substep == substep
+            and active.round_num == round_num
+        )
+        if reusing and active is not None:
+            agent_id = active.agent_id
+            effective_result_path = Path(active.result_path) if active.result_path else result_path
+            try:
+                inspected = self.runner.inspect(agent_id)
+                wait_status = (
+                    self.runner.wait(agent_id, timeout_sec)
+                    if inspected.status.strip().lower() in _RUNNING_AGENT_STATUSES
+                    else inspected
+                )
+            except RunnerError as exc:
+                return escalate(state, exc.code, str(exc), [])
+        else:
+            effective_result_path = result_path
+            brief_text = render_stage_brief(
+                stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
+                result_path=str(effective_result_path), failure_summary=failure_summary, human_decision=human_decision,
+            )
+            if extra_prompt_note:
+                brief_text = f"{brief_text}\n{extra_prompt_note}\n"
+            brief_path.parent.mkdir(parents=True, exist_ok=True)
+            brief_path.write_text(brief_text, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                if effective_result_path.exists():
+                    effective_result_path.unlink()
+
+            stage_label = f"{stage.value}/{substep.value}" if substep else stage.value
+            spec = AgentLaunchSpec(
+                cwd=str(state.worktree_path or self.repo_cfg.root),
+                prompt=brief_text,
+                title=f"[factory:{self.repo_cfg.name}] {stage_label} r{round_num}",
+                provider=provider,
+                model=model,
+                mode=mode,
+                labels={"factory_run": intake.run_id, "factory_stage": stage_key, "factory_round": str(round_num)},
+                timeout_sec=timeout_sec,
+            )
+            try:
+                agent_id = self.runner.launch(spec)
+            except RunnerError as exc:
+                return escalate(state, exc.code, str(exc), [str(brief_path)])
+
+            state.active_agent = ActiveAgentRef(
+                agent_id=agent_id, state=stage, substep=substep, round_num=round_num,
+                provider=provider, result_path=str(effective_result_path), launched_at=_utc_now_iso(),
+            )
+            self._save_state(state)
+            try:
+                wait_status = self.runner.wait(agent_id, timeout_sec)
+            except RunnerError as exc:
+                return escalate(state, exc.code, str(exc), [str(brief_path)])
+
+        settled = wait_status.status.strip().lower()
+        if settled == "timeout":
+            with contextlib.suppress(RunnerError):
+                self.runner.stop(agent_id)
+            log_path = self._capture_agent_logs(agent_id, f"{stem}-timeout.log")
+            return escalate(state, "STAGE_TIMEOUT", f"Stage {stage_key} (agent={agent_id}) timed out after {timeout_sec}s", [str(log_path)])
+
+        if not effective_result_path.is_file():
+            log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
+            extra = f" (agent status={wait_status.status!r})" if settled in _FAILED_AGENT_STATUSES else ""
+            return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
+
+        try:
+            raw_result = RunStore.read_json_strict(effective_result_path)
+        except (OSError, StoreCorruptionError) as exc:
+            log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
+            return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
+
+        if self.repo_cfg.runner.archive_agent_on_done:
+            with contextlib.suppress(RunnerError):
+                self.runner.archive(agent_id)
+        return raw_result, effective_result_path
+
+    def _run_stage_result(
+        self, intake: IntakeSpec, state: RunState, stage: State, **kw: Any
+    ) -> tuple[StageResult, Path] | RunState:
+        attempt = stage_attempt_num(state, stage)
+        res = self._dispatch_stage_agent(intake, state, stage, None, attempt, **kw)
+        if isinstance(res, RunState):
+            return res
+        raw, res_path = res
+        try:
+            return StageResult.from_dict(raw), res_path
+        except (ValueError, TypeError, KeyError) as exc:
+            evidence = [str(res_path)]
+            if state.active_agent is not None:
+                stage_key = stage_config_key(stage, None)
+                log_p = self._capture_agent_logs(state.active_agent.agent_id, f"{stage_key}-r{attempt}-invalid-output.log")
+                evidence.insert(0, str(log_p))
+            return escalate(state, "INVALID_STAGE_OUTPUT", f"Malformed stage result in {res_path}: {exc}", evidence)
+
+    def _handle_planning(self, intake: IntakeSpec, state: RunState) -> RunState:
+        out = self._run_stage_result(intake, state, State.PLANNING, human_decision=state.pending_human_decision)
+        if isinstance(out, RunState):
+            return out
+        parsed, res_path = out
+        if parsed.status.strip().lower() not in _PASS_STATUSES:
+            return escalate(state, "PLANNING_FAILED", parsed.summary or f"PLANNING status={parsed.status!r}", [str(res_path)])
+        return on_planning_done(
+            state, commit_message=parsed.commit_message, fallback_scope=self.repo_cfg.name,
+            fallback_title=intake.title, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
+        )
+
+    def _handle_implementing(self, intake: IntakeSpec, state: RunState) -> RunState:
+        out = self._run_stage_result(
+            intake, state, State.IMPLEMENTING,
+            failure_summary=state.last_error_summary, human_decision=state.pending_human_decision,
+        )
+        if isinstance(out, RunState):
+            return out
+        parsed, res_path = out
+        return on_implementing_done(
+            state, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
+            status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary, evidence_paths=[str(res_path)],
+        )
+
+    def _handle_reviewing(self, intake: IntakeSpec, state: RunState) -> RunState:
+        wt = Path(state.worktree_path or self.repo_cfg.root)
+        res = self._dispatch_stage_agent(
+            intake, state, State.REVIEWING, None, stage_attempt_num(state, State.REVIEWING),
+            human_decision=state.pending_human_decision,
+        )
+        if isinstance(res, RunState):
+            return res
+        raw, res_path = res
+        final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
+        if not isinstance(final_raw, str) or not final_raw.strip():
+            return escalate(state, "CSR_VERIFICATION_FAILED", f"REVIEWING missing final_json_path: {res_path}", [str(res_path)])
+        final_p = Path(final_raw) if Path(final_raw).is_absolute() else (wt / final_raw).resolve()
+        csr_dir = Path(csr_dir_raw) if isinstance(csr_dir_raw, str) and csr_dir_raw.strip() else final_p.parent
+        csr_dir = csr_dir if csr_dir.is_absolute() else (wt / csr_dir).resolve()
+        preflight_p = csr_dir / "preflight.json"
+        try:
+            outcome = evaluate_csr_review(
+                raw, RunStore.read_json_strict(preflight_p), RunStore.read_json_strict(final_p),
+                expected_head_sha=state.head_sha or current_head_sha(wt),
+            )
+        except (OSError, StoreCorruptionError, CSRVerificationError) as exc:
+            return escalate(state, "CSR_VERIFICATION_FAILED", str(exc), [str(res_path), str(final_p), str(preflight_p)])
+        return on_review_done(state, outcome, self.repo_cfg, evidence_paths=[str(res_path), str(final_p)])
+
+    def _handle_resolving(self, intake: IntakeSpec, state: RunState) -> RunState:
+        wt = Path(state.worktree_path or self.repo_cfg.root)
+        if state.last_stage_tree_fp is None:
+            state.last_stage_tree_fp = working_tree_fingerprint(wt)
+            self._save_state(state)
+        res = self._dispatch_stage_agent(
+            intake, state, State.RESOLVING, None, stage_attempt_num(state, State.RESOLVING),
+            failure_summary=state.last_error_summary, human_decision=state.pending_human_decision,
+        )
+        if isinstance(res, RunState):
+            return res
+        raw, res_path = res
+        try:
+            outcome = parse_csr_resolve_result(raw)
+        except CSRVerificationError as exc:
+            return escalate(state, "INVALID_STAGE_OUTPUT", str(exc), [str(res_path)])
+        return on_resolve_done(state, outcome, working_tree_fingerprint(wt), self.repo_cfg, evidence_paths=[str(res_path)])
+
+    def _handle_fix_stage(self, intake: IntakeSpec, state: RunState, *, is_ci: bool) -> RunState:
+        stage = State.CI_FIXING if is_ci else State.LOCAL_FIXING
+        out = self._run_stage_result(
+            intake, state, stage,
+            failure_summary=state.last_error_summary, human_decision=state.pending_human_decision,
+        )
+        if isinstance(out, RunState):
+            return out
+        parsed, res_path = out
+        fn = on_ci_fix_done if is_ci else on_local_fix_done
+        return fn(
+            state, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
+            status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary, evidence_paths=[str(res_path)],
+        )
+
+    def _step(self, ctx: StageContext, state: RunState) -> RunState:
+        st = state.state
+        if st == State.DESIGN_FROZEN:
+            return handle_workspace_ready(ctx, state)
+        if st == State.WORKSPACE_READY:
+            return start_planning(state)
+        if st == State.PLANNING:
+            return self._handle_planning(ctx.intake, state)
+        if st == State.IMPLEMENTING:
+            return self._handle_implementing(ctx.intake, state)
+        if st == State.VERIFYING:
+            return handle_verifying(ctx, state)
+        if st == State.PR_OPENING:
+            return handle_pr_opening(ctx, state)
+        if st == State.REVIEWING:
+            return self._handle_reviewing(ctx.intake, state)
+        if st == State.RESOLVING:
+            return self._handle_resolving(ctx.intake, state)
+        if st == State.LOCAL_FIXING:
+            return self._handle_fix_stage(ctx.intake, state, is_ci=False)
+        if st == State.REVERIFYING:
+            return handle_reverifying(ctx, state)
+        if st == State.CI_WAITING:
+            return handle_ci_waiting(ctx, state)
+        if st == State.CI_FIXING:
+            return self._handle_fix_stage(ctx.intake, state, is_ci=True)
+        if st == State.MERGING:
+            return handle_merging(ctx, state)
+        raise ValueError(f"FactoryEngine cannot run in foreground state {st.value}; freeze design first")
+
+    def _finalize(self, intake: IntakeSpec, state: RunState) -> None:
+        if state.state == State.MERGED:
+            _write_report(self.store.run_dir / "delivery-report.md", _render_delivery_report(intake, state))
+            send_desktop_notification(
+                f"[factory:{self.repo_cfg.name}] 已合入 PR #{state.pr_number}",
+                f"{intake.title} ({state.run_id})",
+                enabled=self.repo_cfg.desktop_notify,
+            )
+        elif state.state in PAUSED_STATES:
+            _write_report(self.store.run_dir / "escalation-report.md", _render_escalation_report(intake, state, self.store.run_dir))
+            esc = state.escalation
+            detail = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
+            send_desktop_notification(
+                f"[factory:{self.repo_cfg.name}] {state.state.value}", detail, enabled=self.repo_cfg.desktop_notify
+            )
+
+    def run_until_pause(self) -> RunState:
+        """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
+        with self.store.acquire_lock():
+            intake = self.store.load_intake()
+            state = self.store.load_state()
+            ctx = StageContext(
+                store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
+                sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
+                dispatch_agent=lambda st, stage, sub, r, **kw: self._dispatch_stage_agent(intake, st, stage, sub, r, **kw),
+                save_state=self._save_state,
+            )
+            while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
+                state = self._step(ctx, state)
+                self._save_state(state)
+            self._finalize(intake, state)
+            return state
+
+    def abort(self, reason: str = "aborted by user") -> RunState:
+        """Stop active agent, transition to ABORTED, and clean up factory-created worktree."""
+        with self.store.acquire_lock():
+            state = self.store.load_state()
+            if state.state == State.ABORTED:
+                return state
+            if state.active_agent is not None:
+                try:
+                    self.runner.stop(state.active_agent.agent_id)
+                except RunnerError as exc:
+                    self.store.write_log("abort.log", f"Failed stopping agent: {exc}\n")
+            aborted = on_aborted(state, reason=reason)
+            self._save_state(aborted)
+            if aborted.worktree_path and aborted.created_worktree_by_factory:
+                try:
+                    cleanup_worktree(Path(self.repo_cfg.root), Path(aborted.worktree_path), created_by_factory=True)
+                except GitError as exc:
+                    self.store.write_log("abort.log", f"Failed cleaning worktree: {exc}\n")
+            return aborted
