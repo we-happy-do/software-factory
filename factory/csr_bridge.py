@@ -183,6 +183,26 @@ def evaluate_csr_review(
         blocking_total += raw_count
 
     strictness = _extract_strictness(fin_map)
+    pre_round, fin_round = pre_map.get("round"), fin_map.get("round")
+    if (
+        pre_round is not None
+        and fin_round is not None
+        and (isinstance(pre_round, bool) or isinstance(fin_round, bool) or pre_round != fin_round)
+    ):
+        raise CSRVerificationError(
+            f"CSR artifact round mismatch: preflight={pre_round!r}, final={fin_round!r}"
+        )
+    pre_cfg = pre_map.get("config")
+    if (
+        isinstance(pre_cfg, Mapping)
+        and pre_cfg.get("strictness") is not None
+        and fin_map.get("strictness") is not None
+    ):
+        pre_strict = pre_cfg.get("strictness")
+        if isinstance(pre_strict, bool) or pre_strict != strictness:
+            raise CSRVerificationError(
+                f"CSR artifact strictness mismatch: preflight={pre_strict!r}, final={strictness!r}"
+            )
     open_blocking_fps = _extract_open_blocking_fps(fin_map, strictness)
 
     if merge_allowed and (blocking_total > 0 or open_blocking_fps):
@@ -247,6 +267,22 @@ def parse_csr_resolve_result(data: Mapping[str, Any]) -> CSRResolveOutcome:
         if not isinstance(raw_post, Mapping):
             raise CSRVerificationError(
                 "resolve_result.csr_post_push_resolve must be a JSON object or null"
+            )
+        comments = _optional_str(raw_post, "comments", "csr_post_push_resolve") or _optional_str(
+            raw_post, "comments_path", "csr_post_push_resolve"
+        )
+        decisions = (
+            _optional_str(raw_post, "decisions", "csr_post_push_resolve")
+            or _optional_str(raw_post, "decisions_path", "csr_post_push_resolve")
+            or _optional_str(raw_post, "triage_path", "csr_post_push_resolve")
+        )
+        resolutions = _optional_str(
+            raw_post, "resolutions", "csr_post_push_resolve"
+        ) or _optional_str(raw_post, "resolutions_path", "csr_post_push_resolve")
+        if not (comments and decisions and resolutions):
+            raise CSRVerificationError(
+                "resolve_result.csr_post_push_resolve requires non-empty string paths for "
+                "'comments', 'decisions', and 'resolutions' (or set csr_post_push_resolve to null)"
             )
         post_push = dict(raw_post)
 

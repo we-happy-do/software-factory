@@ -12,22 +12,36 @@ Runs:
 from __future__ import annotations
 
 import argparse
-import py_compile
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 
 
-def _run_step(name: str, cmd: list[str], cwd: Path = REPO_ROOT) -> int:
+def _run_step(
+    name: str,
+    cmd: list[str],
+    cwd: Path = REPO_ROOT,
+    *,
+    isolated_pycache: bool = True,
+) -> int:
     sys.stdout.write(f"\n==> [{name}] {' '.join(cmd)}\n")
     sys.stdout.flush()
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=cwd, check=False)
+    if isolated_pycache:
+        with tempfile.TemporaryDirectory(prefix="sf-pycache-") as tmp_cache:
+            env = os.environ.copy()
+            env["PYTHONPYCACHEPREFIX"] = tmp_cache
+            proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd, check=False)
     elapsed = time.monotonic() - t0
     if proc.returncode == 0:
         sys.stdout.write(f"✓ 通过：{name} ({elapsed:.2f}s)\n")
@@ -37,7 +51,7 @@ def _run_step(name: str, cmd: list[str], cwd: Path = REPO_ROOT) -> int:
 
 
 def _check_py_compile(cwd: Path = REPO_ROOT) -> int:
-    sys.stdout.write("\n==> [Python 语法编译检查] py_compile factory/ scripts/ tests/\n")
+    sys.stdout.write("\n==> [Python 语法编译检查] compile() -W error factory/ scripts/ tests/\n")
     t0 = time.monotonic()
     targets: list[Path] = []
     for folder in ("factory", "scripts", "tests"):
@@ -48,9 +62,13 @@ def _check_py_compile(cwd: Path = REPO_ROOT) -> int:
     errors: list[str] = []
     for path in targets:
         try:
-            py_compile.compile(str(path), doraise=True)
-        except py_compile.PyCompileError as exc:
-            errors.append(str(exc))
+            source = path.read_bytes()
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", SyntaxWarning)
+                warnings.simplefilter("error", DeprecationWarning)
+                compile(source, str(path), "exec")
+        except (SyntaxError, SyntaxWarning, DeprecationWarning, ValueError, OSError) as exc:
+            errors.append(f"{path}: {exc}")
 
     elapsed = time.monotonic() - t0
     if errors:
@@ -129,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 "tests.test_scripts_gates",
                 "tests.test_cli_e2e.TestFactoryCLIE2E.test_docs_and_skill_cli_contract_matches_build_parser",
             ],
+            isolated_pycache=True,
         )
         if rc != 0:
             return rc
@@ -145,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         rc = _run_step(
             "全量单元测试与契约/属性测试",
             [py, "-W", "error", "-m", "unittest", "discover", "-s", "tests"],
+            isolated_pycache=True,
         )
         if rc != 0:
             return rc

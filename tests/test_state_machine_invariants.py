@@ -737,15 +737,22 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(after_grant.state, State.RESOLVING)
         self.assertEqual(after_grant.budgets.review_rounds, 4)
 
-        # 3) --reverify jumps directly to REVERIFYING; --allow-ratchet-once sets allowed_ratchet_fingerprint
-        esc_ratchet = escalate(
-            RunState(run_id="r1", repo_name="traceboard", state=State.VERIFYING),
+        # 3) --reverify routes to REVERIFYING when PR exists (or VERIFYING/COMMIT_AND_VERIFY before PR)
+        esc_ratchet_with_pr = escalate(
+            RunState(
+                run_id="r1",
+                repo_name="traceboard",
+                state=State.REVIEWING,
+                worktree_path="/tmp/wt",
+                branch="factory/r1",
+                pr_number=42,
+            ),
             code="RATCHET_VIOLATION",
             reason="ratchet-baseline.json modified",
             evidence_paths=["tests/arch/ratchet-baseline.json"],
         )
         resumed_reverify = apply_resume(
-            esc_ratchet,
+            esc_ratchet_with_pr,
             cfg,
             allow_ratchet_fp="sha256:abc123",
             reverify=True,
@@ -755,6 +762,37 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(resumed_reverify.reverify_origin, ReverifyOrigin.RESOLVING)
         self.assertEqual(resumed_reverify.allowed_ratchet_fingerprint, "sha256:abc123")
         self.assertIn("/tmp/approval.txt", resumed_reverify.pending_human_decision or "")
+
+        # Before PR exists, --reverify routes to VERIFYING(COMMIT_AND_VERIFY)
+        esc_pre_pr = escalate(
+            RunState(run_id="r2", repo_name="traceboard", state=State.VERIFYING, worktree_path="/tmp/wt", branch="factory/r2"),
+            code="REDLINE_VIOLATION",
+            reason="ratchet-baseline.json modified",
+            evidence_paths=["tests/arch/ratchet-baseline.json"],
+        )
+        resumed_pre_pr = apply_resume(esc_pre_pr, cfg, reverify=True)
+        self.assertEqual(resumed_pre_pr.state, State.VERIFYING)
+        self.assertEqual(resumed_pre_pr.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
+
+        # Even with worktree_path set, --reverify must reject uninitialized workspace / missing branch
+        esc_uninit_wt = escalate(
+            RunState(run_id="r2b", repo_name="traceboard", state=State.WORKSPACE_READY, worktree_path="/tmp/wt"),
+            code="WORKSPACE_SETUP_FAILED",
+            reason="branch check failed",
+            evidence_paths=[],
+        )
+        with self.assertRaises(ValueError):
+            apply_resume(esc_uninit_wt, cfg, reverify=True)
+
+        # Without worktree_path, --reverify must fail fast
+        esc_no_wt = escalate(
+            RunState(run_id="r3", repo_name="traceboard", state=State.DESIGN_FROZEN),
+            code="WORKSPACE_SETUP_FAILED",
+            reason="setup failed",
+            evidence_paths=[],
+        )
+        with self.assertRaises(ValueError):
+            apply_resume(esc_no_wt, cfg, reverify=True)
 
         # Resuming an active state must fail
         with self.assertRaises(ValueError):
@@ -887,19 +925,32 @@ class TestStateMachineInvariants(unittest.TestCase):
             )
 
         # Resolve result parser checks
+        valid_post_push = {
+            "comments": "/tmp/comments.json",
+            "decisions": "/tmp/triage.json",
+            "resolutions": "/tmp/resolutions.json",
+        }
         res = parse_csr_resolve_result(
             {
                 "status": "resolved",
                 "modified_working_tree": True,
                 "triage_report_path": "/tmp/triage.md",
-                "csr_post_push_resolve": {"thread_ids": ["t1"]},
+                "csr_post_push_resolve": valid_post_push,
                 "summary": "Fixed P1",
             }
         )
         self.assertEqual(res.status, "resolved")
         self.assertTrue(res.modified_working_tree)
-        self.assertEqual(res.csr_post_push_resolve, {"thread_ids": ["t1"]})
+        self.assertEqual(res.csr_post_push_resolve, valid_post_push)
 
+        with self.assertRaises(CSRVerificationError):
+            parse_csr_resolve_result(
+                {
+                    "status": "resolved",
+                    "modified_working_tree": True,
+                    "csr_post_push_resolve": {"optional": "placeholder"},
+                }
+            )
         with self.assertRaises(CSRVerificationError):
             parse_csr_resolve_result({"status": "unknown_status"})
         with self.assertRaises(CSRVerificationError):

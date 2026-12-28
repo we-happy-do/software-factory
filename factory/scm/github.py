@@ -22,6 +22,7 @@ _PR_JSON_FIELDS = (
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)\b")
 _GIST_URL_RE = re.compile(r"https://gist\.github\.com/(?:([^/\s]+)/)?([0-9a-fA-F]+)\b")
 _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)\b")
+_ACTIONS_JOB_ID_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)\b")
 _GIST_SCOPE_RE = re.compile(r"\bgist\b", re.IGNORECASE)
 _PASS_CONCLUSIONS: frozenset[str] = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _PENDING_STATUS_STATES: frozenset[str] = frozenset({"PENDING", "EXPECTED", ""})
@@ -180,6 +181,16 @@ class GitHubAdapter:
         combined = proc.stdout.strip() or proc.stderr.strip()
         return _truncate_log_tail(combined, self.log_tail_lines) if combined else ""
 
+    def _fetch_failed_job_log_tail(self, repo_root: Path, job_id: str) -> str:
+        try:
+            proc = self._run_gh(["run", "view", "--job", job_id, "--log-failed"], cwd=repo_root, timeout=60)
+        except SCMError:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        combined = proc.stdout.strip() or proc.stderr.strip()
+        return _truncate_log_tail(combined, self.log_tail_lines) if combined else ""
+
     def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
         """Locate an existing open PR for `head_branch`, or return None."""
         proc = self._run_gh(["pr", "list", "--head", head_branch, "--state", "open", "--json", _PR_JSON_FIELDS], cwd=repo_root)
@@ -198,13 +209,19 @@ class GitHubAdapter:
 
     def create_or_update_pr(self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str) -> PRSnapshot:
         """Idempotently update an existing open PR or create a new one for `head_branch`."""
+        norm_base = base_branch.strip().removeprefix("origin/")
         existing = self.find_open_pr(repo_root, head_branch)
         if existing is not None:
+            if existing.base_branch.strip().removeprefix("origin/") != norm_base:
+                raise SCMError(
+                    f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}",
+                    code="PR_BASE_MISMATCH",
+                )
             proc = self._run_gh(["pr", "edit", str(existing.number), "--title", title, "--body", body], cwd=repo_root)
             self._require_ok(proc, action="pr edit", code="PR_UPDATE_FAILED")
             return self.get_pr_status(repo_root, existing.number)
 
-        proc = self._run_gh(["pr", "create", "--base", base_branch, "--head", head_branch, "--title", title, "--body", body], cwd=repo_root)
+        proc = self._run_gh(["pr", "create", "--base", norm_base, "--head", head_branch, "--title", title, "--body", body], cwd=repo_root)
         self._require_ok(proc, action="pr create", code="PR_CREATE_FAILED")
         match = _PR_URL_NUM_RE.search(proc.stdout)
         if match:
@@ -272,14 +289,31 @@ class GitHubAdapter:
                     "status": detail_status,
                     "url": url,
                 }
+                job_match = _ACTIONS_JOB_ID_RE.search(url)
                 run_match = _ACTIONS_RUN_ID_RE.search(url)
-                if run_match:
+                if job_match:
+                    run_id, job_id = job_match.group(1), job_match.group(2)
+                    fail_item["run_id"] = run_id
+                    fail_item["job_id"] = job_id
+                    job_key = f"job:{job_id}"
+                    if job_key not in log_cache:
+                        log_cache[job_key] = self._fetch_failed_job_log_tail(repo_root, job_id)
+                    tail = log_cache[job_key]
+                    if not tail:
+                        run_key = f"run:{run_id}"
+                        if run_key not in log_cache:
+                            log_cache[run_key] = self._fetch_failed_run_log_tail(repo_root, run_id)
+                        tail = log_cache[run_key]
+                    if tail:
+                        fail_item["log_tail"] = tail
+                elif run_match:
                     run_id = run_match.group(1)
                     fail_item["run_id"] = run_id
-                    if run_id not in log_cache:
-                        log_cache[run_id] = self._fetch_failed_run_log_tail(repo_root, run_id)
-                    if log_cache[run_id]:
-                        fail_item["log_tail"] = log_cache[run_id]
+                    run_key = f"run:{run_id}"
+                    if run_key not in log_cache:
+                        log_cache[run_key] = self._fetch_failed_run_log_tail(repo_root, run_id)
+                    if log_cache[run_key]:
+                        fail_item["log_tail"] = log_cache[run_key]
                 failed_entries.append(fail_item)
 
         total = passed_count + len(pending_names) + len(failed_entries)

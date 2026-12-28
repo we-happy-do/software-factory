@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +94,7 @@ def _run_step(
     *,
     cwd: Path = REPO_ROOT,
     extra_env: dict[str, str] | None = None,
+    isolated_pycache: bool = True,
 ) -> tuple[int, float]:
     sys.stdout.write(f"\n==> [{name}] {' '.join(cmd)}\n")
     sys.stdout.flush()
@@ -100,7 +102,12 @@ def _run_step(
     if extra_env:
         env.update(extra_env)
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
+    if isolated_pycache:
+        with tempfile.TemporaryDirectory(prefix="sf-pycache-") as tmp_cache:
+            env["PYTHONPYCACHEPREFIX"] = tmp_cache
+            proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
     elapsed = time.monotonic() - t0
     if proc.returncode == 0:
         sys.stdout.write(f"✓ 通过：{name} ({elapsed:.2f}s)\n")
@@ -214,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         "CI 等价全量测试（-W error + C locale）",
         [py, "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"],
         extra_env={"LC_ALL": "C", "LANG": "C"},
+        isolated_pycache=True,
     )
     steps.append({"name": "unittest_ci_parity", "returncode": rc, "elapsed_sec": round(elapsed, 3)})
     if rc != 0:

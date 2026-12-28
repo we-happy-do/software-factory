@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import os
 import re
@@ -62,14 +63,13 @@ def _slug(run_id: str) -> str:
 
 
 def _matches_glob(rel_path: str, pattern: str) -> bool:
-    norm, pat = rel_path.replace("\\", "/").lstrip("./"), pattern.replace("\\", "/").strip()
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm, pat = norm.lstrip("/"), pattern.replace("\\", "/").strip()
     if not pat:
         return False
-    return (
-        fnmatch.fnmatchcase(norm, pat)
-        or ("**/" in pat and fnmatch.fnmatchcase(norm, pat.replace("**/", "")))
-        or (pat.endswith("/**") and norm.startswith(pat[:-2]))
-    )
+    return fnmatch.fnmatchcase(norm, pat) or ("**/" in pat and fnmatch.fnmatchcase(norm, pat.replace("**/", ""))) or (pat.endswith("/**") and norm.startswith(pat[:-2]))
 
 
 def _ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> bool:
@@ -234,7 +234,7 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
 def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     wt, base = _wt(state), _base(state, ctx.repo_cfg)
     substep = state.verify_substep or VerifySubstep.AUDIT_AND_WIKI
-    rnum = state.budgets.dev_fix_rounds + 1
+    rnum = sum(1 for e in state.history if e.get("from") == State.VERIFYING.value and e.get("to") != State.VERIFYING.value) + 1
 
     def _run_verify_agent(default_err: str, extra_paths: list[str], **dispatch_kw: Any) -> RunState:
         res = ctx.dispatch_agent(
@@ -244,7 +244,14 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
         if isinstance(res, RunState):
             return res
         parsed, res_path = res
-        passed = parsed.status.strip().lower() in _PASS_STATUSES
+        norm = parsed.status.strip().lower()
+        if norm == "needs_human":
+            return machine.on_verifying_step_done(
+                state, substep=substep, passed=False, repo_cfg=ctx.repo_cfg,
+                needs_human_reason=parsed.needs_human_reason or parsed.summary or f"VERIFYING({substep.value}) requested human decision",
+                evidence_paths=[str(res_path), *extra_paths],
+            )
+        passed = norm in _PASS_STATUSES
         fail_msg = None if passed else ("; ".join(parsed.defects) or parsed.summary or default_err)
         return machine.on_verifying_step_done(
             state, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
@@ -277,7 +284,7 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
                 tree_fp=git_ops.working_tree_fingerprint(wt), evidence_paths=[log_p] if log_p else [],
             )
         shot_note = "待检查截图路径：\n" + "\n".join(f"- {p}" for p in pngs)
-        return _run_verify_agent("Visual UI check failed", [str(p) for p in pngs], extra_prompt_note=shot_note)
+        return _run_verify_agent("Visual UI check failed", [str(p) for p in pngs], human_decision=state.pending_human_decision, extra_prompt_note=shot_note)
 
     ok, err, logs, esc_code = _run_gates_and_redlines(ctx, wt, base, state, f"verify-r{rnum}")
     return machine.on_verifying_step_done(
@@ -437,12 +444,15 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
     if not ok:
         return machine.escalate(state, esc_code or "MERGE_GATE_CHECKS_FAILED", err, logs)
 
-    # Gate 6: OPEN, non-draft, non-conflicting, BEHIND auto-rebase, CI SUCCESS
+    # Gate 6: OPEN, non-draft, matching base_branch, non-conflicting, BEHIND auto-rebase, CI SUCCESS
     pr_state, mergeable, merge_st = pr.state.strip().upper(), pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
     if pr_state != "OPEN":
         return machine.escalate(state, "MERGE_GATE_PR_NOT_OPEN", f"PR #{pr.number} state is {pr.state!r}", [])
     if pr.is_draft:
         return machine.escalate(state, "MERGE_GATE_PR_DRAFT", f"PR #{pr.number} is still a draft", [])
+    expected_base = base.strip().removeprefix("origin/")
+    if pr.base_branch.strip().removeprefix("origin/") != expected_base:
+        return machine.escalate(state, "MERGE_GATE_BASE_MISMATCH", f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [])
     if mergeable == "CONFLICTING" or merge_st == "DIRTY":
         return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
     if merge_st == "BEHIND":
@@ -477,10 +487,13 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
         return machine.escalate(state, exc.code, str(exc), [])
 
     merged = machine.on_merged(state, merge_commit_sha=merge_sha)
+    ctx.save_state(merged)
     try:
         git_ops.cleanup_worktree(Path(ctx.repo_cfg.root), wt, created_by_factory=state.created_worktree_by_factory)
-    except git_ops.GitError as exc:
-        ctx.store.write_log("cleanup-after-merge.log", f"Best-effort worktree cleanup failed: {exc}\n")
+    except (git_ops.GitError, OSError) as exc:
+        with contextlib.suppress(OSError):
+            ctx.store.write_log("cleanup-after-merge.log", f"Best-effort worktree cleanup failed: {exc}\n")
     if ctx.repo_cfg.delete_branch_on_merge and state.branch:
-        git_ops.delete_merged_branch(Path(ctx.repo_cfg.root), state.branch)
+        with contextlib.suppress(git_ops.GitError, OSError):
+            git_ops.delete_merged_branch(Path(ctx.repo_cfg.root), state.branch)
     return merged
