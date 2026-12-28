@@ -38,7 +38,7 @@ class StageContext:
     sleep_fn: Callable[[float], None]
     clock_fn: Callable[[], float]
     sync_skills_script: Path | None
-    dispatch_agent: Callable[..., tuple[dict[str, Any], Path] | RunState]
+    dispatch_agent: Callable[..., tuple[Any, Path] | RunState]
     save_state: Callable[[RunState], None]
 
 
@@ -237,14 +237,13 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     rnum = state.budgets.dev_fix_rounds + 1
 
     def _run_verify_agent(default_err: str, extra_paths: list[str], **dispatch_kw: Any) -> RunState:
-        res = ctx.dispatch_agent(state, State.VERIFYING, substep, rnum, **dispatch_kw)
+        res = ctx.dispatch_agent(
+            state, State.VERIFYING, substep, rnum,
+            validator=lambda raw, _: StageResult.from_dict(raw), **dispatch_kw,
+        )
         if isinstance(res, RunState):
             return res
-        raw, res_path = res
-        try:
-            parsed = StageResult.from_dict(raw)
-        except (ValueError, TypeError, KeyError) as exc:
-            return machine.escalate(state, "INVALID_STAGE_OUTPUT", f"Malformed stage result in {res_path}: {exc}", [str(res_path)])
+        parsed, res_path = res
         passed = parsed.status.strip().lower() in _PASS_STATUSES
         fail_msg = None if passed else ("; ".join(parsed.defects) or parsed.summary or default_err)
         return machine.on_verifying_step_done(
@@ -283,8 +282,6 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     ok, err, logs, esc_code = _run_gates_and_redlines(ctx, wt, base, state, f"verify-r{rnum}")
     return machine.on_verifying_step_done(
         state, substep=substep, passed=ok, repo_cfg=ctx.repo_cfg, failure_summary=err or None,
-        head_sha=git_ops.current_head_sha(wt) if ok else None,
-        tree_sha=git_ops.current_head_tree(wt) if ok else None,
         tree_fp=git_ops.working_tree_fingerprint(wt), evidence_paths=logs, escalation_code=esc_code,
     )
 
@@ -449,6 +446,9 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
     if mergeable == "CONFLICTING" or merge_st == "DIRTY":
         return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
     if merge_st == "BEHIND":
+        max_rebases = ctx.repo_cfg.budgets.max_rebase_rounds + state.extra_budgets.rebase_rounds
+        if state.budgets.rebase_rounds >= max_rebases:
+            return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=False)
         try:
             rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
         except git_ops.GitError as exc:

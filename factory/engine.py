@@ -174,7 +174,9 @@ class FactoryEngine:
         failure_summary: str | None = None,
         human_decision: str | None = None,
         extra_prompt_note: str | None = None,
-    ) -> tuple[dict[str, Any], Path] | RunState:
+        validator: Callable[[dict[str, Any], Path], Any] | None = None,
+        validation_error_code: str = "INVALID_STAGE_OUTPUT",
+    ) -> tuple[Any, Path] | RunState:
         """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
         stage_key = stage_config_key(stage, substep)
         stem = f"{stage_key}-r{round_num}"
@@ -259,28 +261,26 @@ class FactoryEngine:
             log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
 
+        payload: Any = raw_result
+        if validator is not None:
+            try:
+                payload = validator(raw_result, effective_result_path)
+            except (ValueError, TypeError, KeyError, OSError, StoreCorruptionError, CSRVerificationError) as exc:
+                log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
+                return escalate(state, validation_error_code, str(exc), [str(log_path), str(effective_result_path)])
+
         if self.repo_cfg.runner.archive_agent_on_done:
             with contextlib.suppress(RunnerError):
                 self.runner.archive(agent_id)
-        return raw_result, effective_result_path
+        return payload, effective_result_path
 
     def _run_stage_result(
         self, intake: IntakeSpec, state: RunState, stage: State, **kw: Any
     ) -> tuple[StageResult, Path] | RunState:
-        attempt = stage_attempt_num(state, stage)
-        res = self._dispatch_stage_agent(intake, state, stage, None, attempt, **kw)
-        if isinstance(res, RunState):
-            return res
-        raw, res_path = res
-        try:
-            return StageResult.from_dict(raw), res_path
-        except (ValueError, TypeError, KeyError) as exc:
-            evidence = [str(res_path)]
-            if state.active_agent is not None:
-                stage_key = stage_config_key(stage, None)
-                log_p = self._capture_agent_logs(state.active_agent.agent_id, f"{stage_key}-r{attempt}-invalid-output.log")
-                evidence.insert(0, str(log_p))
-            return escalate(state, "INVALID_STAGE_OUTPUT", f"Malformed stage result in {res_path}: {exc}", evidence)
+        return self._dispatch_stage_agent(
+            intake, state, stage, None, stage_attempt_num(state, stage),
+            validator=lambda raw, _: StageResult.from_dict(raw), **kw,
+        )
 
     def _handle_planning(self, intake: IntakeSpec, state: RunState) -> RunState:
         out = self._run_stage_result(intake, state, State.PLANNING, human_decision=state.pending_human_decision)
@@ -309,27 +309,29 @@ class FactoryEngine:
 
     def _handle_reviewing(self, intake: IntakeSpec, state: RunState) -> RunState:
         wt = Path(state.worktree_path or self.repo_cfg.root)
-        res = self._dispatch_stage_agent(
-            intake, state, State.REVIEWING, None, stage_attempt_num(state, State.REVIEWING),
-            human_decision=state.pending_human_decision,
-        )
-        if isinstance(res, RunState):
-            return res
-        raw, res_path = res
-        final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
-        if not isinstance(final_raw, str) or not final_raw.strip():
-            return escalate(state, "CSR_VERIFICATION_FAILED", f"REVIEWING missing final_json_path: {res_path}", [str(res_path)])
-        final_p = Path(final_raw) if Path(final_raw).is_absolute() else (wt / final_raw).resolve()
-        csr_dir = Path(csr_dir_raw) if isinstance(csr_dir_raw, str) and csr_dir_raw.strip() else final_p.parent
-        csr_dir = csr_dir if csr_dir.is_absolute() else (wt / csr_dir).resolve()
-        preflight_p = csr_dir / "preflight.json"
-        try:
+
+        def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path]:
+            final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
+            if not isinstance(final_raw, str) or not final_raw.strip():
+                raise CSRVerificationError(f"REVIEWING missing final_json_path: {res_path}")
+            final_p = Path(final_raw) if Path(final_raw).is_absolute() else (wt / final_raw).resolve()
+            csr_dir = Path(csr_dir_raw) if isinstance(csr_dir_raw, str) and csr_dir_raw.strip() else final_p.parent
+            csr_dir = csr_dir if csr_dir.is_absolute() else (wt / csr_dir).resolve()
+            preflight_p = csr_dir / "preflight.json"
             outcome = evaluate_csr_review(
                 raw, RunStore.read_json_strict(preflight_p), RunStore.read_json_strict(final_p),
                 expected_head_sha=state.head_sha or current_head_sha(wt),
             )
-        except (OSError, StoreCorruptionError, CSRVerificationError) as exc:
-            return escalate(state, "CSR_VERIFICATION_FAILED", str(exc), [str(res_path), str(final_p), str(preflight_p)])
+            return outcome, final_p
+
+        res = self._dispatch_stage_agent(
+            intake, state, State.REVIEWING, None, stage_attempt_num(state, State.REVIEWING),
+            human_decision=state.pending_human_decision,
+            validator=_validate_review, validation_error_code="CSR_VERIFICATION_FAILED",
+        )
+        if isinstance(res, RunState):
+            return res
+        (outcome, final_p), res_path = res
         return on_review_done(state, outcome, self.repo_cfg, evidence_paths=[str(res_path), str(final_p)])
 
     def _handle_resolving(self, intake: IntakeSpec, state: RunState) -> RunState:
@@ -340,14 +342,11 @@ class FactoryEngine:
         res = self._dispatch_stage_agent(
             intake, state, State.RESOLVING, None, stage_attempt_num(state, State.RESOLVING),
             failure_summary=state.last_error_summary, human_decision=state.pending_human_decision,
+            validator=lambda raw, _: parse_csr_resolve_result(raw),
         )
         if isinstance(res, RunState):
             return res
-        raw, res_path = res
-        try:
-            outcome = parse_csr_resolve_result(raw)
-        except CSRVerificationError as exc:
-            return escalate(state, "INVALID_STAGE_OUTPUT", str(exc), [str(res_path)])
+        outcome, res_path = res
         return on_resolve_done(state, outcome, working_tree_fingerprint(wt), self.repo_cfg, evidence_paths=[str(res_path)])
 
     def _handle_fix_stage(self, intake: IntakeSpec, state: RunState, *, is_ci: bool) -> RunState:

@@ -33,7 +33,7 @@ from factory.models import (
 )
 from factory.runner.base import RunnerError
 from factory.scm.github import EvidenceUploadError
-from factory.states import State
+from factory.states import State, VerifySubstep
 from factory.store import RunStore
 
 _MINIMAL_PNG = (
@@ -1023,6 +1023,197 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(esc.state, State.ESCALATED)
             self.assertEqual(esc.escalation.code, "CSR_VERIFICATION_FAILED")
             self.assertFalse(esc.last_review_merge_allowed)
+
+    def test_merging_behind_budget_exhausted_preserves_head_for_resume(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-rebase-bgt-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.budgets.max_rebase_rounds = 0
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100900-rb", ui_touched=False)
+
+            _git(target_repo, "checkout", "-b", "factory/rb-branch")
+            (target_repo / "README.md").write_text("# Demo Repo\nrb change\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "-m", "feat(demo): rb change")
+            _git(target_repo, "push", "-u", "origin", "factory/rb-branch")
+            orig_head = current_head_sha(target_repo)
+            orig_tree = current_head_tree(target_repo)
+            raw_stamp = Path(_git(target_repo, "rev-parse", "--git-path", "verify-pass-tree"))
+            (raw_stamp if raw_stamp.is_absolute() else (target_repo / raw_stamp)).write_text(
+                orig_tree + "\n", encoding="utf-8"
+            )
+
+            # Advance origin/main so PR is genuinely BEHIND
+            upstream = tmp / "upstream-rb"
+            subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+            _git(upstream, "config", "user.name", "Upstream")
+            _git(upstream, "config", "user.email", "upstream@example.com")
+            (upstream / "UPSTREAM_RB.md").write_text("main moved\n", encoding="utf-8")
+            _git(upstream, "add", "UPSTREAM_RB.md")
+            _git(upstream, "commit", "-m", "docs: move main")
+            _git(upstream, "push", "origin", "main")
+
+            class ScriptedBehindSCM(StubSCM):
+                def __init__(self, bare: Path) -> None:
+                    super().__init__(bare)
+                    self.behind_remaining = 2
+
+                def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
+                    snap = super().get_pr_status(repo_root, pr_number)
+                    if self.behind_remaining > 0:
+                        self.behind_remaining -= 1
+                        snap.merge_state_status = "BEHIND"
+                    return snap
+
+            scm = ScriptedBehindSCM(origin_bare)
+            scm.prs[92] = PRSnapshot(
+                number=92,
+                url="https://github.com/example/demo/pull/92",
+                state="OPEN",
+                head_sha=orig_head,
+                head_branch="factory/rb-branch",
+                base_branch="main",
+                mergeable="MERGEABLE",
+                merge_state_status="BEHIND",
+            )
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                del aid
+                if spec.labels["factory_stage"] == "reviewing":
+                    head = current_head_sha(Path(spec.cwd))
+                    csr_dir = res_p.parent / "csr-post-rb"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage {spec.labels['factory_stage']}")
+
+            state.state = State.MERGING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/rb-branch"
+            state.created_worktree_by_factory = False
+            state.commit_message = "feat(demo): rb change"
+            state.pr_number = 92
+            state.pr_url = scm.prs[92].url
+            state.head_sha = orig_head
+            state.last_verified_head_sha = orig_head
+            state.last_verified_tree_sha = orig_tree
+            state.last_review_head_sha = orig_head
+            state.last_review_merge_allowed = True
+            store.save_state(state)
+
+            eng = FactoryEngine(store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None)
+            esc = eng.run_until_pause()
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertEqual(esc.escalation.code, "BUDGET_EXHAUSTED")
+            self.assertEqual(esc.escalation.paused_from_state, State.MERGING)
+            # Local HEAD must NOT have been mutated before checking budget
+            self.assertEqual(current_head_sha(target_repo), orig_head)
+
+            # Resume with extra_rounds=1 cleanly re-enters MERGING, rebases, reverifies, and merges
+            resumed = apply_resume(esc, repo_cfg, extra_rounds=1)
+            store.save_state(resumed)
+            merged = eng.run_until_pause()
+            self.assertEqual(merged.state, State.MERGED)
+            self.assertEqual(merged.budgets.rebase_rounds, 1)
+            self.assertNotEqual(merged.head_sha, orig_head)
+
+    def test_schema_invalid_resolving_and_verifying_capture_logs_without_archiving(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-schema-inv-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.runner.archive_agent_on_done = True
+
+            # Case 1: RESOLVING writes valid JSON with invalid schema
+            store1, _, st1 = _seed_frozen_run(target_repo, run_id="20261228-101000-inv1", ui_touched=False)
+            st1.state = State.RESOLVING
+            st1.worktree_path = str(target_repo)
+            st1.branch = "main"
+            st1.created_worktree_by_factory = False
+            store1.save_state(st1)
+
+            runner1 = StubRunner(lambda spec, res_p, aid: {"status": "bogus_resolve_status"})
+            eng1 = FactoryEngine(store1, repo_cfg, runner1, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            esc1 = eng1.run_until_pause()
+            self.assertEqual(esc1.state, State.ESCALATED)
+            self.assertEqual(esc1.escalation.code, "INVALID_STAGE_OUTPUT")
+            self.assertEqual(runner1.archived, [])
+            log1 = Path(esc1.escalation.evidence_paths[0])
+            self.assertTrue(log1.is_file())
+            self.assertIn("stub-agent-1", log1.read_text(encoding="utf-8"))
+
+            # Case 2: VERIFYING(AUDIT_AND_WIKI) writes valid JSON missing required `status`
+            store2, _, st2 = _seed_frozen_run(target_repo, run_id="20261228-101001-inv2", ui_touched=False)
+            st2.state = State.VERIFYING
+            st2.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+            st2.worktree_path = str(target_repo)
+            st2.branch = "main"
+            st2.created_worktree_by_factory = False
+            store2.save_state(st2)
+
+            runner2 = StubRunner(lambda spec, res_p, aid: {"summary": "forgot status field"})
+            eng2 = FactoryEngine(store2, repo_cfg, runner2, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            esc2 = eng2.run_until_pause()
+            self.assertEqual(esc2.state, State.ESCALATED)
+            self.assertEqual(esc2.escalation.code, "INVALID_STAGE_OUTPUT")
+            self.assertEqual(runner2.archived, [])
+            log2 = Path(esc2.escalation.evidence_paths[0])
+            self.assertTrue(log2.is_file())
+            self.assertIn("stub-agent-1", log2.read_text(encoding="utf-8"))
+
+    def test_verifying_gates_does_not_overwrite_last_verified_refs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-gates-pin-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-101100-pin", ui_touched=False)
+
+            _git(target_repo, "checkout", "-b", "factory/pin-branch")
+            (target_repo / "README.md").write_text("# Demo Repo\nverified-v1\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "-m", "feat(demo): verified commit")
+            verified_head = current_head_sha(target_repo)
+            verified_tree = current_head_tree(target_repo)
+
+            # Mutate tracked file & amend commit AFTER COMMIT_AND_VERIFY without re-running verify
+            (target_repo / "README.md").write_text("# Demo Repo\nunverified-tamper\n", encoding="utf-8")
+            _git(target_repo, "add", "-A")
+            _git(target_repo, "commit", "--amend", "-m", "feat(demo): tampered commit")
+            tampered_head = current_head_sha(target_repo)
+            tampered_tree = current_head_tree(target_repo)
+            self.assertNotEqual(tampered_head, verified_head)
+            self.assertNotEqual(tampered_tree, verified_tree)
+
+            state.state = State.VERIFYING
+            state.verify_substep = VerifySubstep.GATES
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/pin-branch"
+            state.created_worktree_by_factory = False
+            state.commit_message = "feat(demo): verified commit"
+            state.head_sha = verified_head
+            state.last_verified_head_sha = verified_head
+            state.last_verified_tree_sha = verified_tree
+            store.save_state(state)
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                del aid
+                if spec.labels["factory_stage"] == "reviewing":
+                    csr_dir = res_p.parent / "csr-tampered"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=tampered_head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage {spec.labels['factory_stage']}")
+
+            scm = StubSCM(origin_bare)
+            eng = FactoryEngine(store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None)
+            esc = eng.run_until_pause()
+
+            # GATES must NOT have overwritten last_verified_* to the tampered commit/tree;
+            # therefore MERGING Gate 3 must fail closed with MERGE_GATE_VERIFY_STALE.
+            self.assertEqual(esc.last_verified_head_sha, verified_head)
+            self.assertEqual(esc.last_verified_tree_sha, verified_tree)
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertEqual(esc.escalation.code, "MERGE_GATE_VERIFY_STALE")
+            self.assertEqual(scm.merged_calls, [])
 
 
 if __name__ == "__main__":
