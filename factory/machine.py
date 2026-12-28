@@ -31,11 +31,8 @@ _SCOPE_CLEAN_RE = re.compile(r"[^a-z0-9._/-]+")
 _SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "ok", "passed"})
 _BUDGET_KEYS = ("dev_fix_rounds", "review_rounds", "local_fix_rounds", "ci_fix_rounds", "rebase_rounds")
 _RESUME_EXTRA_HINT = ["Run factory.cli resume --extra-rounds 1 --detach"]
-_NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {
-    VerifySubstep.AUDIT_AND_WIKI: VerifySubstep.COMMIT_AND_VERIFY,
-    VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES,
-    VerifySubstep.GATES: None,
-}
+_RESUME_NOTE_HINT = ["Run factory.cli resume --note '<instruction>' --detach"]
+_NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {VerifySubstep.AUDIT_AND_WIKI: VerifySubstep.COMMIT_AND_VERIFY, VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES, VerifySubstep.GATES: None}
 
 
 def _record(nxt: RunState, src: State, dst: State, event: str, **extra: Any) -> RunState:
@@ -83,13 +80,9 @@ def _route_retry(
     event: str, failure_summary: str, tree_fp: str | None = None,
     evidence_paths: list[str] | None = None, **record_extra: Any,
 ) -> RunState:
-    used = int(getattr(state.budgets, counter))
-    limit = _effective_max(state, repo_cfg, counter, max_attr)
+    used, limit = int(getattr(state.budgets, counter)), _effective_max(state, repo_cfg, counter, max_attr)
     if used >= limit:
-        return escalate(
-            state, "BUDGET_EXHAUSTED", f"{counter} budget exhausted ({used}/{limit}): {failure_summary}",
-            list(evidence_paths or []), suggested_actions=_RESUME_EXTRA_HINT,
-        )
+        return escalate(state, "BUDGET_EXHAUSTED", f"{counter} budget exhausted ({used}/{limit}): {failure_summary}", list(evidence_paths or []), suggested_actions=_RESUME_EXTRA_HINT)
     nxt = _transition(state, target, event, **{counter: used + 1, **record_extra})
     setattr(nxt.budgets, counter, used + 1)
     nxt.last_error_summary = failure_summary
@@ -105,7 +98,7 @@ def _finish_fix(
     _require_state(state, expected, event)
     paths, norm = list(evidence_paths or []), status.strip().lower()
     if norm == "needs_human":
-        return _pause_for_human(state, needs_human_reason or f"{expected.value} stage requested human decision", paths, ["Run factory.cli resume --note '<instruction>' --detach"])
+        return _pause_for_human(state, needs_human_reason or f"{expected.value} stage requested human decision", paths, _RESUME_NOTE_HINT)
     if norm not in _SUCCESS_STATUSES:
         return escalate(state, fail_code, f"{expected.value} failed: {status!r}", paths)
     if state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
@@ -173,10 +166,15 @@ def start_planning(state: RunState) -> RunState:
 
 def on_planning_done(
     state: RunState, *, commit_message: str | None = None, fallback_scope: str | None = None,
-    fallback_title: str = "", tree_fp: str | None = None,
+    fallback_title: str = "", tree_fp: str | None = None, status: str = "completed",
+    needs_human_reason: str | None = None, evidence_paths: list[str] | None = None,
 ) -> RunState:
-    """Transition PLANNING -> IMPLEMENTING."""
-    nxt = _transition(state, State.IMPLEMENTING, "planning_done", expected=State.PLANNING)
+    """Transition PLANNING -> IMPLEMENTING or WAITING_HUMAN."""
+    _require_state(state, State.PLANNING, "on_planning_done")
+    if status.strip().lower() == "needs_human":
+        return _pause_for_human(state, needs_human_reason or "PLANNING stage requested human decision", list(evidence_paths or []), _RESUME_NOTE_HINT)
+    nxt = _transition(state, State.IMPLEMENTING, "planning_done")
+    nxt.pending_human_decision = None
     if commit_message is not None or fallback_title:
         nxt.commit_message = validate_commit_message(commit_message, fallback_scope or state.repo_name, fallback_title or state.repo_name)
     if tree_fp is not None:
@@ -200,7 +198,7 @@ def on_implementing_done(
     _require_state(state, State.IMPLEMENTING, "on_implementing_done")
     paths, norm = list(evidence_paths or []), status.strip().lower()
     if norm == "needs_human":
-        return _pause_for_human(state, needs_human_reason or "IMPLEMENTING stage requested human decision", paths, ["Run factory.cli resume --note '<instruction>' --detach"])
+        return _pause_for_human(state, needs_human_reason or "IMPLEMENTING stage requested human decision", paths, _RESUME_NOTE_HINT)
     if norm not in _SUCCESS_STATUSES:
         return escalate(state, "IMPLEMENTING_FAILED", f"IMPLEMENTING failed: {status!r}", paths)
     if state.budgets.dev_fix_rounds > 0 and state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
@@ -215,28 +213,28 @@ def on_verifying_step_done(
     state: RunState, *, substep: VerifySubstep, passed: bool, repo_cfg: RepoConfig,
     failure_summary: str | None = None, commit_message: str | None = None, fallback_title: str = "",
     head_sha: str | None = None, tree_sha: str | None = None, tree_fp: str | None = None,
-    ui_evidence_required: bool = False, evidence_paths: list[str] | None = None, escalation_code: str | None = None,
+    ui_evidence_required: bool = False, evidence_paths: list[str] | None = None,
+    escalation_code: str | None = None, needs_human_reason: str | None = None,
 ) -> RunState:
     """Advance VERIFYING along its strict 4-substep sequence or route back to IMPLEMENTING."""
     _require_state(state, State.VERIFYING, "on_verifying_step_done")
     if state.verify_substep is not None and state.verify_substep != substep:
         raise ValueError(f"Verify substep mismatch: expected {state.verify_substep.value}, got {substep.value}")
     paths = list(evidence_paths or [])
+    if needs_human_reason is not None:
+        return _pause_for_human(state, needs_human_reason or f"VERIFYING({substep.value}) requested human decision", paths, _RESUME_NOTE_HINT)
     if not passed:
         if escalation_code:
             return escalate(state, escalation_code, failure_summary or f"VERIFYING({substep.value}) {escalation_code}", paths)
-        nxt = _route_retry(
-            state, repo_cfg, counter="dev_fix_rounds", max_attr="max_dev_fix_rounds",
-            target=State.IMPLEMENTING, event="verifying_failed",
-            failure_summary=failure_summary or f"VERIFYING({substep.value}) failed",
-            tree_fp=tree_fp, evidence_paths=paths, substep=substep.value,
-        )
+        nxt = _route_retry(state, repo_cfg, counter="dev_fix_rounds", max_attr="max_dev_fix_rounds", target=State.IMPLEMENTING, event="verifying_failed", failure_summary=failure_summary or f"VERIFYING({substep.value}) failed", tree_fp=tree_fp, evidence_paths=paths, substep=substep.value)
         if nxt.state == State.IMPLEMENTING:
-            nxt.verify_substep = None
+            nxt.verify_substep = nxt.pending_human_decision = None
         return nxt
 
     nxt = copy.deepcopy(state)
     nxt.active_agent = None
+    if substep in {VerifySubstep.AUDIT_AND_WIKI, VerifySubstep.CAPTURE_AND_CHECK_UI}:
+        nxt.pending_human_decision = None
     if commit_message is not None:
         nxt.commit_message = validate_commit_message(commit_message, state.repo_name, fallback_title or state.repo_name)
     _apply_refs(nxt, head_sha=head_sha, tree_sha=tree_sha, tree_fp=tree_fp)
@@ -247,7 +245,7 @@ def on_verifying_step_done(
         return _record(nxt, state.state, State.VERIFYING, "verify_substep_done", substep=substep.value)
 
     assert_transition(state.state, State.PR_OPENING)
-    nxt.state, nxt.verify_substep, nxt.last_error_summary = State.PR_OPENING, None, None
+    nxt.state, nxt.verify_substep, nxt.last_error_summary, nxt.pending_human_decision = State.PR_OPENING, None, None, None
     return _record(nxt, state.state, State.PR_OPENING, "verifying_passed")
 
 
@@ -282,7 +280,7 @@ def on_review_done(
         # Passing review NEVER checks or increments review_rounds (post-CI/rebase re-review safe).
         nxt = _transition(state, State.CI_WAITING, "review_passed", score=outcome.score)
         nxt.head_sha = nxt.last_review_head_sha = sha
-        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary, nxt.csr_post_push_resolve = fps, True, None, None
+        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary, nxt.csr_post_push_resolve, nxt.pending_human_decision = fps, True, None, None, None
         return nxt
 
     if state.last_review_head_sha is not None and sha == state.last_review_head_sha and fps and fps == state.last_review_blocking_fps:
@@ -297,7 +295,7 @@ def on_review_done(
     nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count)
     nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
     nxt.head_sha = nxt.last_review_head_sha = sha
-    nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = fps, False, None
+    nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve, nxt.pending_human_decision = fps, False, None, None
     return nxt
 
 
@@ -357,16 +355,8 @@ def on_reverify_done(
     if state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
         return escalate(state, "POST_REBASE_VERIFY_FAILED", failure_summary or "Post-rebase verification failed", paths)
     if state.reverify_origin == ReverifyOrigin.RESOLVING:
-        return _route_retry(
-            state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds",
-            target=State.LOCAL_FIXING, event="reverify_failed_to_local_fix",
-            failure_summary=failure_summary or "REVERIFYING failed after RESOLVING", tree_fp=tree_fp, evidence_paths=paths,
-        )
-    return _route_retry(
-        state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds",
-        target=State.CI_FIXING, event="reverify_failed_to_ci_fix",
-        failure_summary=failure_summary or "REVERIFYING failed after CI_FIXING", tree_fp=tree_fp, evidence_paths=paths,
-    )
+        return _route_retry(state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds", target=State.LOCAL_FIXING, event="reverify_failed_to_local_fix", failure_summary=failure_summary or "REVERIFYING failed after RESOLVING", tree_fp=tree_fp, evidence_paths=paths)
+    return _route_retry(state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds", target=State.CI_FIXING, event="reverify_failed_to_ci_fix", failure_summary=failure_summary or "REVERIFYING failed after CI_FIXING", tree_fp=tree_fp, evidence_paths=paths)
 
 
 def on_ci_result(
@@ -387,11 +377,7 @@ def on_ci_result(
     if ci_state == "TIMED_OUT":
         return escalate(state, "CI_TIMEOUT", ci_status.summary or "CI checks timed out", paths)
     if ci_state in {"FAILURE", "ERROR"}:
-        return _route_retry(
-            state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds",
-            target=State.CI_FIXING, event="ci_failed",
-            failure_summary=ci_status.summary or "Required CI checks failed", tree_fp=tree_fp, evidence_paths=paths,
-        )
+        return _route_retry(state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds", target=State.CI_FIXING, event="ci_failed", failure_summary=ci_status.summary or "Required CI checks failed", tree_fp=tree_fp, evidence_paths=paths)
     raise ValueError(f"Unsupported CIStatus.state: {ci_status.state!r}")
 
 
@@ -409,11 +395,7 @@ def on_merge_behind_rebased(
     paths = list(evidence_paths or [])
     if conflict:
         return escalate(state, "MERGE_CONFLICT", "Rebase onto base branch had conflicts", paths)
-    nxt = _route_retry(
-        state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds",
-        target=State.REVERIFYING, event="merge_behind_rebased",
-        failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths,
-    )
+    nxt = _route_retry(state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds", target=State.REVERIFYING, event="merge_behind_rebased", failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths)
     if nxt.state == State.REVERIFYING:
         nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
         if head_sha is not None:
@@ -461,7 +443,20 @@ def apply_resume(
         raise ValueError("Paused run is missing escalation.paused_from_state")
 
     esc = state.escalation
-    target = State.REVERIFYING if reverify else (esc.paused_from_state if esc else State.REVERIFYING)
+    if reverify:
+        if (
+            not state.worktree_path
+            or not state.worktree_path.strip()
+            or not state.branch
+            or not state.branch.strip()
+            or (esc is not None and esc.paused_from_state == State.WORKSPACE_READY)
+        ):
+            raise ValueError(
+                "Cannot resume with --reverify before workspace initialization completes (worktree_path and branch required)"
+            )
+        target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
+    else:
+        target = esc.paused_from_state if esc else State.REVERIFYING
     granted_key, granted_rounds = None, 0
     if state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":
@@ -482,8 +477,8 @@ def apply_resume(
         nxt.pending_human_decision = "\n".join(parts)
     if target == State.REVERIFYING:
         nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
-    elif target == State.VERIFYING and nxt.verify_substep is None:
-        nxt.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+    elif target == State.VERIFYING:
+        nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.AUDIT_AND_WIKI)
     if granted_key is not None and granted_rounds > 0:
         setattr(nxt.extra_budgets, granted_key, getattr(nxt.extra_budgets, granted_key) + granted_rounds)
     if state.state == State.ESCALATED and target == State.REVIEWING:

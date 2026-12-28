@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.states import State, VerifySubstep
@@ -99,7 +100,7 @@ def _stage_specific_contract(
         return [
             f"- 严格遵循所配 CSR 评论处理技能与 `receiving-code-review` / `test-driven-development` 纪律（CSR 路径：`{repo_cfg.csr_home}`）。",
             "- 若当前技能要求人工确认分诊表且尚未提供人类决策，写 `status: \"needs_human\"` 与 `triage_report_path` 退出。",
-            "- 若已获人工确认或处于全自主模式，仅在工作区修改代码并补回归单测（严禁 `git commit`、`git push`），按需填写 `csr_post_push_resolve`。",
+            "- 若已获人工确认或处于全自主模式，仅在工作区修改代码并补回归单测（严禁 `git commit`、`git push`）；如需推送后自动执行 `resolve-comments`，在 `csr_post_push_resolve` 中填齐 `comments`/`decisions`/`resolutions` 路径，无需时填 `null`。",
         ]
     if stage in {State.LOCAL_FIXING, State.CI_FIXING}:
         return [
@@ -123,27 +124,34 @@ def _result_schema_for_stage(stage: State, substep: VerifySubstep | None) -> dic
             "status": "resolved | dismissed_only | needs_human | no_actionable_changes",
             "modified_working_tree": True,
             "triage_report_path": "<path or null>",
-            "csr_post_push_resolve": {"optional": "payload for post-push resolve-comments"},
+            "csr_post_push_resolve": {
+                "comments": "<path/to/comments.json (or set csr_post_push_resolve to null if unused)>",
+                "decisions": "<path/to/triage.json>",
+                "resolutions": "<path/to/resolutions.json>",
+            },
             "summary": "<concise summary>",
         }
     if stage == State.VERIFYING and substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
         return {
-            "status": "passed | failed",
+            "status": "passed | failed | needs_human",
             "defects": ["<defect description if failed>"],
+            "needs_human_reason": "<reason when status=needs_human else null>",
             "summary": "<concise visual inspection summary>",
         }
     if stage == State.VERIFYING:
         return {
-            "status": "passed | failed",
+            "status": "passed | failed | needs_human",
             "commit_message": "feat(<scope>): <conventional summary>",
             "defects": ["<defect description if failed>"],
+            "needs_human_reason": "<reason when status=needs_human else null>",
             "summary": "<concise audit & wiki summary>",
         }
     if stage == State.PLANNING:
         return {
-            "status": "completed",
+            "status": "completed | needs_human",
             "commit_message": "feat(<scope>): <conventional summary>",
             "artifacts": ["plan.md", "plan.json"],
+            "needs_human_reason": "<reason when status=needs_human else null>",
             "summary": "<concise plan summary>",
         }
     return {
@@ -173,7 +181,7 @@ def _format_commands_block(repo_cfg: RepoConfig) -> str:
     for key in ("check", "verify", "wiki_index_check", "pr_docs_check", "pr_commits_check"):
         cmd = repo_cfg.commands.get(key)
         if cmd:
-            lines.append(f"- `{key}`: `{' '.join(cmd)}`")
+            lines.append(f"- `{key}`: `{shlex.join(cmd)}`")
     return "\n".join(lines) if lines else "- （未配置显式命令，请遵循目标仓 AGENTS.md）"
 
 

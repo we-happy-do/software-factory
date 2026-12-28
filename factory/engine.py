@@ -202,7 +202,10 @@ class FactoryEngine:
                     else inspected
                 )
             except RunnerError as exc:
-                return escalate(state, exc.code, str(exc), [])
+                with contextlib.suppress(RunnerError):
+                    self.runner.stop(agent_id)
+                ev = [str(brief_path)] if brief_path.is_file() else []
+                return escalate(state, exc.code, f"Stage {stage_key} (agent={agent_id}) failed: {exc}", ev)
         else:
             effective_result_path = result_path
             brief_text = render_stage_brief(
@@ -241,7 +244,9 @@ class FactoryEngine:
             try:
                 wait_status = self.runner.wait(agent_id, timeout_sec)
             except RunnerError as exc:
-                return escalate(state, exc.code, str(exc), [str(brief_path)])
+                with contextlib.suppress(RunnerError):
+                    self.runner.stop(agent_id)
+                return escalate(state, exc.code, f"Stage {stage_key} (agent={agent_id}) failed: {exc}", [str(brief_path)])
 
         settled = wait_status.status.strip().lower()
         if settled == "timeout":
@@ -287,7 +292,14 @@ class FactoryEngine:
         if isinstance(out, RunState):
             return out
         parsed, res_path = out
-        if parsed.status.strip().lower() not in _PASS_STATUSES:
+        norm_status = parsed.status.strip().lower()
+        if norm_status == "needs_human":
+            return on_planning_done(
+                state, status=norm_status,
+                needs_human_reason=parsed.needs_human_reason or parsed.summary,
+                evidence_paths=[str(res_path)],
+            )
+        if norm_status not in _PASS_STATUSES:
             return escalate(state, "PLANNING_FAILED", parsed.summary or f"PLANNING status={parsed.status!r}", [str(res_path)])
         return on_planning_done(
             state, commit_message=parsed.commit_message, fallback_scope=self.repo_cfg.name,
@@ -314,9 +326,13 @@ class FactoryEngine:
             final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
             if not isinstance(final_raw, str) or not final_raw.strip():
                 raise CSRVerificationError(f"REVIEWING missing final_json_path: {res_path}")
-            final_p = Path(final_raw) if Path(final_raw).is_absolute() else (wt / final_raw).resolve()
+            final_p = (Path(final_raw) if Path(final_raw).is_absolute() else (wt / final_raw)).resolve()
             csr_dir = Path(csr_dir_raw) if isinstance(csr_dir_raw, str) and csr_dir_raw.strip() else final_p.parent
-            csr_dir = csr_dir if csr_dir.is_absolute() else (wt / csr_dir).resolve()
+            csr_dir = (csr_dir if csr_dir.is_absolute() else (wt / csr_dir)).resolve()
+            if not final_p.is_relative_to(csr_dir):
+                raise CSRVerificationError(
+                    f"CSR final_json_path {final_p} is outside csr_run_dir {csr_dir}"
+                )
             preflight_p = csr_dir / "preflight.json"
             outcome = evaluate_csr_review(
                 raw, RunStore.read_json_strict(preflight_p), RunStore.read_json_strict(final_p),
@@ -422,7 +438,15 @@ class FactoryEngine:
                 save_state=self._save_state,
             )
             while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
-                state = self._step(ctx, state)
+                try:
+                    state = self._step(ctx, state)
+                except (GitError, OSError) as exc:
+                    state = escalate(
+                        state,
+                        "RUNTIME_ERROR",
+                        f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
+                        [str(self.store.logs_dir)],
+                    )
                 self._save_state(state)
             self._finalize(intake, state)
             return state

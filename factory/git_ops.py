@@ -134,23 +134,24 @@ def _matches_ratchet_path(rel_path: str, ratchet_paths: Sequence[str]) -> bool:
 
 def _collect_diff_entries(worktree: Path, merge_base: str) -> list[tuple[str, str, str | None]]:
     entries: list[tuple[str, str, str | None]] = []
-    for diff_args in (
-        ["diff", "--name-status", "-M", "-z", f"{merge_base}..HEAD"],
-        ["diff", "--cached", "--name-status", "-M", "-z", merge_base],
-        ["diff", "--name-status", "-M", "-z", merge_base],
-    ):
-        tokens = [t for t in _run_git_bytes(worktree, diff_args).stdout.split(b"\0") if t]
-        idx = 0
-        while idx + 1 < len(tokens):
-            status = tokens[idx].decode("utf-8", errors="replace")
-            first = _normalize_rel_path(tokens[idx + 1].decode("utf-8", errors="surrogateescape"))
-            idx += 2
-            if status.startswith(("R", "C")) and idx < len(tokens):
-                second = _normalize_rel_path(tokens[idx].decode("utf-8", errors="surrogateescape"))
-                idx += 1
-                entries.append((status, first, second))
-            else:
-                entries.append((status, first, None))
+    tokens = [
+        t
+        for t in _run_git_bytes(
+            worktree, ["diff", "--name-status", "-M", "-z", merge_base]
+        ).stdout.split(b"\0")
+        if t
+    ]
+    idx = 0
+    while idx + 1 < len(tokens):
+        status = tokens[idx].decode("utf-8", errors="replace")
+        first = _normalize_rel_path(tokens[idx + 1].decode("utf-8", errors="surrogateescape"))
+        idx += 2
+        if status.startswith(("R", "C")) and idx < len(tokens):
+            second = _normalize_rel_path(tokens[idx].decode("utf-8", errors="surrogateescape"))
+            idx += 1
+            entries.append((status, first, second))
+        else:
+            entries.append((status, first, None))
     return entries
 
 

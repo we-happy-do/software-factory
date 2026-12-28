@@ -382,6 +382,8 @@ class TestFactoryCLIE2E(unittest.TestCase):
             st.state = State.ESCALATED
             st.worktree_path = str(wt_dir)
             st.branch = "factory/resume-test"
+            st.pr_number = 7
+            st.pr_url = "https://github.com/example/resume-repo/pull/7"
             st.created_worktree_by_factory = True
             st.escalation = EscalationInfo(
                 code="BUDGET_EXHAUSTED",

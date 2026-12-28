@@ -330,7 +330,7 @@ class TestGitHubAdapter(unittest.TestCase):
             self.assertEqual(ci.failed_checks[0]["log_tail"], "log line 8\nlog line 9\nlog line 10")
             self.assertEqual(
                 mock_run.call_args_list[1].args[0],
-                ["gh", "run", "view", "987654321", "--log-failed"],
+                ["gh", "run", "view", "--job", "111", "--log-failed"],
             )
 
     def test_github_upload_evidence_gist_git_creates_and_reuses_gist_id(self) -> None:

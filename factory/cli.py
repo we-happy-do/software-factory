@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from factory import git_ops, machine, models, repo_registry
+from factory import cmd_runner, git_ops, machine, models, repo_registry
 from factory.cli_stubs import StubRunner, StubSCM
 from factory.engine import FactoryEngine
 from factory.runner import AgentRunner, RunnerError, create_runner
@@ -206,6 +206,28 @@ def _validate_run_id(raw_run_id: Any, title: str, runs_root: Path) -> tuple[str,
     return run_id, run_dir
 
 
+def _validate_raw_intake(raw: dict[str, Any]) -> None:
+    if "schema_version" in raw and raw["schema_version"] is not None:
+        sv = raw["schema_version"]
+        if isinstance(sv, bool) or not isinstance(sv, int) or sv != 1:
+            raise _CliError("INVALID_INTAKE", f"Unsupported IntakeSpec schema_version: {sv!r}")
+    for key in ("target_repo", "design", "source", "overrides"):
+        if key in raw and raw[key] is not None and not isinstance(raw[key], dict):
+            raise _CliError("INVALID_INTAKE", f"Intake field '{key}' must be a JSON object")
+    for key in ("summary", "risk_tier", "created_at"):
+        if key in raw and raw[key] is not None and not isinstance(raw[key], str):
+            raise _CliError("INVALID_INTAKE", f"Intake field '{key}' must be a string")
+    if "ui_touched" in raw and raw["ui_touched"] is not None and not isinstance(raw["ui_touched"], bool):
+        raise _CliError("INVALID_INTAKE", "Intake field 'ui_touched' must be a boolean")
+    raw_design = raw.get("design")
+    if isinstance(raw_design, dict) and "frozen" in raw_design and raw_design["frozen"] is not None and not isinstance(raw_design["frozen"], bool):
+        raise _CliError("INVALID_INTAKE", "Intake field 'design.frozen' must be a boolean")
+    if "acceptance_criteria" in raw and raw["acceptance_criteria"] is not None:
+        ac = raw["acceptance_criteria"]
+        if not isinstance(ac, list) or not all(isinstance(x, str) for x in ac):
+            raise _CliError("INVALID_INTAKE", "Intake field 'acceptance_criteria' must be a list of strings")
+
+
 def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     cfg_path, raw = _resolve_config_path(args.config), {}
     if args.intake:
@@ -213,6 +235,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         if not intake_file.is_file():
             raise _CliError("INTAKE_NOT_FOUND", f"Intake JSON file not found: {intake_file}")
         raw = RunStore.read_json_strict(intake_file)
+        _validate_raw_intake(raw)
     raw_target = raw.get("target_repo") if isinstance(raw.get("target_repo"), dict) else {}
     repo_arg = args.repo or raw_target.get("root") or raw_target.get("name")
     if not isinstance(repo_arg, str) or not repo_arg.strip():
@@ -300,9 +323,17 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         pid, log_path = _spawn_detached_worker(store.run_dir, cfg_path)
         return {"ok": True, "run_id": state.run_id, "pid": pid, "log_path": str(log_path), "state": state.state.value}
     repo_cfg = _load_run_repo_config(intake, cfg_path)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script()).run_until_pause()
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        cmd_runner.terminate_active_command_groups()
         pid_file = store.run_dir / "worker.pid"
         if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="replace").strip() == str(os.getpid()):
             with contextlib.suppress(OSError):
@@ -313,7 +344,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
 def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
     if args.run:
         st = RunStore(Path(args.run).expanduser().resolve()).load_state()
-        esc = {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value} if st.escalation else None
+        esc = {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions} if st.escalation else None
         act = {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num} if st.active_agent else None
         return {"ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value, "pr_url": st.pr_url, "head_sha": st.head_sha, "budgets": st.budgets.to_dict(), "escalation": esc, "active_agent": act, "updated_at": st.updated_at}
     repo_cfg = repo_registry.load_repo_config(args.repo, user_config_path=_resolve_config_path(args.config))

@@ -81,7 +81,7 @@
     "winwin": {
       "root": "~/code/winwin",
       "workspace_setup": [
-        ["bash", "-lc", "npm --prefix web ci --prefer-offline"]
+        ["bash", "-lc", "npm ci --prefer-offline"]
       ],
       "command_env_template_files": [],
       "commands": {
