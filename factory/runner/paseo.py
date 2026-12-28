@@ -208,6 +208,8 @@ class PaseoRunner:
         ]
         if spec.model:
             subargs.extend(["--model", spec.model])
+        if spec.thinking:
+            subargs.extend(["--thinking", spec.thinking])
         if spec.mode:
             subargs.extend(["--mode", spec.mode])
         subargs.extend(["--cwd", spec.cwd, "--title", spec.title])

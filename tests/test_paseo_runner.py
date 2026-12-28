@@ -40,7 +40,8 @@ class TestPaseoRunner(unittest.TestCase):
             title="[factory:traceboard] planning r1",
             provider="better-paseo-antigravity",
             model="claude-sonnet-4",
-            mode="Full access",
+            thinking="medium",
+            mode="auto",
             labels={"factory_stage": "planning", "factory_run": "run-001"},
             timeout_sec=1800,
         )
@@ -76,8 +77,10 @@ class TestPaseoRunner(unittest.TestCase):
                         "better-paseo-antigravity",
                         "--model",
                         "claude-sonnet-4",
+                        "--thinking",
+                        "medium",
                         "--mode",
-                        "Full access",
+                        "auto",
                         "--cwd",
                         "/tmp/worktree-1",
                         "--title",
@@ -107,6 +110,7 @@ class TestPaseoRunner(unittest.TestCase):
             self.assertEqual(runner.launch(spec), "agt-9")
             cmd = mock_run.call_args.args[0]
             self.assertNotIn("--model", cmd)
+            self.assertNotIn("--thinking", cmd)
             self.assertNotIn("--mode", cmd)
             self.assertNotIn("--label", cmd)
 
@@ -333,6 +337,46 @@ class TestPaseoRunner(unittest.TestCase):
         with self.assertRaises(RunnerError) as ctx:
             create_runner("nonexistent_runner")
         self.assertEqual(ctx.exception.code, "UNSUPPORTED_RUNNER")
+
+    def test_runner_config_default_and_stage_override_thinking(self) -> None:
+        from factory.engine import FactoryEngine
+        from factory.models import (
+            DesignRef,
+            IntakeSource,
+            IntakeSpec,
+            RepoConfig,
+            RunnerConfig,
+            TargetRepoRef,
+        )
+
+        repo_cfg = RepoConfig(
+            name="demo",
+            root="/tmp/demo",
+            runner=RunnerConfig(
+                default_provider="better-paseo-antigravity",
+                default_thinking="medium",
+                provider_modes={"better-paseo-antigravity": "auto"},
+                stage_overrides={"planning": {"thinking": "high"}},
+            ),
+        )
+        intake = IntakeSpec(
+            run_id="run-thinking-1",
+            created_at="2026-12-28T00:00:00Z",
+            source=IntakeSource(type="conversation"),
+            target_repo=TargetRepoRef(name="demo", root="/tmp/demo"),
+            title="t",
+            summary="s",
+            design=DesignRef(spec_path="/tmp/design.md", frozen=True),
+        )
+        engine = FactoryEngine.__new__(FactoryEngine)
+        engine.repo_cfg = repo_cfg
+
+        _, _, impl_thinking, impl_mode, _ = engine._resolve_runner_params(intake, "implementing")
+        self.assertEqual(impl_thinking, "medium")
+        self.assertEqual(impl_mode, "auto")
+
+        _, _, plan_thinking, _, _ = engine._resolve_runner_params(intake, "planning")
+        self.assertEqual(plan_thinking, "high")
 
 
 if __name__ == "__main__":

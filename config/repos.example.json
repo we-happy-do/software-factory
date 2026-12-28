@@ -8,8 +8,9 @@
       "type": "paseo",
       "default_provider": "better-paseo-antigravity",
       "default_model": null,
+      "default_thinking": "medium",
       "provider_modes": {
-        "better-paseo-antigravity": "Full access",
+        "better-paseo-antigravity": "auto",
         "codex": "Full Access"
       },
       "stage_overrides": {
