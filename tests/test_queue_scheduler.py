@@ -6,7 +6,7 @@ import unittest
 
 from factory.concurrency_models import PhaseWaitState
 from factory.machine import apply_resume, escalate, on_workspace_ready
-from factory.models import RepoConfig, RunState
+from factory.models import QueueConfig, RepoConfig, RunState
 from factory.queue_models import QueueRunSnapshot, QueueValidationError
 from factory.queue_scheduler import (
     activate_queued_resume,
@@ -75,6 +75,36 @@ def _snap(
 
 
 class TestQueueScheduler(unittest.TestCase):
+    def test_weight_and_scope_matrix(self) -> None:
+        ids = [f"run-{i}" for i in range(7)]
+        default_limit = QueueConfig().max_concurrent_runs
+
+        def plan(weights, group="heavy-web", limit=default_limit, **opts):
+            runs = [
+                _snap(ids[i], repo=f"repo-{i}", weight=w, concurrency_group=group if i < 2 else None,
+                      queued_at=f"2026-12-29T00:0{i}:00Z")
+                for i, w in enumerate(weights)
+            ]
+            return evaluate_queue_and_plan(list(reversed(runs)), max_concurrent_runs=limit, **opts)
+
+        default = plan([1] * 7)
+        self.assertEqual(default.dispatch_run_ids, ids[:6])
+        self.assertEqual(default.blocked_reasons, {ids[6]: "CONCURRENCY_LIMIT"})
+        self.assertEqual(plan([1] * 7, limit=2).dispatch_run_ids, ids[:2])
+        self.assertEqual(plan([2, 3, 1, 1]).dispatch_run_ids, ids[:3])
+        self.assertEqual(plan([7, 1]).dispatch_run_ids, ids[:1])
+        for group, policies in (("heavy-web", {"heavy-web": "run"}), ("custom", {})):
+            blocked = plan([1, 1], group, group_policies=policies)
+            self.assertEqual(blocked.blocked_reasons, {ids[1]: "CONCURRENCY_GROUP_BUSY"})
+        self.assertEqual(plan([1, 1], "custom", group_policies={"custom": "operation"}).dispatch_run_ids, ids[:2])
+        self.assertEqual(plan([1, 1], None).dispatch_run_ids, ids[:2])
+
+        same_repo = [_snap(rid, concurrency_group="heavy-web") for rid in ids[:3]]
+        same_repo.append(_snap(ids[3], repo="downstream", depends_on=[ids[0]], concurrency_group="heavy-web"))
+        blocked = evaluate_queue_and_plan(same_repo, max_concurrent_runs=default_limit)
+        self.assertEqual(blocked.dispatch_run_ids, ids[:2])
+        self.assertEqual(blocked.blocked_reasons, {ids[2]: "REPO_BUSY", ids[3]: "WAITING_DEPENDENCY"})
+
     def test_dag_validation_rejects_self_cycle_missing_and_ambiguous(self) -> None:
         # merge_depends_on deduplicates, strips whitespace, preserves order, rejects blank
         self.assertEqual(
@@ -250,7 +280,8 @@ class TestQueueScheduler(unittest.TestCase):
             _snap("q-ok-a", repo="repo-x", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=1),
             _snap("q-limit", repo="repo-y", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=1),
         ]
-        plan = evaluate_queue_and_plan(runs, max_concurrent_runs=3)
+        self.assertEqual(evaluate_queue_and_plan(runs, max_concurrent_runs=3).dispatch_run_ids, ["q-same-group"])
+        plan = evaluate_queue_and_plan(runs, max_concurrent_runs=3, group_policies={"heavy-web": "run"})
         # used_weight = 2 (run-active + run-launching), remaining capacity = 1
         self.assertEqual(plan.status.used_weight, 2)
         self.assertEqual(plan.status.running_count, 2)
@@ -611,13 +642,14 @@ class TestQueueScheduler(unittest.TestCase):
         self.assertEqual(plan.status.pre_verify_merge_wait_sec, 60)
         self.assertIn("/git/repo-a/.git", plan.status.repo_usage)
 
-        # heavy-web group still allows at most 1 active run across the group
+        # Only explicit run scope reserves a heavy-web slot at dispatch.
         web_runs = [
             _snap("W1", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:01:00Z", max_concurrent_runs_per_repo=2),
             _snap("W2", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=2),
             _snap("W3", repo="winwin", concurrency_group="heavy-web", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=2),
         ]
-        web_plan = evaluate_queue_and_plan(web_runs, max_concurrent_runs=4, max_concurrent_runs_per_repo=2)
+        self.assertEqual(evaluate_queue_and_plan(web_runs, max_concurrent_runs=4).dispatch_run_ids, ["W1", "W2", "W3"])
+        web_plan = evaluate_queue_and_plan(web_runs, max_concurrent_runs=4, group_policies={"heavy-web": "run"})
         self.assertEqual(web_plan.dispatch_run_ids, ["W1"])
         self.assertEqual(web_plan.blocked_reasons["W2"], "CONCURRENCY_GROUP_BUSY")
         self.assertEqual(web_plan.blocked_reasons["W3"], "CONCURRENCY_GROUP_BUSY")
@@ -765,7 +797,14 @@ class TestQueueScheduler(unittest.TestCase):
         worktrees = [None, None, "/tmp/wt-a", "/tmp/wt-b", "/tmp/wt-c"]
         branches = [None, None, "feat/alpha", "feat/beta"]
 
+        policies_and_mutexes = [
+            ({}, {"db-lock"}),
+            ({"heavy-web": "run"}, {"heavy-web", "db-lock"}),
+            ({"db-lock": "operation"}, set()),
+            ({"heavy-web": "run", "db-lock": "operation"}, {"heavy-web"}),
+        ]
         for trial in range(80):
+            policies, mutexes = policies_and_mutexes[trial % len(policies_and_mutexes)]
             max_conc = 1 + _next_int(6)
             # Choose per-identity canonical policy (and occasionally inject an alias conflict on id-1)
             inject_conflict = (trial % 7 == 0)
@@ -844,7 +883,7 @@ class TestQueueScheduler(unittest.TestCase):
                     )
                 )
 
-            plan = evaluate_queue_and_plan(trial_runs, max_concurrent_runs=max_conc)
+            plan = evaluate_queue_and_plan(trial_runs, max_concurrent_runs=max_conc, group_policies=policies)
             by_id = {r.run_id: r for r in trial_runs}
             conflicted_ids = {c["repo_identity"] for c in plan.status.config_conflicts}
             running_snaps = [by_id[r["run_id"]] for r in plan.status.running]
@@ -864,13 +903,13 @@ class TestQueueScheduler(unittest.TestCase):
                 k = effective_repo_key(d)
                 self.assertLessEqual(id_counts[k], effective_per_repo_cap(d))
 
-            # 3) Group mutex holds for every dispatched run's group
+            # 3) Only run-scoped groups have a dispatch cap
             grp_counts: dict[str, int] = {}
             for s in combined:
                 if s.concurrency_group:
                     grp_counts[s.concurrency_group] = grp_counts.get(s.concurrency_group, 0) + 1
             for d in dispatched_snaps:
-                if d.concurrency_group:
+                if d.concurrency_group in mutexes:
                     self.assertLessEqual(grp_counts[d.concurrency_group], 1)
 
             # 4) No duplicate worktree or (repo_identity, branch) among non-terminal owners + dispatched

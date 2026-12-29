@@ -1465,7 +1465,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(
                 base_defaults_q,
                 QueueConfig(
-                    max_concurrent_runs=4,
+                    max_concurrent_runs=6,
                     max_concurrent_runs_per_repo=2,
                     max_concurrent_verifications=2,
                     pre_verify_merge_wait_sec=60,
@@ -1478,7 +1478,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
             self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
             self.assertIsNone(base_repos["code-swarm-review"].queue.concurrency_group)
-            self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 4)
+            self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 6)
             self.assertEqual(base_repos["traceboard"].queue.weight, 1)
             self.assertTrue(base_repos["traceboard"].queue.auto_pull_on_merge)
 
@@ -1609,6 +1609,109 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
 
+    def test_policy_registry_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            registered_path = tmp_path / "registered"
+            by_path_root = tmp_path / "unregistered"
+            registered_path.mkdir()
+            (by_path_root / ".factory").mkdir(parents=True)
+            local_config = by_path_root / ".factory" / "repo.json"
+            local_config.write_text(
+                json.dumps({"queue": {"concurrency_group": "heavy-web"}}), encoding="utf-8"
+            )
+            example = tmp_path / "example.json"
+            example.write_text(
+                json.dumps(
+                    {
+                        "defaults": {"queue": {"group_policies": {"heavy-web": "operation"}}},
+                        "repos": {
+                            "registered": {
+                                "root": str(registered_path),
+                                "queue": {"concurrency_group": "heavy-web"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            user = tmp_path / "user.json"
+            paths = {"user_config_path": user, "example_config_path": example}
+            user.write_text(
+                json.dumps({"defaults": {"queue": {"group_policies": {"db": "operation"}}}}),
+                encoding="utf-8",
+            )
+            defaults, _ = load_all_repo_configs(**paths)
+            self.assertIn("group_policies", defaults.to_dict())
+            self.assertEqual(defaults.group_policies, {"heavy-web": "operation", "db": "operation"})
+
+            policies = {"heavy-web": "run", "db": "operation"}
+            user.write_text(
+                json.dumps({"defaults": {"queue": {"group_policies": policies}}}),
+                encoding="utf-8",
+            )
+            defaults, repos = load_all_repo_configs(**paths)
+            registered = load_repo_config("registered", **paths)
+            by_path = load_repo_config(by_path_root, **paths)
+            self.assertEqual(defaults.group_policies, policies)
+            self.assertEqual(
+                (
+                    defaults.max_concurrent_runs_per_repo,
+                    defaults.max_concurrent_verifications,
+                    defaults.pre_verify_merge_wait_sec,
+                ),
+                (2, 2, 60),
+            )
+            for repo in (repos["registered"], registered, by_path):
+                with self.subTest(repo=repo.name):
+                    self.assertEqual(repo.queue.group_policies, policies)
+                    self.assertIsNot(repo.queue.group_policies, defaults.group_policies)
+                    self.assertEqual(repo.queue.concurrency_group, "heavy-web")
+
+    def test_policy_registry_rejects_invalid_group_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp) / "user.json"
+            for bad in (
+                None,
+                [],
+                True,
+                {"": "run"},
+                {" x ": "run"},
+                {"x": False},
+                {"x": "RUN"},
+                {"x": "other"},
+            ):
+                with self.subTest(bad=bad):
+                    user.write_text(
+                        json.dumps({"defaults": {"queue": {"group_policies": bad}}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ConfigError, r"queue\.group_policies"):
+                        load_all_repo_configs(user_config_path=user)
+
+    def test_policy_registry_rejects_repo_policy_even_when_equal_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "demo"
+            (repo / ".factory").mkdir(parents=True)
+            user = tmp_path / "user.json"
+            queue = {"group_policies": {"heavy-web": "operation"}}
+            config = {"defaults": {"queue": queue}, "repos": {"demo": {"root": str(repo)}}}
+            for source in ("registry", "local"):
+                with self.subTest(source=source):
+                    if source == "registry":
+                        config["repos"]["demo"]["queue"] = queue
+                    else:
+                        del config["repos"]["demo"]["queue"]
+                        (repo / ".factory" / "repo.json").write_text(
+                            json.dumps({"queue": queue}), encoding="utf-8"
+                        )
+                    user.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaisesRegex(ConfigError, r"defaults\.queue"):
+                        load_repo_config("demo", user_config_path=user)
+                    with self.assertRaisesRegex(ConfigError, r"defaults\.queue"):
+                        load_all_repo_configs(user_config_path=user)
+
     def test_queue_config_phase_aware_defaults_overrides_and_misplaced_global_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1617,13 +1720,13 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             tb_repo.mkdir()
             ww_repo.mkdir()
 
-            # 1. Default example config exposes 4 / 2 / 2 / 60 and keeps heavy-web unchanged
+            # 1. Default example config exposes 6 / 2 / 2 / 60 and assigns heavy-web to both repos
             with mock.patch.dict(os.environ, {"HOME": str(tmp_path)}):
                 defaults_q, base_repos = load_all_repo_configs(
                     user_config_path=tmp_path / "missing.json",
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
-            self.assertEqual(defaults_q.max_concurrent_runs, 4)
+            self.assertEqual(defaults_q.max_concurrent_runs, 6)
             self.assertEqual(defaults_q.max_concurrent_runs_per_repo, 2)
             self.assertEqual(defaults_q.max_concurrent_verifications, 2)
             self.assertEqual(defaults_q.pre_verify_merge_wait_sec, 60)

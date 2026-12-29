@@ -110,24 +110,25 @@ def _release_fd(fd: int, *, clear_metadata: bool = False) -> None:
         os.close(fd)
 
 
+def _try_lock_fd(fd: int) -> bool:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in _CONTENTION_ERRNOS:
+            return False
+        raise
+    return True
+
+
 def _probe_lock_file(lock_path: Path) -> dict[str, Any] | None:
-    if not lock_path.is_file():
-        return None
     try:
         fd = os.open(lock_path, os.O_RDWR)
-    except OSError:
+    except FileNotFoundError:
         return None
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            return _read_metadata_fd(fd) if exc.errno in _CONTENTION_ERRNOS else None
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        return None
+        return None if _try_lock_fd(fd) else _read_metadata_fd(fd)
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(fd)
 
 
 def _holder_label(meta: dict[str, Any]) -> str:
@@ -220,81 +221,51 @@ class PhaseLockManager:
         run_id: str,
         repo_name: str,
         repo_identity: str,
-        sleep_fn: Callable[[float], None],
-        poll_interval_sec: float,
     ) -> tuple[int | None, int | None, list[dict[str, Any]]]:
-        """Briefly hold verify-select.lock to claim a free slot, then always release it."""
-        select_path = self._verify_select_path()
-        select_fd: int | None = None
-        while select_fd is None:
-            fd = os.open(select_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                select_fd = fd
-            except OSError as exc:
-                os.close(fd)
-                if exc.errno in _CONTENTION_ERRNOS:
-                    sleep_fn(min(poll_interval_sec, 0.05))
-                    continue
-                raise
+        """Try once. Only a successful slot FD transfers to the caller."""
+        with contextlib.ExitStack() as select, contextlib.ExitStack() as candidate:
+            select_fd = os.open(self._verify_select_path(), os.O_CREAT | os.O_RDWR, 0o600)
+            select.callback(os.close, select_fd)
+            if not _try_lock_fd(select_fd):
+                return None, None, []
 
-        current_metas: list[dict[str, Any]] = []
-        cand_idx: int | None = None
-        cand_fd: int | None = None
-        try:
-            for high_idx in sorted(idx for idx in self._existing_verify_slot_indices() if idx >= max_slots):
-                meta = _probe_lock_file(self._verify_slot_path(high_idx))
+            current_metas: list[dict[str, Any]] = []
+            cand_idx: int | None = None
+            cand_fd: int | None = None
+            for idx in sorted(set(range(max_slots)) | self._existing_verify_slot_indices()):
+                path = self._verify_slot_path(idx)
+                meta: dict[str, Any] | None
+                if idx < max_slots and cand_fd is None and len(current_metas) < max_slots:
+                    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+                    candidate.callback(os.close, fd)
+                    if _try_lock_fd(fd):
+                        cand_idx, cand_fd = idx, fd
+                        continue
+                    meta = _read_metadata_fd(fd)
+                    candidate.close()
+                else:
+                    meta = _probe_lock_file(path)
                 if meta is not None:
-                    meta.setdefault("slot", high_idx)
+                    meta.setdefault("slot", idx)
                     current_metas.append(meta)
 
-            for idx in range(max_slots):
-                if cand_fd is None and len(current_metas) < max_slots:
-                    slot_fd = os.open(self._verify_slot_path(idx), os.O_CREAT | os.O_RDWR, 0o600)
-                    try:
-                        fcntl.flock(slot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as exc:
-                        if exc.errno in _CONTENTION_ERRNOS:
-                            meta = _read_metadata_fd(slot_fd)
-                            meta.setdefault("slot", idx)
-                            current_metas.append(meta)
-                            os.close(slot_fd)
-                            continue
-                        os.close(slot_fd)
-                        raise
-                    cand_idx, cand_fd = idx, slot_fd
-                else:
-                    meta = _probe_lock_file(self._verify_slot_path(idx))
-                    if meta is not None:
-                        meta.setdefault("slot", idx)
-                        current_metas.append(meta)
-
-            if cand_fd is not None and len(current_metas) < max_slots:
-                try:
-                    _write_metadata_fd(
-                        cand_fd,
-                        {
-                            "kind": "verify_slot",
-                            "slot": cand_idx,
-                            "run_id": run_id,
-                            "repo_name": repo_name,
-                            "repo_identity": repo_identity,
-                            "pid": os.getpid(),
-                            "started_at": _utc_now_iso(),
-                        },
-                    )
-                except BaseException:
-                    _release_fd(cand_fd, clear_metadata=False)
-                    cand_fd = None
-                    raise
-                claimed_idx, claimed_fd = cand_idx, cand_fd
-                cand_fd = None
-                return claimed_idx, claimed_fd, current_metas
-            return None, None, current_metas
-        finally:
-            if cand_fd is not None:
-                _release_fd(cand_fd, clear_metadata=False)
-            _release_fd(select_fd, clear_metadata=False)
+            if cand_fd is None or len(current_metas) >= max_slots:
+                return None, None, current_metas
+            _write_metadata_fd(
+                cand_fd,
+                {
+                    "kind": "verify_slot",
+                    "slot": cand_idx,
+                    "run_id": run_id,
+                    "repo_name": repo_name,
+                    "repo_identity": repo_identity,
+                    "pid": os.getpid(),
+                    "started_at": _utc_now_iso(),
+                },
+            )
+            select.close()
+            candidate.pop_all()
+            return cand_idx, cand_fd, current_metas
 
     @contextmanager
     def acquire_verify_slot(
@@ -326,8 +297,6 @@ class PhaseLockManager:
                 run_id=run_id,
                 repo_name=repo_name,
                 repo_identity=repo_identity,
-                sleep_fn=sleep_fn,
-                poll_interval_sec=interval,
             )
             if claimed_fd is not None:
                 break
@@ -340,9 +309,9 @@ class PhaseLockManager:
                 on_wait_poll(current_holders)
             sleep_fn(interval)
 
-        assert claimed_slot is not None
-        waited_sec = max(0.0, clock_fn() - start_time) if wait_started else 0.0
         try:
+            assert claimed_slot is not None
+            waited_sec = max(0.0, clock_fn() - start_time) if wait_started else 0.0
             yield VerifySlotAcquisition(claimed_slot, waited_sec, list(holders_seen))
         finally:
             _release_fd(claimed_fd, clear_metadata=True)

@@ -10,17 +10,18 @@ from typing import Any
 from factory import git_ops, machine
 from factory.engine_concurrency import (
     hold_merge_lock,
+    hold_operation,
     record_auto_rebase,
     record_conflict_escalation,
 )
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
+    capture_ui,
     collect_pngs,
     commit_and_verify,
     git_stdout,
     render_pr_body,
-    run_cmd,
     run_csr_resolve_comments,
     slugify_run_id,
     stage_attempt_num,
@@ -60,11 +61,21 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
         return machine.escalate(state, "DESIGN_NOT_FROZEN", "Cannot prepare workspace before design is frozen", [])
     existing = Path(state.worktree_path) if state.worktree_path and not state.created_worktree_by_factory else None
     base = base_branch_for(state, ctx.repo_cfg)
+
+    def record_ownership(workspace: git_ops.WorkspaceResult) -> None:
+        # Setup can block or be interrupted. Keep the stage retryable until it succeeds.
+        state.worktree_path = str(workspace.worktree_path)
+        state.branch = workspace.branch
+        state.created_worktree_by_factory = workspace.created_by_factory
+        ctx.save_state(state)
+
     try:
         ws = git_ops.prepare_worktree(
             Path(ctx.repo_cfg.root), ctx.intake.run_id, state.branch or slugify_run_id(ctx.intake.run_id), base,
             existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
             workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
+            on_worktree=record_ownership,
+            setup_guard=lambda wt: hold_operation(ctx, wt, state, "workspace_setup"),
         )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])
@@ -127,7 +138,10 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
         )
 
     if substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
-        ok, err, log_p = run_cmd(ctx, wt, "ui_evidence", f"ui-evidence-r{rnum}.log")
+        active = state.active_agent
+        if active and active.state == State.VERIFYING and active.substep == substep and active.round_num == rnum:
+            return _run_verify_agent("Visual UI check failed", [])
+        ok, err, log_p = capture_ui(ctx, wt, state, f"ui-evidence-r{rnum}.log")
         pngs = collect_pngs(wt, ctx.repo_cfg) if ok else []
         if not ok or not pngs:
             return machine.on_verifying_step_done(
@@ -186,7 +200,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
 
     ui_req, pngs = ui_required(wt, base, ctx.intake, ctx.repo_cfg), []
     if ui_req:
-        ui_ok, ui_err, ui_log = run_cmd(ctx, wt, "ui_evidence", f"{tag}-ui-evidence.log")
+        ui_ok, ui_err, ui_log = capture_ui(ctx, wt, state, f"{tag}-ui-evidence.log")
         pngs = collect_pngs(wt, ctx.repo_cfg) if ui_ok else []
         if not ui_ok or not pngs:
             return _fail(ui_err if not ui_ok else "ui_evidence produced zero PNG screenshots", [ui_log] if ui_log else [])

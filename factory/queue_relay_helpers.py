@@ -14,6 +14,7 @@ from factory import queue_store as _qst
 from factory import watchdog
 from factory.concurrency_models import PhaseLockSnapshot
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
+from factory.operation_locks import probe_operation_locks
 from factory.phase_locks import PhaseLockManager
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot, QueueValidationError
 from factory.queue_policy import (
@@ -271,6 +272,7 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
         tracker = CapacityTracker.from_runs(
             snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
             registered_policies=collect_registered_repo_policies(repo_configs), exclude_run_ids=exclude_ids,
+            group_policies=defaults_queue.group_policies,
         )
         intake = store.load_intake() if store.intake_path.is_file() else None
         cand = build_candidate_snapshot(
@@ -296,6 +298,7 @@ def collect_phase_resources(qstore: QueueStore, defaults_queue: QueueConfig, sna
     """Probe live verify slots, per-repo merge locks, and runs currently waiting on phase locks."""
     mgr = PhaseLockManager(qstore.queue_dir)
     verify_limit = defaults_queue.max_concurrent_verifications
+    group_waiting: list[dict[str, Any]] = []
     verify_waiting: list[dict[str, Any]] = []
     merge_waiting: list[dict[str, Any]] = []
     pre_verify_waiting: list[dict[str, Any]] = []
@@ -306,14 +309,18 @@ def collect_phase_resources(qstore: QueueStore, defaults_queue: QueueConfig, sna
             "run_id": snap.run_id, "repo": snap.repo_name, "repo_identity": effective_repo_key(snap),
             "started_at": snap.phase_wait.started_at, "holders": list(snap.phase_wait.holders),
             "resource_key": snap.phase_wait.resource_key,
+            "group": snap.phase_wait.group, "operation": snap.phase_wait.operation,
         }
-        if snap.phase_wait.kind == "WAITING_VERIFY_SLOT":
+        if snap.phase_wait.kind == "WAITING_GROUP_LOCK":
+            group_waiting.append(item)
+        elif snap.phase_wait.kind == "WAITING_VERIFY_SLOT":
             verify_waiting.append(item)
         elif snap.phase_wait.kind == "WAITING_MERGE_LOCK":
             merge_waiting.append(item)
         elif snap.phase_wait.kind == "PRE_VERIFY_MERGE_WAIT":
             pre_verify_waiting.append(item)
     return PhaseLockSnapshot(
+        group_active=probe_operation_locks(mgr), group_waiting=group_waiting,
         verify_limit=verify_limit, verify_active=mgr.probe_verify_slots(verify_limit),
         verify_waiting=verify_waiting, merge_active=mgr.probe_all_merge_locks(),
         merge_waiting=merge_waiting, pre_verify_merge_waiting=pre_verify_waiting,

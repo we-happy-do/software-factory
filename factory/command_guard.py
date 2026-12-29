@@ -1,0 +1,77 @@
+"""One-command lock owner. Run as an isolated script with only stdlib imports."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+
+def _adopt_orphans() -> None:
+    """On Linux, orphaned descendants report to this guard instead of init."""
+    if sys.platform == "linux":
+        import ctypes
+
+        pr_set_child_subreaper = 36
+        if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+
+def _leader_running(proc: subprocess.Popen[bytes]) -> bool:
+    # Leave the leader waitable until after killpg so its PGID cannot be reused.
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        return os.waitid(os.P_PID, proc.pid, flags) is None
+    return proc.poll() is None
+
+
+def main() -> int:
+    """Hold inherited lock FDs through command cleanup, even if the worker disappears."""
+    parent = select.poll()
+    parent.register(int(sys.argv[1]), select.POLLIN)
+    timeout = float(sys.argv[2])
+    cmd = sys.argv[3:]
+    if parent.poll(0):
+        return 125
+    _adopt_orphans()
+    try:
+        # stderr is the worker's log. Only the guard can write to the status pipe.
+        proc = subprocess.Popen(cmd, start_new_session=True, close_fds=True, stdout=sys.stderr)
+    except OSError as exc:
+        print(f"\n[factory:cmd_runner] Failed to execute command {cmd[0]!r}: {exc}", file=sys.stderr)
+        return 126 if isinstance(exc, PermissionError) else 127
+
+    deadline = time.monotonic() + timeout
+    try:
+        while _leader_running(proc):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"\n[factory:cmd_runner] Command timed out after {sys.argv[2]}s", file=sys.stderr)
+                print("timeout")
+                return 124
+            if parent.poll(min(50, max(1, int(remaining * 1000)))):
+                return 125
+    finally:
+        # A successful wrapper can exit while commands it spawned are still running.
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        rc = proc.wait()
+        if sys.platform == "linux":
+            # Wait for exit, not merely for delivery of SIGKILL. Ignore detached groups.
+            with contextlib.suppress(ChildProcessError):
+                while True:
+                    os.waitpid(-proc.pid, 0)
+    # POSIX exit status cannot represent a negative signal number.
+    if rc < 0:
+        print(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

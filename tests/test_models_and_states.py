@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from factory import models
 from factory.concurrency_models import (
     ConcurrencyMetrics,
     PhaseLockSnapshot,
@@ -839,9 +840,33 @@ class TestModelsAndProtocols(unittest.TestCase):
         )
         self.assertIsNone(legacy_spec.origin_agent_id)
 
+    def test_group_policy_defaults_and_legacy(self) -> None:
+        self.assertEqual(QueueConfig().max_concurrent_runs, 6)
+        self.assertEqual(QueueConfig().group_policies, {"heavy-web": "operation"})
+        self.assertIsNot(QueueConfig().group_policies, QueueConfig().group_policies)
+        self.assertEqual(
+            [QueueConfig.from_dict({"max_concurrent_runs": n}).max_concurrent_runs for n in (2, 4)],
+            [2, 4],
+        )
+
+    def test_group_scope_uses_overrides_and_builtin_fallbacks(self) -> None:
+        self.assertTrue(hasattr(models, "group_scope"))
+        for group, policies, expected in (
+            ("heavy-web", None, "operation"),
+            ("db", None, "run"),
+            (None, None, None),
+            ("  ", {}, None),
+            ("heavy-web", {}, "operation"),
+            ("heavy-web", {"db": "operation"}, "operation"),
+            (" heavy-web ", {"heavy-web": "run"}, "run"),
+            ("db", {"db": "operation"}, "operation"),
+        ):
+            with self.subTest(group=group, policies=policies):
+                self.assertEqual(models.group_scope(group, policies), expected)
+
     def test_queue_config_new_defaults_and_run_state_concurrency_backcompat(self) -> None:
         q = QueueConfig()
-        self.assertEqual(q.max_concurrent_runs, 4)
+        self.assertEqual(q.max_concurrent_runs, 6)
         self.assertEqual(q.max_concurrent_runs_per_repo, 2)
         self.assertEqual(q.max_concurrent_verifications, 2)
         self.assertEqual(q.pre_verify_merge_wait_sec, 60)
@@ -864,6 +889,16 @@ class TestModelsAndProtocols(unittest.TestCase):
         self.assertEqual(loaded.concurrency_metrics, ConcurrencyMetrics())
         self.assertFalse(loaded.concurrency_metrics.pre_verify_merge_waited)
         self.assertEqual(loaded.concurrency_metrics.auto_rebase_count, 0)
+
+        old_slot = RunState.from_dict({
+            **legacy, "phase_wait": {"kind": "WAITING_VERIFY_SLOT"},
+            "concurrency_metrics": {"verify_slot_wait_sec": 7},
+        })
+        restored_slot = RunState.from_dict(old_slot.to_dict())
+        self.assertIsNone(restored_slot.phase_wait.group)
+        self.assertIsNone(restored_slot.phase_wait.operation)
+        self.assertEqual(restored_slot.concurrency_metrics.to_public_dict()["group_lock_wait_sec"], 0.0)
+        self.assertEqual(restored_slot.concurrency_metrics.verify_slot_wait_sec, 7)
 
         # Round-trip with populated PhaseWaitState and ConcurrencyMetrics
         loaded.phase_wait = PhaseWaitState(

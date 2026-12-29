@@ -145,7 +145,9 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <downstream_
    - **解锁、并发与 `--after` 使用纪律**：
      - **仅上游进入 `MERGED` 才会解锁下游**；若上游处于 `WAITING_HUMAN`、`ESCALATED` 或 `ABORTED`，下游将保持 `QUEUED`，可通过 `queue status` 查看 `blocking_runs` 与 `root_blockers` 定位直接与根因阻塞源。
      - **显式依赖原则**：使用 `--after` 时必须明确说明下游依赖上游的**具体产物、代码变更或接口契约**；**严禁**仅因任务属于同一批次、指向同一仓库或为了错峰执行而添加 `--after` 串联。
-     - **阶段感知并发（Plan B+）**：同仓两个无真实依赖的独立任务可直接并发投递，无需用 `--after` 串行化——默认全局权重配额 `max_concurrent_runs=4`、同规范仓库最多并发 `max_concurrent_runs_per_repo=2` 个独立 run、全局重验证并发槽 `max_concurrent_verifications=2`、同仓 `MERGING` 严格单并发串行（配合默认 `pre_verify_merge_wait_sec=60` 秒验证前合并等待窗口），`heavy-web` 并发组互斥策略保持不变。
+     - **阶段感知并发**　独立任务可并发投递。默认总权重 `max_concurrent_runs=6`，单项 `weight=1`，空载允许单个超重任务启动。同规范仓默认 `max_concurrent_runs_per_repo=2`，全局验证槽 `max_concurrent_verifications=2`，同仓合入一次 1 个，初验前至多等待当前合入 `pre_verify_merge_wait_sec=60` 秒。
+     - `heavy-web` 默认 `operation`，同组的工厂安装（每条 `workspace_setup`）、验证（`commands.verify`，含复验和重试）和截图（`commands.ui_evidence`）共用一个名额。Agent 自行执行的命令不受此锁保护。其他命名组默认 `run`，全程互斥，策略仅在 `defaults.queue.group_policies` 配置。
+     - 升级或回退前先排空旧 worker，同一队列目录的所有入口统一切换版本和全局策略。显式上限 2 或 4 继续生效，删除旧上限或显式设为 6 才会放宽。回退 B+ 可合并 `{"defaults":{"queue":{"max_concurrent_runs":4,"group_policies":{"heavy-web":"run"}}}}`。
    - **默认阶段超时与优先级规则**：共享模板 `config/repos.example.json` 默认设置 `defaults.runner.stage_overrides.implementing.timeout_sec=5400`（90 分钟），其余阶段沿用全局 `defaults.runner.stage_timeout_sec=1800`（30 分钟），同时保持 `defaults.csr.max_review_rounds=3` 与 `defaults.runner.stage_overrides.planning.thinking="high"`。注意：**只修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`**；用户配置（`~/.config/software-factory/repos.json`）或仓级 `.factory/repo.json` 中已有的更高优先级阶段值继续生效（若要在更高层回退使用全局超时，需显式配置 `timeout_sec: null`）。
 
 6. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
@@ -166,8 +168,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 
 - 汇报 `state`、`origin_agent_id`、`caller_agent_id`（`status --run` 同时返回这两个字段）、`pr_url`、`head_sha`、`budgets`、`review_budget`、`active_agent`、`phase_wait`、`concurrency_metrics` 与 `escalation`。
   - 排查或复盘审查轮次消耗时，重点查看 `review_budget`（含 `base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining` 与 `pending_compensation`），清晰区分基础上限、人工 `--extra-rounds` 与冲突自动补偿额度。
-  - 当任务处于阶段资源等待时，重点关注 `phase_wait`（`PRE_VERIFY_MERGE_WAIT`、`WAITING_VERIFY_SLOT`、`WAITING_MERGE_LOCK` 及其 `holders` / `resource_key` / `started_at`）。
-  - 复盘排队与返工成本时，可查看 `concurrency_metrics`（含 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`）。
+  - 待派发的 `QUEUED` 查 `queue status` 中的 `blocking_reason`。已派发的任务仍占权重，结合 `phase_resources.group_active` / `group_waiting` 检查 `phase_wait`（`WAITING_GROUP_LOCK`、`PRE_VERIFY_MERGE_WAIT`、`WAITING_VERIFY_SLOT`、`WAITING_MERGE_LOCK` 及其 `holders` / `resource_key` / `started_at`）。
+  - 复盘排队与返工成本时，可查看 `concurrency_metrics`（含 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`group_lock_wait_sec`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`）。
 - 若状态为 `MERGED`，可读取 `<run_dir>/delivery-report.md` 向用户总结交付结果。
 - 若状态为 `WAITING_HUMAN` 或 `ESCALATED`，先读取 `<run_dir>/escalation-report.md` 及 `escalation.evidence_paths` 指向的报告/日志，向用户清晰说明暂停原因并征求决策。
 

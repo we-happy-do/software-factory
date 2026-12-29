@@ -56,13 +56,14 @@
       "brief_max_bytes": 12000
     },
     "queue": {
-      "max_concurrent_runs": 4,
+      "max_concurrent_runs": 6,
       "max_concurrent_runs_per_repo": 2,
       "max_concurrent_verifications": 2,
       "pre_verify_merge_wait_sec": 60,
       "weight": 1,
       "concurrency_group": null,
-      "auto_pull_on_merge": true
+      "auto_pull_on_merge": true,
+      "group_policies": {"heavy-web": "operation"}
     },
     "redlines": {
       "ratchet_paths": ["tests/arch/ratchet-baseline.json"],

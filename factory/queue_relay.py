@@ -148,6 +148,7 @@ def _dispatch_locked(
         max_concurrent_runs_per_repo=defaults_queue.max_concurrent_runs_per_repo,
         max_concurrent_verifications=defaults_queue.max_concurrent_verifications,
         pre_verify_merge_wait_sec=defaults_queue.pre_verify_merge_wait_sec,
+        group_policies=defaults_queue.group_policies,
         registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
         ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids,
     )
@@ -216,7 +217,11 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
         prepared = [_validate_enqueue_target(d, resolved_after, runs_by_id, ambiguous_ids, repo_configs, config_path, defaults_queue.max_concurrent_runs_per_repo) for d in resolved_dirs]
         direct_recovery = [item for item in prepared if not item.is_queueable]
         if direct_recovery:
-            tracker = CapacityTracker.from_runs(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, registered_policies=_qrh.collect_registered_repo_policies(repo_configs))
+            tracker = CapacityTracker.from_runs(
+                snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
+                registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
+                group_policies=defaults_queue.group_policies,
+            )
             for item in direct_recovery:
                 if item.merged_deps and _qs.trace_dependency_blockers(item.merged_deps, runs_by_id, self_run_id=item.state.run_id, ambiguous_ids=ambiguous_ids)[0] is not None:
                     raise QueueValidationError(f"upstream dependencies not MERGED for {item.state.run_id}", code="DEPENDENCY_NOT_SATISFIED")
@@ -308,7 +313,12 @@ def handle_resume_dispatch(paused_state: RunState, resumed_state: RunState, run_
         if self_snap is not None and (self_snap.is_locked or self_snap.dispatched_pid is not None):
             raise QueueValidationError(f"Run already dispatched or locked: {resumed_state.run_id}", code="RUN_ALREADY_LOCKED")
 
-        tracker = CapacityTracker.from_runs([s for s in snapshots if s.run_id != resumed_state.run_id], max_concurrent_runs=defaults_queue.max_concurrent_runs, registered_policies=_qrh.collect_registered_repo_policies(repo_configs))
+        tracker = CapacityTracker.from_runs(
+            [s for s in snapshots if s.run_id != resumed_state.run_id],
+            max_concurrent_runs=defaults_queue.max_concurrent_runs,
+            registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
+            group_policies=defaults_queue.group_policies,
+        )
         cand = _qrh.build_candidate_snapshot(store, resumed_state, repo_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo)
         dep_reason, dep_blockers, _ = _qs.trace_dependency_blockers(resumed_state.depends_on, by_id, self_run_id=resumed_state.run_id, ambiguous_ids=ambiguous_ids)
         eligible, block_reason, _ = tracker.check_admission(cand, dep_reason=dep_reason, dep_blockers=dep_blockers, ambiguous=(resumed_state.run_id in ambiguous_ids))
@@ -413,6 +423,7 @@ def get_queue_status(*, repo_filter: str | None = None, config_path: Path | None
             max_concurrent_runs_per_repo=defaults_queue.max_concurrent_runs_per_repo,
             max_concurrent_verifications=defaults_queue.max_concurrent_verifications,
             pre_verify_merge_wait_sec=defaults_queue.pre_verify_merge_wait_sec,
+            group_policies=defaults_queue.group_policies,
             repo_filter=repo_filter, ambiguous_ids=ambiguous_ids,
             registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
             phase_resources=_qrh.collect_phase_resources(qstore, defaults_queue, snapshots),

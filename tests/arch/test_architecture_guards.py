@@ -37,8 +37,10 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.repo_registry": "L1",
     "factory.repo_identity": "L1",
     "factory.phase_locks": "L1",
+    "factory.operation_locks": "L1",
     "factory.git_ops": "L1",
     "factory.cmd_runner": "L1",
+    "factory.command_guard": "L1",
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
@@ -734,10 +736,11 @@ class TestArchitectureGuards(unittest.TestCase):
             "weight",
             "concurrency_group",
             "auto_pull_on_merge",
+            "group_policies",
         ):
             self.assertIn(qkey, defaults_queue, f"[ARCH-008] defaults.queue 缺少字段 `{qkey}`。")
         for qkey, expected_val in (
-            ("max_concurrent_runs", 4),
+            ("max_concurrent_runs", 6),
             ("max_concurrent_runs_per_repo", 2),
             ("max_concurrent_verifications", 2),
             ("pre_verify_merge_wait_sec", 60),
@@ -752,6 +755,11 @@ class TestArchitectureGuards(unittest.TestCase):
                 expected_val,
                 f"[ARCH-008] defaults.queue.{qkey} 默认须为 {expected_val}。",
             )
+        self.assertEqual(
+            defaults_queue["group_policies"],
+            {"heavy-web": "operation"},
+            "[ARCH-008] defaults.queue.group_policies 须将 heavy-web 配置为 operation。",
+        )
 
         defaults_notifications = defaults["notifications"]
         self.assertIsInstance(

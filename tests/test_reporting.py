@@ -1103,6 +1103,7 @@ class TestReporting(unittest.TestCase):
         state_m.concurrency_metrics.pre_verify_merge_wait_sec = 4.25
         state_m.concurrency_metrics.pre_verify_merge_waited = True
         state_m.concurrency_metrics.pre_verify_merge_wait_reason = "holder_released"
+        state_m.concurrency_metrics.group_lock_wait_sec = 2.5
         state_m.concurrency_metrics.verify_slot_wait_sec = 8.0
         state_m.concurrency_metrics.merge_lock_wait_sec = 3.5
         state_m.concurrency_metrics.auto_rebase_count = 2
@@ -1115,6 +1116,7 @@ class TestReporting(unittest.TestCase):
         self.assertIn("`queued_wait_sec`: 12.5s", delivery)
         self.assertIn("`pre_verify_merge_wait_sec`: 4.25s", delivery)
         self.assertIn("holder_released", delivery)
+        self.assertIn("`group_lock_wait_sec`: 2.5s", delivery)
         self.assertIn("`verify_slot_wait_sec`: 8.0s", delivery)
         self.assertIn("`merge_lock_wait_sec`: 3.5s", delivery)
         self.assertIn("`auto_rebase_count`: 2", delivery)
@@ -1138,6 +1140,7 @@ class TestReporting(unittest.TestCase):
         self.assertIn("## 并发与返工统计", escalation)
         self.assertIn("`conflict_escalation_count`: 1", escalation)
         self.assertIn("`merge_lock_wait_sec`: 5.0s", escalation)
+        self.assertIn("`group_lock_wait_sec`: 0.0s", escalation)
 
     def test_reports_render_review_budget_breakdown_and_trace(self) -> None:
         intake = _make_intake()

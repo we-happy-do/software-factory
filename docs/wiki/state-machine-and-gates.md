@@ -1,7 +1,7 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
@@ -15,7 +15,7 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、V
 - **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
 - **设计冻结结构门禁（`DESIGNING` → `DESIGN_FROZEN`）**：`factory/machine.py` 的 `freeze_design` 在冻结前调用 L2 `context_pack.validate_design_doc`，强制校验 `design.md` 包含全部 5 个必选二级章节（`## Intent`、`## Goals / Non-Goals`、`## Constraints`、`## Approaches`、`## What's Left to the Builder`），忽略围栏代码块内的伪标题且正文不可仅为空白或 HTML 注释，不合规即拒绝冻结。
 
-当 `resume --detach` 遇到并发槽满或同仓/同并发组忙时，任务记录 `resume_target_state` 并停泊在 `QUEUED`，待空槽释放后由接力调度自动经 `activate_queued_resume` 恢复至原阶段。
+当 `resume --detach` 遇到并发槽满或同仓或全程互斥组忙时，任务记录 `resume_target_state` 并停泊在 `QUEUED`，待空槽释放后由接力调度自动经 `activate_queued_resume` 恢复至原阶段。
 
 ## 2. `VERIFYING` 四子步、确定性追加提交与 `REVERIFYING` 路由
 
@@ -108,13 +108,16 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 `factory/queue_policy.py`（L2 纯函数 `CapacityTracker`）、`factory/queue_scheduler.py`（L2 纯函数）、`factory/queue_store.py` / `factory/repo_identity.py` / `factory/phase_locks.py`（L1 原子存储、规范仓库标识与跨进程阶段锁）与 `factory/queue_relay.py` / `factory/queue_relay_helpers.py` / `factory/engine_concurrency.py`（L4 接力与阶段并发协调器）共同提供零守护进程的跨仓 DAG 队列与阶段感知并发（Plan B+）：
 
 - **DAG 依赖校验**：`init` / `freeze` / `run` / `queue enqueue` 支持可重复 `--after <run_id_or_dir>`，在 `scheduler.lock` 保护下校验存在性（`DEPENDENCY_NOT_FOUND`）、同名唯一性（`AMBIGUOUS_DEPENDENCY`）与全图无环（`CYCLIC_DEPENDENCY`）；前台 `run` 与队列派发统一经 `CapacityTracker` 执行相同的依赖、容量、配置冲突与工作区冲突门禁（未 `MERGED` 上游 fail-closed 拒绝 `DEPENDENCY_NOT_SATISFIED`），并记录派发租约（由已派发监督进程拉起的 worker 不会重复计数自身）。
-- **Plan B+ 多级并发配额与配置冲突防线**：按 `(queued_at or created_at, run_id)` FIFO 公平选优，严格执行四项约束——全局权重上限 `max_concurrent_runs`（默认 `4`，`CONCURRENCY_LIMIT`，空载 `used_weight == 0` 时允许单个超大权重任务保底启动防止永久饿死）、同规范仓库并发上限 `max_concurrent_runs_per_repo`（默认 `2`，按规范化 Git `--git-common-dir` 聚合计数；无法解析仓库标识时强制降级为 `1` 且禁止额外并发）、同 `concurrency_group` 互斥（`CONCURRENCY_GROUP_BUSY`，`traceboard`/`winwin` 默认 `heavy-web` 保持不变），以及工作区路径/分支冲突拦截。若指向同一本地 clone 的多个配置别名或符号链接声明了互相冲突的有效 `max_concurrent_runs_per_repo`、`weight` 或 `concurrency_group`，调度器直接以 `REPO_CONFIG_CONFLICT` 拒绝并在 `queue status` 的 `config_conflicts` 中暴露，绝不按候选顺序隐式覆盖。`DESIGNING`/`DESIGN_FROZEN`/`WAITING_HUMAN`/`ESCALATED`/`MERGED`/`ABORTED` 不占用并发槽位。
+- **多级并发配额与配置冲突防线**：按 `(queued_at or created_at, run_id)` FIFO 公平选优，严格执行四项约束——全局权重上限 `max_concurrent_runs`（默认 `6`，单项 `weight` 默认 `1`，`CONCURRENCY_LIMIT`，空载 `used_weight == 0` 时允许单个超大权重任务保底启动防止永久饿死）、同规范仓库并发上限 `max_concurrent_runs_per_repo`（默认 `2`，按规范化 Git `--git-common-dir` 聚合计数；无法解析仓库标识时强制降级为 `1` 且禁止额外并发）、同 `run` 组全程互斥（`CONCURRENCY_GROUP_BUSY`，除 `heavy-web` 外其他命名组默认采用），以及工作区路径/分支冲突拦截。若指向同一本地 clone 的多个配置别名或符号链接声明了互相冲突的有效 `max_concurrent_runs_per_repo`、`weight` 或 `concurrency_group`，调度器直接以 `REPO_CONFIG_CONFLICT` 拒绝并在 `queue status` 的 `config_conflicts` 中暴露，绝不按候选顺序隐式覆盖。未派发且未加锁的 `DESIGN_FROZEN` 及 `DESIGNING`/`WAITING_HUMAN`/`ESCALATED`/`MERGED`/`ABORTED` 不占用并发槽位。
 - **阶段资源协调（验证前等待、全局验证槽与同仓串行合入）**：
   - **验证前合入等待（`PRE_VERIFY_MERGE_WAIT`）**：首次进入 `VERIFYING(COMMIT_AND_VERIFY)` 获取验证槽前，若同规范仓库当前存在活跃合入持锁者，任务在不持有任何验证槽、合入锁或 `scheduler.lock` 的前提下，至多等待 `pre_verify_merge_wait_sec`（默认 `60` 秒）。原持锁者释放、崩溃（`SIGKILL`）、熔断或切换为其他 run 时立即退出（绝不为新持锁者续期）；进入等待即持久化 `pre_verify_merge_wait_completed=True`，确保重试/恢复永不二次等待；超时直接放行进入验证而不熔断。
+  - **组锁（`WAITING_GROUP_LOCK`）**　`heavy-web` 默认采用 `operation`。同组每条工厂 `workspace_setup`、`commands.verify`（含复验和重试）和 `commands.ui_evidence` 共同竞争一个名额。Agent 自行运行的命令不受此锁限制。组锁忙时不占验证槽，验证槽满时释放组锁。未发布分支在等到资源后再同步基线并执行初验。
   - **全局重验证并发槽（`WAITING_VERIFY_SLOT`）**：跨进程 `fcntl.flock` 槽池将全局重验证上限锁定为 `max_concurrent_verifications`（默认 `2`），保护本机 CPU/内存不被多仓重验证打满。
   - **同仓串行合入锁（`WAITING_MERGE_LOCK`）**：每个规范仓库仅允许 `1` 个 run 进入 `MERGING` 终检与合入，配合第 4 节的新鲜基线祖先检查与过时 `BEHIND` 复核杜绝竞态合入；需要 `MERGING_REBASE` 时先释放合入锁再转入 `REVERIFYING`。
-- **严格锁偏序与崩溃自动释放**：全局 `scheduler.lock`、单 run `worker.lock` 与阶段锁（验证槽/同仓合入锁）严格遵循无死锁偏序——**绝不在持有 `worker.lock` 或任意阶段锁时获取 `scheduler.lock`；绝不在 `scheduler.lock` 内等待阶段资源；绝不嵌套持有验证槽锁与同仓合入锁**。所有阶段锁基于内核 `fcntl.flock`，进程崩溃时由内核自动释放，过时元数据绝不会阻塞后续任务；派发子进程后在释放 `scheduler.lock` 前原子写入 `dispatched_pid` 租约，杜绝并发双拉起与配额超发。
-- **并发与返工可观测指标（`phase_wait` 与 `concurrency_metrics`）**：`RunState` 持久化当前阶段等待态 `phase_wait`（`PRE_VERIFY_MERGE_WAIT` / `WAITING_VERIFY_SLOT` / `WAITING_MERGE_LOCK`）与 `concurrency_metrics`（对外暴露 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`pre_verify_merge_waited`、`pre_verify_merge_wait_reason`、`pre_verify_merge_wait_completed`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`），并通过内部 `counted_event_keys` 幂等去重：崩溃恢复绝不重复计数，Agent 重连、只读探测、空操作 rebase 与 `GitError` 环境错误绝不误增返工计数；`queue status` 同步展示 `repo_usage`、`phase_resources` 与 `config_conflicts`。旧版缺少新字段的 `state.json` 兼容平滑加载。
+- **严格锁偏序与崩溃自动释放**：全局 `scheduler.lock`、单 run `worker.lock` 与阶段锁（验证槽/同仓合入锁）严格遵循无死锁偏序——**绝不在持有 `worker.lock` 或任意阶段锁时获取 `scheduler.lock`；绝不在 `scheduler.lock` 内等待阶段资源；绝不嵌套持有验证槽锁与同仓合入锁**。不得在合入锁或 Git 管理锁内等待组资源。阶段锁由内核 `fcntl.flock` 保护，最后一个持锁描述符关闭才会释放。Linux 下，按操作加锁的命令由独立保护进程持锁。worker 被强杀或包装脚本提前退出时，保护进程终止并回收留在原命令进程组的后代，再释放锁。主动创建新会话或脱离原组的进程不受此保护，非 Linux 平台不保证回收全部同组后代。派发子进程后在释放 `scheduler.lock` 前原子写入 `dispatched_pid` 租约，杜绝并发双拉起与配额超发。
+- **并发与返工可观测指标（`phase_wait` 与 `concurrency_metrics`）**：`RunState` 持久化当前阶段等待态 `phase_wait`（`PRE_VERIFY_MERGE_WAIT` / `WAITING_GROUP_LOCK` / `WAITING_VERIFY_SLOT` / `WAITING_MERGE_LOCK`）与 `concurrency_metrics`（对外暴露 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`pre_verify_merge_waited`、`pre_verify_merge_wait_reason`、`pre_verify_merge_wait_completed`、`group_lock_wait_sec`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`），并通过内部 `counted_event_keys` 幂等去重：崩溃恢复绝不重复计数，Agent 重连、只读探测、空操作 rebase 与 `GitError` 环境错误绝不误增返工计数；`queue status` 同步展示 `repo_usage`、`phase_resources` 与 `config_conflicts`。旧版缺少新字段的 `state.json` 兼容平滑加载。
+- **诊断**　`QUEUED` 候选查 `queue status` 的 `blocking_reason`。有派发租约或 worker 锁的任务即使仍显示 `QUEUED` 也已经计入权重。查 `status --run` 的 `phase_wait`，结合 `phase_resources.group_active` 和 `group_waiting` 核对组名、操作、持有者。组与槽切换时分段计时。
+- **迁移**　升级或回退前先排空旧 worker，同一队列目录的所有入口统一切换版本和全局策略。显式上限 2 或 4 继续生效，删除旧上限或显式设为 6 才会放宽。回退 B+ 可合并 `{"defaults":{"queue":{"max_concurrent_runs":4,"group_policies":{"heavy-web":"run"}}}}`。
 - **接力时机与 `auto_pull_on_merge`**：在 `run --detach`、`queue enqueue`、`queue dispatch`、`resume --detach`、`abort` 及任意后台 worker 退出释放 `worker.lock` 后的 `on_worker_exit` 自动触发接力；若终态为 `MERGED` 且 `auto_pull_on_merge=true`，先对干净且位于 `base_branch` 的主仓安全执行 `git pull --ff-only`（脏工作区或非默认分支自动跳过且不破坏 `MERGED`），再解锁并拉起下游。
 - **失败与暂停传播隔离**：上游进入 `WAITING_HUMAN`（`BLOCKED_UPSTREAM_PAUSED`）、`ESCALATED`（`BLOCKED_UPSTREAM_ESCALATED`）或 `ABORTED`（`BLOCKED_UPSTREAM_ABORTED`）时，直接与传递下游保持受阻并在 `queue status` 中精准标出 `blocking_runs` 与 `root_blockers`（以及聚合的 `paused_or_failed_blockers`），完全不影响无依赖独立任务填补空槽继续推进；上游经 `resume` 最终 `MERGED` 后下游自动解锁。
 - **大需求拆分实战与 `--after` 纪律**：共享模板已默认将 `implementing.timeout_sec` 设为 `5400`（其余阶段默认 `1800`）。超大规模需求应按**可独立验收的结果**拆分为多个有界 run：存在明确前置产物/代码/契约依赖时通过 `--after <upstream_run_id>` 串联（仅上游进入 `MERGED` 时解锁下游）；同仓无真实依赖的独立任务可直接并发投递，由 Plan B+ 同仓双并发与阶段锁自动协调，无需用 `--after` 人为错峰。

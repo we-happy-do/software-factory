@@ -75,6 +75,7 @@ def _render_concurrency_metrics_lines(state: RunState) -> list[str]:
         f"- `queued_wait_sec`: {m['queued_wait_sec']}s",
         f"- `pre_verify_merge_wait_sec`: {m['pre_verify_merge_wait_sec']}s"
         f" (waited={m['pre_verify_merge_waited']}, reason={m['pre_verify_merge_wait_reason'] or 'none'})",
+        f"- `group_lock_wait_sec`: {m['group_lock_wait_sec']}s",
         f"- `verify_slot_wait_sec`: {m['verify_slot_wait_sec']}s",
         f"- `merge_lock_wait_sec`: {m['merge_lock_wait_sec']}s",
         f"- `auto_rebase_count`: {m['auto_rebase_count']}",

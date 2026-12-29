@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 from factory import git_ops, machine
 from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
 from factory.engine_concurrency import (
-    hold_verify_slot,
+    hold_operation,
     record_auto_rebase,
     record_baseline_reverify,
     record_conflict_escalation,
@@ -119,7 +120,9 @@ def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> 
     return "Redline violation: " + "; ".join(f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits)
 
 
-def run_cmd(ctx: StageContext, wt: Path, key: str, log_name: str) -> tuple[bool, str, str | None]:
+def run_cmd(
+    ctx: StageContext, wt: Path, key: str, log_name: str, *, guard_fds: tuple[int, ...] = (),
+) -> tuple[bool, str, str | None]:
     cmd = ctx.repo_cfg.commands.get(key)
     if not cmd:
         return True, "", None
@@ -129,11 +132,19 @@ def run_cmd(ctx: StageContext, wt: Path, key: str, log_name: str) -> tuple[bool,
     except (ConfigError, FileNotFoundError) as exc:
         return False, f"Failed loading env template before {key}: {exc}", None
     res = run_logged_command(
-        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec
+        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
+        timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec, guard_fds=guard_fds,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
         False, f"{key} failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
     )
+
+
+def capture_ui(ctx: StageContext, wt: Path, state: RunState, log_name: str) -> tuple[bool, str, str | None]:
+    if not ctx.repo_cfg.commands.get("ui_evidence"):
+        return True, "", None
+    with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+        return run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
 
 
 def run_gates_and_redlines(
@@ -260,7 +271,8 @@ def commit_and_verify(
                 return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
         if not published:
             run_pre_verify_merge_wait(ctx, wt, base, state)
-    with hold_verify_slot(ctx, wt, state):
+    guard = hold_operation(ctx, wt, state, "verify") if ctx.repo_cfg.commands.get("verify") else nullcontext(())
+    with guard as fds:
         if rebase_before_verify:
             if published:
                 ctx.store.write_log(
@@ -290,7 +302,7 @@ def commit_and_verify(
                     return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
         elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
             record_baseline_reverify(state, head_sha=git_ops.current_head_sha(wt))
-        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name)
+        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name, guard_fds=fds)
         return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 

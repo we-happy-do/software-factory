@@ -327,11 +327,13 @@ def evaluate_queue_and_plan(
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
     exclude_run_ids: Sequence[str] | set[str] | frozenset[str] = (),
     phase_resources: Mapping[str, Any] | None = None,
+    group_policies: Mapping[str, str] | None = None,
 ) -> DispatchPlan:
     """Evaluate queue state and compute deterministic admission plan."""
     tracker = CapacityTracker.from_runs(
         runs, max_concurrent_runs=max_concurrent_runs,
         registered_policies=registered_policies, exclude_run_ids=exclude_run_ids,
+        group_policies=group_policies,
     )
     amb_set, excl_set = set(ambiguous_ids or ()), set(exclude_run_ids)
     by_id: dict[str, QueueRunSnapshot] = {r.run_id: r for r in runs}
@@ -423,6 +425,7 @@ def build_queue_status(
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
     registered_policies: Sequence[RepoPolicyEntry] = (),
     phase_resources: Mapping[str, Any] | None = None,
+    group_policies: Mapping[str, str] | None = None,
 ) -> QueueStatusSnapshot:
     """Build queue status snapshot with optional repo filtering preserving global metrics."""
     plan = evaluate_queue_and_plan(
@@ -431,7 +434,7 @@ def build_queue_status(
         max_concurrent_verifications=max_concurrent_verifications,
         pre_verify_merge_wait_sec=pre_verify_merge_wait_sec,
         registered_policies=registered_policies, ambiguous_ids=ambiguous_ids,
-        phase_resources=phase_resources,
+        phase_resources=phase_resources, group_policies=group_policies,
     )
     if repo_filter is None or not repo_filter.strip():
         return plan.status
