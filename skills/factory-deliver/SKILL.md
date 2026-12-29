@@ -77,8 +77,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 - `--ui-touched`：显式标记本次需求涉及 UI 变更，强制触发截图采集与视觉巡检。
 - `--use-existing-worktree`：复用外部已存在的干净特性分支 worktree（合入或中止时不会删除该目录）。
 - `--intake`：直接导入外部生成的 `IntakeSpec v1` JSON 文件。
-- `--notify-agent`：显式绑定或覆盖后台异步回调的目标 Paseo Agent ID（默认自动捕获环境变量 `PASEO_AGENT_ID` 写入 `state.json` 的 `caller_agent_id`）。
-- `--no-notify-agent`：本次运行禁用后台异步回调绑定（忽略当前 `PASEO_AGENT_ID`）。
+- `--notify-agent`：显式绑定或覆盖后台异步回调与心跳的目标 Paseo Agent ID（`caller_agent_id`）。默认情况下，`init` 会独立捕获去首尾空白的环境变量 `PASEO_AGENT_ID` 锁定为任务发起会话 `origin_agent_id`（使后续各阶段 Agent 无论由哪个会话触发直接 `run`、队列自动接力、`queue dispatch` 还是 `resume`，均始终归属于该发起会话），并将 `caller_agent_id` 默认初始化为 `origin_agent_id`；本标志仅修改 `caller_agent_id`，绝不改变 `origin_agent_id`。
+- `--no-notify-agent`：本次运行禁用后台异步回调与心跳绑定（将 `caller_agent_id` 置为 `None`，忽略当前 `PASEO_AGENT_ID` 回调默认绑定；同样不改变已锁定的 `origin_agent_id`）。
 - `--config`：覆盖默认 `~/.config/software-factory/repos.json`。
 
 ---
@@ -164,7 +164,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_name_or_path>
 ```
 
-- 汇报 `state`、`pr_url`、`head_sha`、`budgets`、`review_budget`、`active_agent`、`phase_wait`、`concurrency_metrics` 与 `escalation`。
+- 汇报 `state`、`origin_agent_id`、`caller_agent_id`（`status --run` 同时返回这两个字段）、`pr_url`、`head_sha`、`budgets`、`review_budget`、`active_agent`、`phase_wait`、`concurrency_metrics` 与 `escalation`。
   - 排查或复盘审查轮次消耗时，重点查看 `review_budget`（含 `base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining` 与 `pending_compensation`），清晰区分基础上限、人工 `--extra-rounds` 与冲突自动补偿额度。
   - 当任务处于阶段资源等待时，重点关注 `phase_wait`（`PRE_VERIFY_MERGE_WAIT`、`WAITING_VERIFY_SLOT`、`WAITING_MERGE_LOCK` 及其 `holders` / `resource_key` / `started_at`）。
   - 复盘排队与返工成本时，可查看 `concurrency_metrics`（含 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`）。
@@ -204,7 +204,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
 ```
 
   - **前置条件与路由规则**：`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）；**已有 PR（`pr_number` 非空）进入 `REVERIFYING`**（其中 `MERGING` / `MERGE_CONFLICT` 恢复后走 `MERGING_REBASE` 路径，依次完成追加提交、全量 `verify` 印章、门禁、`git push --force-with-lease` 推送并重入 `REVIEWING`；若本次 `MERGING` 冲突使已获 CSR 放行的 PR HEAD 失效且解决后生成了非空新 HEAD，内核在重入 `REVIEWING` 时自动结算 `+1` 轮 `review_rounds` 冲突补偿，默认每 run 上限 `3` 次，可通过 `budgets.max_conflict_review_compensations` 调整或设为 `0` 关闭，无需额外手动传 `--extra-rounds`）；**开 PR 前（`pr_number` 为空）回到 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）**。
-- **回调会话刷新**：`resume` 在当前环境存在非空白 `PASEO_AGENT_ID` 时会自动刷新 `caller_agent_id` 为当前会话；也可按需传入 `--notify-agent` 显式覆盖目标会话，或传入 `--no-notify-agent` 清除回调绑定。
+- **`origin_agent_id` 不可变与通知目标默认保留**：`resume` 默认**原样保留**该 run 既有的通知与心跳目标 `caller_agent_id`（包括曾通过 `--no-notify-agent` 禁用的 `None` 状态），不会自动切换为当前执行 `resume` 的会话；如需将后续回调或心跳改发至其他会话或禁用，须显式传入 `--notify-agent <id>` 或 `--no-notify-agent`（两者仅变更通知与心跳目标 `caller_agent_id`，绝不改变任务归属 `origin_agent_id`，可在 `status --run` 与 `resume` 输出 JSON 中核验）。
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \

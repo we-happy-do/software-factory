@@ -3915,6 +3915,92 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 )
             )
 
+    def test_e2e_dispatch_passes_origin_agent_id_independently_of_caller_and_preserves_active_reuse(self) -> None:
+        # Subcase 1: origin_agent_id propagates across stages even when caller_agent_id differs or is None
+        for label, origin_id, caller_id in (
+            ("different-caller", "agt-origin-1", "agt-notify-other"),
+            ("disabled-caller", "agt-origin-2", None),
+            ("legacy-unbound", None, "agt-notify-only"),
+        ):
+            with tempfile.TemporaryDirectory(prefix=f"factory-e2e-origin-{label}-") as td:
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                store, _, state = _seed_frozen_run(
+                    target_repo, run_id=f"20261229-133000-{label}", ui_touched=False
+                )
+                state.origin_agent_id = origin_id
+                state.caller_agent_id = caller_id
+                store.save_state(state)
+
+                def _handle(
+                    spec: AgentLaunchSpec,
+                    result_path: Path,
+                    agent_id: str,
+                    *,
+                    case_label: str = label,
+                ) -> dict[str, Any]:
+                    del agent_id
+                    wt = Path(spec.cwd)
+                    stage = spec.labels["factory_stage"]
+                    if stage == "planning":
+                        return {"status": "completed", "commit_message": f"feat(demo): {case_label}"}
+                    if stage == "implementing":
+                        (wt / "README.md").write_text(f"# Demo Repo\n{case_label}\n", encoding="utf-8")
+                        return {"status": "completed", "modified_working_tree": True}
+                    if stage == "verifying_audit":
+                        return {"status": "passed", "commit_message": f"feat(demo): {case_label}"}
+                    if stage == "reviewing":
+                        head = current_head_sha(wt)
+                        csr_dir = result_path.parent / "csr-r1"
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                        return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                    raise AssertionError(f"Unexpected stage: {stage}")
+
+                runner = StubRunner(_handle)
+                engine = FactoryEngine(store, repo_cfg, runner, StubSCM(origin_bare), sleep_fn=lambda _: None)
+                final_state = engine.run_until_pause()
+
+                self.assertEqual(final_state.state, State.MERGED)
+                stages_seen = [spec.labels["factory_stage"] for _, spec in runner.launches]
+                self.assertEqual(stages_seen, ["planning", "implementing", "verifying_audit", "reviewing"])
+                for _, spec in runner.launches:
+                    self.assertEqual(spec.origin_agent_id, origin_id, f"stage={spec.labels['factory_stage']} ({label})")
+
+        # Subcase 2: continuing an existing active_agent does not call runner.launch even when origin_agent_id is set
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-origin-reuse-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, state = _seed_frozen_run(
+                target_repo, run_id="20261229-133100-origin-reuse", ui_touched=False
+            )
+            state.state = State.IMPLEMENTING
+            state.worktree_path = str(target_repo)
+            state.origin_agent_id = "agt-origin-reuse"
+            state.caller_agent_id = "agt-caller-other"
+            res_path = store.results_dir / "implementing-r1.json"
+            res_path.write_text(json.dumps({"status": "completed", "modified_working_tree": False}), encoding="utf-8")
+            state.active_agent = ActiveAgentRef(
+                agent_id="preexisting-origin-agent",
+                state=State.IMPLEMENTING,
+                round_num=1,
+                result_path=str(res_path),
+            )
+            store.save_state(state)
+
+            def _fail_on_launch(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                raise AssertionError(f"launch should not be called when reusing active_agent: {spec.labels}")
+
+            runner_reuse = StubRunner(_fail_on_launch)
+            runner_reuse.agents["preexisting-origin-agent"] = AgentStatus(
+                agent_id="preexisting-origin-agent", status="idle", exit_code=0
+            )
+            engine_reuse = FactoryEngine(store, repo_cfg, runner_reuse, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            out = engine_reuse._dispatch_stage_agent(intake, state, State.IMPLEMENTING, None, 1)
+            self.assertIsInstance(out, tuple)
+            self.assertEqual(runner_reuse.launches, [])
+
 
 class _E2EHeartbeatClock:
     """Deterministic manual monotonic clock + condition-backed wait_fn for E2E heartbeat tests."""

@@ -340,7 +340,8 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -
         "budgets": st.budgets.to_dict(),
         "review_budget": build_review_budget_summary(st, repo_cfg),
         "escalation": esc, "active_agent": act,
-        "caller_agent_id": st.caller_agent_id, "updated_at": st.updated_at,
+        "origin_agent_id": st.origin_agent_id, "caller_agent_id": st.caller_agent_id,
+        "updated_at": st.updated_at,
     }
 
 

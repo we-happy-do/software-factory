@@ -208,7 +208,7 @@ class FactoryEngine:
                 title=f"[factory:{self.repo_cfg.name}] {stage_label} r{round_num}",
                 provider=provider, model=model, thinking=thinking, mode=mode,
                 labels={"factory_run": intake.run_id, "factory_stage": stage_key, "factory_round": str(round_num)},
-                timeout_sec=timeout_sec,
+                timeout_sec=timeout_sec, origin_agent_id=state.origin_agent_id,
             )
             try:
                 agent_id = self.runner.launch(spec)

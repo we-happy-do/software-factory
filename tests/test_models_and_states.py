@@ -771,6 +771,74 @@ class TestModelsAndProtocols(unittest.TestCase):
         legacy = RunState.from_dict({"run_id": "r1", "repo_name": "demo"})
         self.assertIsNone(legacy.caller_agent_id)
 
+    def test_origin_agent_id_models_and_legacy_compat(self) -> None:
+        default_state = RunState(run_id="r0", repo_name="demo")
+        self.assertIsNone(default_state.origin_agent_id)
+
+        state = RunState(
+            run_id="r1",
+            repo_name="demo",
+            caller_agent_id="notify-123",
+            origin_agent_id="origin-456",
+        )
+        restored_state = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+        self.assertEqual(restored_state.caller_agent_id, "notify-123")
+        self.assertEqual(restored_state.origin_agent_id, "origin-456")
+
+        origin_only_state = RunState(
+            run_id="r2",
+            repo_name="demo",
+            caller_agent_id=None,
+            origin_agent_id="origin-only",
+        )
+        restored_origin_only = RunState.from_dict(
+            json.loads(json.dumps(origin_only_state.to_dict()))
+        )
+        self.assertIsNone(restored_origin_only.caller_agent_id)
+        self.assertEqual(restored_origin_only.origin_agent_id, "origin-only")
+
+        # Legacy RunState dict with caller_agent_id and no origin_agent_id must NOT infer origin_agent_id
+        legacy_state = RunState.from_dict(
+            {
+                "run_id": "r-legacy",
+                "repo_name": "demo",
+                "caller_agent_id": "notify-123",
+            }
+        )
+        self.assertEqual(legacy_state.caller_agent_id, "notify-123")
+        self.assertIsNone(legacy_state.origin_agent_id)
+
+        default_spec = AgentLaunchSpec(
+            cwd="/tmp/wt",
+            prompt="hello",
+            title="[factory:demo] planning r1",
+            provider="codex",
+        )
+        self.assertIsNone(default_spec.origin_agent_id)
+
+        spec_with_origin = AgentLaunchSpec(
+            cwd="/tmp/wt",
+            prompt="hello",
+            title="[factory:demo] planning r1",
+            provider="codex",
+            origin_agent_id="origin-789",
+        )
+        restored_spec = AgentLaunchSpec.from_dict(
+            json.loads(json.dumps(spec_with_origin.to_dict()))
+        )
+        self.assertEqual(restored_spec, spec_with_origin)
+        self.assertEqual(restored_spec.origin_agent_id, "origin-789")
+
+        legacy_spec = AgentLaunchSpec.from_dict(
+            {
+                "cwd": "/tmp/wt",
+                "prompt": "hello",
+                "title": "[factory:demo] planning r1",
+                "provider": "codex",
+            }
+        )
+        self.assertIsNone(legacy_spec.origin_agent_id)
+
     def test_queue_config_new_defaults_and_run_state_concurrency_backcompat(self) -> None:
         q = QueueConfig()
         self.assertEqual(q.max_concurrent_runs, 4)

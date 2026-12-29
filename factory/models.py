@@ -276,6 +276,7 @@ class RunState(SerializableModel):
     updated_at: str = ""
     base_branch: str = "main"
     caller_agent_id: str | None = None
+    origin_agent_id: str | None = None
     worktree_path: str | None = None
     branch: str | None = None
     created_worktree_by_factory: bool = False
@@ -395,6 +396,7 @@ class AgentLaunchSpec(SerializableModel):
     mode: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
     timeout_sec: int = 1800
+    origin_agent_id: str | None = None
 
 
 @dataclass
