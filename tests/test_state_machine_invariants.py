@@ -1625,6 +1625,119 @@ Placeholder builder notes.
         for sec in REQUIRED_DESIGN_SECTIONS:
             self.assertIn(sec, msg)
 
+    def test_resolving_stage_brief_autonomous_and_semi_auto_modes(self) -> None:
+        result_path = "/tmp/run/results/resolving-r1.json"
+        resolving_state = _make_state_in_reviewing()
+        resolving_state.state = State.RESOLVING
+
+        # 1) Autonomous mode (default: repo_cfg.csr_auto_resolve=True, override=None)
+        cfg_auto = _make_repo_cfg(brief_max_bytes=12000)
+        intake_default = _make_intake(frozen=True)
+        auto_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_default,
+            state=resolving_state,
+            repo_cfg=cfg_auto,
+            result_path=result_path,
+        )
+        self.assertIn("autonomous_triage=true", auto_brief)
+        self.assertIn("Step 2", auto_brief)
+        self.assertIn("triage_report_path", auto_brief)
+        self.assertIn("triage.json", auto_brief)
+        self.assertIn("apply-reactions", auto_brief)
+        self.assertIn('vote == "up"', auto_brief)
+        self.assertIn("git commit", auto_brief)
+        self.assertIn("git push", auto_brief)
+        self.assertIn("csr_post_push_resolve", auto_brief)
+        self.assertIn("resolve-comments", auto_brief)
+        self.assertIn("needs_human", auto_brief)
+        self.assertIn("P0", auto_brief)
+        self.assertIn('vote == "down"', auto_brief)
+        self.assertIn("resolutions.json", auto_brief)
+        self.assertNotIn("若当前技能要求人工确认分诊表且尚未提供人类决策", auto_brief)
+
+        # 2) Semi-automatic mode via repo config (csr_auto_resolve=False, override=None)
+        cfg_semi = _make_repo_cfg(brief_max_bytes=12000)
+        cfg_semi.csr_auto_resolve = False
+        semi_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_default,
+            state=resolving_state,
+            repo_cfg=cfg_semi,
+            result_path=result_path,
+        )
+        self.assertNotIn("autonomous_triage=true", semi_brief)
+        self.assertIn("若当前技能要求人工确认分诊表且尚未提供人类决策", semi_brief)
+        self.assertIn("triage_report_path", semi_brief)
+
+        # 3) Override precedence matrix
+        # 3a) repo_cfg=True + override=False -> semi-automatic
+        intake_opt_out = _make_intake(
+            frozen=True,
+            overrides=IntakeOverrides(csr_auto_resolve=False),
+        )
+        opt_out_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_opt_out,
+            state=resolving_state,
+            repo_cfg=cfg_auto,
+            result_path=result_path,
+        )
+        self.assertNotIn("autonomous_triage=true", opt_out_brief)
+        self.assertIn("若当前技能要求人工确认分诊表且尚未提供人类决策", opt_out_brief)
+
+        # 3b) repo_cfg=False + override=True -> autonomous
+        intake_opt_in = _make_intake(
+            frozen=True,
+            overrides=IntakeOverrides(csr_auto_resolve=True),
+        )
+        opt_in_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_opt_in,
+            state=resolving_state,
+            repo_cfg=cfg_semi,
+            result_path=result_path,
+        )
+        self.assertIn("autonomous_triage=true", opt_in_brief)
+        self.assertNotIn("若当前技能要求人工确认分诊表且尚未提供人类决策", opt_in_brief)
+
+        # 4) Tight brief_max_bytes truncation under State.RESOLVING (autonomous mode)
+        full_auto_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_default,
+            state=resolving_state,
+            repo_cfg=_make_repo_cfg(brief_max_bytes=20000),
+            result_path=result_path,
+            failure_summary="F" * 1500,
+            human_decision="D" * 800,
+        )
+        prefix_part, _, rest = full_auto_brief.partition("## Human Decision")
+        _, _, suffix_part = rest.partition("## Required JSON Output")
+        fixed_overhead = len(
+            f"{prefix_part.rstrip()}\n\n## Required JSON Output{suffix_part}".encode()
+        )
+        tight_max = fixed_overhead + 120
+        tight_brief = render_stage_brief(
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake_default,
+            state=resolving_state,
+            repo_cfg=_make_repo_cfg(brief_max_bytes=tight_max),
+            result_path=result_path,
+            failure_summary="审查失败详情 " * 300,
+            human_decision="人工决策补充 " * 100,
+        )
+        self.assertLessEqual(len(tight_brief.encode("utf-8")), tight_max)
+        self.assertIn("autonomous_triage=true", tight_brief)
+        self.assertIn("## Required JSON Output", tight_brief)
+        self.assertIn(result_path, tight_brief)
+        self.assertTrue(tight_brief.rstrip().endswith("```"))
+
 
 if __name__ == "__main__":
     unittest.main()

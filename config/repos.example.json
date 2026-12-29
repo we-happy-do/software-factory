@@ -40,7 +40,8 @@
     },
     "csr": {
       "home": "~/code/code-swarm-review",
-      "max_review_rounds": 3
+      "max_review_rounds": 3,
+      "auto_resolve": true
     },
     "budgets": {
       "max_dev_fix_rounds": 2,

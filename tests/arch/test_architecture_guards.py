@@ -666,6 +666,12 @@ class TestArchitectureGuards(unittest.TestCase):
         ):
             self.assertIn(key, defaults, f"[ARCH-008] defaults 缺少字段 `{key}`。")
 
+        self.assertIs(
+            defaults["csr"].get("auto_resolve"),
+            True,
+            "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
+        )
+
         repos = data["repos"]
         for repo_name in ("traceboard", "winwin", "code-swarm-review", "software-factory"):
             self.assertIn(repo_name, repos, f"[ARCH-008] repos 缺少目标仓条目 `{repo_name}`。")
