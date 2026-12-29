@@ -9,11 +9,13 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from factory.repo_registry import ConfigError, validate_template_env_paths
 
+_FACTORY_REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ACTIVE_PGIDS_LOCK = threading.Lock()
 _ACTIVE_PGIDS: set[int] = set()
@@ -126,6 +128,43 @@ def _read_tail(log_path: Path, tail_lines: int) -> str:
     return "\n".join(lines[-tail_lines:])
 
 
+def clean_subprocess_env(
+    base_env: Mapping[str, str] | None = None,
+    overrides: Mapping[str, str] | None = None,
+    *,
+    cwd: Path | str | None = None,
+) -> dict[str, str]:
+    """Copy `base_env` (or `os.environ`), apply `overrides`, and strip `software-factory` from `PYTHONPATH`."""
+    env = os.environ.copy() if base_env is None else dict(base_env)
+    if overrides:
+        env.update(overrides)
+    if "PYTHONPATH" in env:
+        base_dir: Path | None = None
+        if cwd is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                base_dir = Path(cwd).expanduser().resolve()
+        kept: list[str] = []
+        for entry in env["PYTHONPATH"].split(os.pathsep):
+            if not entry:
+                continue
+            try:
+                entry_path = Path(entry).expanduser()
+                if base_dir is not None and not entry_path.is_absolute():
+                    resolved = (base_dir / entry_path).resolve()
+                else:
+                    resolved = entry_path.resolve()
+            except (OSError, RuntimeError):
+                kept.append(entry)
+                continue
+            if resolved != _FACTORY_REPO_ROOT:
+                kept.append(entry)
+        if kept:
+            env["PYTHONPATH"] = os.pathsep.join(kept)
+        else:
+            env.pop("PYTHONPATH", None)
+    return env
+
+
 def run_logged_command(
     cmd: list[str],
     cwd: Path,
@@ -141,9 +180,7 @@ def run_logged_command(
     target_log = Path(log_path)
     target_log.parent.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    if env_overrides:
-        env.update(env_overrides)
+    env = clean_subprocess_env(overrides=env_overrides, cwd=cwd)
 
     t0 = time.monotonic()
     timed_out = False

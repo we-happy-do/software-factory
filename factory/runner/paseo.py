@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
-from factory.models import AgentLaunchSpec, AgentStatus
+from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig
 from factory.runner.base import RunnerError
 
 _TIMEOUT_MARKERS: tuple[str, ...] = ("timed out", "timeout", "deadline exceeded")
@@ -383,3 +383,112 @@ class PaseoRunner:
             False,
             f"paseo daemon unhealthy (localDaemon={local_daemon or 'unknown'}, connectedDaemon={connected or 'unknown'})",
         )
+
+    def _run_json_list(
+        self, subargs: list[str], *, context: str, list_keys: tuple[str, ...]
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        try:
+            proc = subprocess.run(self._build_cmd(subargs), capture_output=True, text=True, check=False, timeout=15)
+        except FileNotFoundError:
+            return None, f"{self.binary} CLI not found on PATH"
+        except subprocess.TimeoutExpired:
+            return None, f"paseo {context} timed out"
+        except OSError as exc:
+            return None, f"paseo {context} error: {exc}"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
+            return None, f"paseo {context} failed (rc={proc.returncode}): {detail}"
+        try:
+            parsed = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError:
+            return None, f"paseo {context} returned invalid JSON"
+        items: Any = parsed if isinstance(parsed, list) else (
+            next((parsed[k] for k in list_keys if isinstance(parsed.get(k), list)), None)
+            if isinstance(parsed, dict)
+            else None
+        )
+        if not isinstance(items, list):
+            return None, f"paseo {context} returned unexpected JSON shape"
+        return [item for item in items if isinstance(item, dict)], None
+
+    def check_runner_configs(self, repo_configs: list[RepoConfig]) -> tuple[bool, str]:
+        """Cross-check RepoConfig runner providers, modes, models, and thinking against Paseo."""
+        raw_providers, err = self._run_json_list(
+            ["provider", "ls", "--json"], context="provider ls", list_keys=("providers", "data", "items")
+        )
+        if err is not None or raw_providers is None:
+            return False, err or "paseo provider ls failed"
+
+        def _parse_opts(raw: Any, *, lower: bool = False) -> set[str]:
+            seq = raw.split(",") if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+            return {(s.lower() if lower else s) for x in seq if isinstance(x, str) and (s := x.strip())}
+
+        providers: dict[str, tuple[str, set[str]]] = {}
+        for entry in raw_providers:
+            name = str(entry.get("provider") or entry.get("id") or "").strip()
+            if name:
+                st = str(entry.get("status") or ("available" if entry.get("available") is True else "")).strip().lower()
+                providers[name] = (st, _parse_opts(entry.get("modes"), lower=True))
+
+        issues: list[str] = []
+        referenced: set[str] = set()
+        effective_specs: list[tuple[str, str, str, str | None, str | None, str | None]] = []
+        for repo in repo_configs:
+            rcfg = repo.runner
+            referenced.add(rcfg.default_provider)
+            effective_specs.append((repo.name, "default", rcfg.default_provider, rcfg.default_model, rcfg.default_thinking, rcfg.provider_modes.get(rcfg.default_provider)))
+            for stage, ov in rcfg.stage_overrides.items():
+                prov = str(ov.get("provider") or rcfg.default_provider)
+                referenced.add(prov)
+                effective_specs.append((repo.name, stage, prov, ov.get("model") or rcfg.default_model, ov.get("thinking") or rcfg.default_thinking, ov.get("mode") or rcfg.provider_modes.get(prov)))
+            for prov, mode in rcfg.provider_modes.items():
+                info = providers.get(prov)
+                if info and info[0] == "available" and info[1] and mode.strip().lower() not in info[1]:
+                    issues.append(f"{repo.name}.provider_modes[{prov!r}]: invalid mode {mode!r}")
+
+        available_refs: set[str] = set()
+        for prov in sorted(referenced):
+            info = providers.get(prov)
+            if info is None:
+                issues.append(f"unknown provider {prov!r}")
+            elif info[0] != "available":
+                issues.append(f"provider {prov!r} is {info[0] or 'unavailable'}")
+            else:
+                available_refs.add(prov)
+
+        models_cache: dict[str, list[dict[str, Any]] | None] = {}
+        for prov in sorted(available_refs):
+            items, m_err = self._run_json_list(
+                ["provider", "models", prov, "--json"], context=f"provider models {prov}", list_keys=("models", "data", "items")
+            )
+            if m_err is not None or items is None:
+                issues.append(m_err or f"paseo provider models {prov} failed")
+                models_cache[prov] = None
+            else:
+                models_cache[prov] = items
+
+        for repo_name, stage, prov, model, thinking, mode in effective_specs:
+            if prov not in available_refs:
+                continue
+            allowed_modes = providers[prov][1]
+            if mode and allowed_modes and mode.strip().lower() not in allowed_modes:
+                issues.append(f"{repo_name}.{stage}: invalid mode {mode!r} for provider {prov!r}")
+            model_items = models_cache.get(prov)
+            if model_items is None:
+                continue
+            if model:
+                matched = next((m for m in model_items if m.get("id") == model or m.get("model") == model), None)
+                if matched is None:
+                    issues.append(f"{repo_name}.{stage}: unknown model {model!r} for provider {prov!r}")
+                elif thinking:
+                    t_opts = _parse_opts(matched.get("thinkingOptionIds")) or _parse_opts(matched.get("thinkingOptions"))
+                    if thinking not in t_opts:
+                        issues.append(f"{repo_name}.{stage}: invalid thinking {thinking!r} for model {model!r}")
+            elif thinking:
+                union = {opt for m in model_items for opt in (_parse_opts(m.get("thinkingOptionIds")) or _parse_opts(m.get("thinkingOptions")))}
+                if thinking not in union:
+                    issues.append(f"{repo_name}.{stage}: invalid thinking {thinking!r} for provider {prov!r}")
+
+        if issues:
+            return False, "; ".join(issues)
+        return True, f"Validated {len(repo_configs)} repo runner configs against paseo"

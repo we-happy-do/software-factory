@@ -34,7 +34,32 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
 ```
 
-3. 遵循 `brainstorming` 纪律与用户完成方案对齐，并将最终方案写入运行目录 `<run_dir>/design.md`（切勿写入目标仓 `docs/superpowers/`）。可先执行 `init` 创建运行目录再写入 `<run_dir>/design.md`，或将已写好的临时设计稿经 `--design-file` 拷入：
+3. **硬性前置门禁（`brainstorming` 必经流程）**：在落盘 `<run_dir>/design.md` 与执行 `freeze` 之前，**必须**完成以下步骤，禁止跳过方案比选直接冻结：
+   - **代码库侦察**：通读目标仓 `AGENTS.md`、`docs/wiki/` 与涉及的源码/测试，摸清现有约束与边界；
+   - **多方案权衡**：向用户呈现 **2 个及以上** 候选方案（`Approaches`）及其取舍权衡，明确推荐项，等待用户选定方案；
+   - **标准 5 段结构落盘**：将对齐后的方案写入运行目录 `<run_dir>/design.md`（切勿写入目标仓 `docs/superpowers/`）。`factory.cli freeze` 与预冻结 `init --intake` 会**强校验以下全部 5 个二级标题且每节正文非空**（代码块内的假标题与纯空白/HTML 注释正文均会被拒绝）：
+
+```markdown
+# <需求标题>
+
+## Intent
+说明本次变更要解决的核心问题、动机与背景。
+
+## Goals / Non-Goals
+- **Goals**: 明确本次交付必须达成的目标。
+- **Non-Goals**: 明确本次不做的范围，防止需求蔓延。
+
+## Constraints
+列出架构分层、零外部依赖、安全红线、兼容性与验证门禁等硬约束。
+
+## Approaches
+列出至少 2 个候选方案的对比权衡，并标明最终选定方案及理由。
+
+## What's Left to the Builder
+明确留给后台实现阶段自主决定的工程细节（如内部辅助函数拆分、测试夹具组织等）。
+```
+
+4. 可先执行 `init` 创建运行目录再写入 `<run_dir>/design.md`，或将已写好的临时设计稿经 `--design-file` 拷入：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli init \

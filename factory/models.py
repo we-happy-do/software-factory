@@ -20,6 +20,16 @@ VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
 
 
+def _require_non_empty_str(value: Any, field_name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+
+
+def _require_positive_int(value: Any, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+
+
 def _serialize_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -226,6 +236,45 @@ class RunnerConfig(SerializableModel):
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_timeout_sec: int = 1800
     archive_agent_on_done: bool = False
+
+    def validate(self) -> None:
+        _require_non_empty_str(self.type, "RunnerConfig.type")
+        _require_non_empty_str(self.default_provider, "RunnerConfig.default_provider")
+        if self.default_model is not None:
+            _require_non_empty_str(self.default_model, "RunnerConfig.default_model")
+        if self.default_thinking is not None:
+            _require_non_empty_str(self.default_thinking, "RunnerConfig.default_thinking")
+        _require_positive_int(self.stage_timeout_sec, "RunnerConfig.stage_timeout_sec")
+        if not isinstance(self.provider_modes, dict):
+            raise ValueError("RunnerConfig.provider_modes must be a mapping")
+        for provider, mode in self.provider_modes.items():
+            _require_non_empty_str(provider, "RunnerConfig.provider_modes key")
+            _require_non_empty_str(mode, f"RunnerConfig.provider_modes[{provider!r}]")
+        if not isinstance(self.stage_overrides, dict):
+            raise ValueError("RunnerConfig.stage_overrides must be a mapping")
+        for stage_name, override in self.stage_overrides.items():
+            _require_non_empty_str(stage_name, "RunnerConfig.stage_overrides key")
+            if not isinstance(override, dict):
+                raise ValueError(
+                    f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, "
+                    f"got {type(override).__name__}"
+                )
+            for key in ("provider", "model", "thinking", "mode"):
+                if key in override and override[key] is not None:
+                    _require_non_empty_str(
+                        override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}"
+                    )
+            if "timeout_sec" in override and override["timeout_sec"] is not None:
+                _require_positive_int(
+                    override["timeout_sec"],
+                    f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec",
+                )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunnerConfig:
+        cfg = super().from_dict(data)
+        cfg.validate()
+        return cfg
 
 
 @dataclass

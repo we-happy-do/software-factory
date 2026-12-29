@@ -20,6 +20,26 @@ from factory.scm import register_scm_adapter, unregister_scm_adapter
 from factory.states import State
 from factory.store import RunStore
 
+_VALID_DESIGN_MD = """# Approved Design
+
+## Intent
+Implement feature cleanly.
+
+## Goals / Non-Goals
+- Goal: deliver requested behavior.
+- Non-Goal: unrelated refactors.
+
+## Constraints
+- Standard library only.
+
+## Approaches
+- Approach A (selected): direct minimal implementation.
+- Approach B: alternative abstraction.
+
+## What's Left to the Builder
+- Helper naming and test structure.
+"""
+
 
 def _run_git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -119,14 +139,28 @@ class _HealthySCMStub:
 
 
 class _HealthRunnerStub:
-    def __init__(self, *, ok: bool = True, detail: str = "paseo daemon running") -> None:
+    def __init__(
+        self,
+        *,
+        ok: bool = True,
+        detail: str = "paseo daemon running",
+        config_ok: bool = True,
+        config_detail: str = "paseo runner configs valid",
+    ) -> None:
         self.ok = ok
         self.detail = detail
+        self.config_ok = config_ok
+        self.config_detail = config_detail
         self.called = 0
+        self.config_called = 0
 
     def check_daemon_health(self) -> tuple[bool, str]:
         self.called += 1
         return self.ok, self.detail
+
+    def check_runner_configs(self, repo_configs: list[object]) -> tuple[bool, str]:
+        self.config_called += 1
+        return self.config_ok, self.config_detail
 
 
 class TestFactoryCLIE2E(unittest.TestCase):
@@ -135,7 +169,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "demo-repo")
             design_src = tmp_path / "approved-design.md"
-            design_src.write_text("# Design\n\nImplement feature X cleanly.\n", encoding="utf-8")
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
 
             # 1. init via CLI flags
             rc, out, _ = _invoke_cli(
@@ -191,7 +225,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
 
             # 3. init via external --intake JSON (future github_issue source contract)
             issue_design = tmp_path / "issue-design.md"
-            issue_design.write_text("# Issue #42 Design\n\nAuto-approved policy spec.\n", encoding="utf-8")
+            issue_design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             intake_json_path = tmp_path / "github-issue-intake.json"
             intake_json_path.write_text(
                 json.dumps(
@@ -309,7 +343,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "detach-repo")
             design_src = tmp_path / "design.md"
-            design_src.write_text("# Detach Test Design\n\nApproved.\n", encoding="utf-8")
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
 
             rc, init_out, _ = _invoke_cli(
                 [
@@ -518,10 +552,39 @@ class TestFactoryCLIE2E(unittest.TestCase):
             assert isinstance(checks, list)
             check_names = {c["name"] for c in checks}
             self.assertTrue(
-                {"python", "git", "config", "gh_auth", "paseo_daemon", "csr_home"}.issubset(
+                {"python", "git", "config", "gh_auth", "paseo_daemon", "paseo_config", "csr_home"}.issubset(
                     check_names
                 )
             )
+            ok_by_name = {c["name"]: c for c in checks}
+            self.assertTrue(ok_by_name["paseo_config"]["ok"])
+            self.assertEqual(runner_ok.config_called, 1)
+
+            # Failure scenario 0: invalid paseo runner config -> non-zero exit with paseo_config failed
+            scm_cfg_fail = _HealthySCMStub(ok=True, detail="gh ok")
+            runner_cfg_fail = _HealthRunnerStub(
+                ok=True,
+                detail="paseo daemon running",
+                config_ok=False,
+                config_detail="invalid mode 'bogus' for provider 'codex'",
+            )
+            register_scm_adapter("github", lambda **_: scm_cfg_fail)
+            register_runner("paseo", lambda **_: runner_cfg_fail)
+            try:
+                with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
+                    rc_cfg_fail, out_cfg_fail, _ = _invoke_cli(["doctor", "--config", str(cfg_path)])
+            finally:
+                unregister_scm_adapter("github")
+                unregister_runner("paseo")
+
+            self.assertNotEqual(rc_cfg_fail, 0)
+            self.assertFalse(out_cfg_fail["ok"])
+            cfg_fail_checks = out_cfg_fail["checks"]
+            self.assertIsInstance(cfg_fail_checks, list)
+            assert isinstance(cfg_fail_checks, list)
+            cfg_fail_by_name = {c["name"]: c for c in cfg_fail_checks}
+            self.assertFalse(cfg_fail_by_name["paseo_config"]["ok"])
+            self.assertIn("invalid mode", str(cfg_fail_by_name["paseo_config"]["detail"]))
 
             # Failure scenario 1: unhealthy paseo daemon + missing csr_home -> non-zero exit
             bad_cfg_path = tmp_path / "repos-bad-csr.json"
@@ -553,6 +616,8 @@ class TestFactoryCLIE2E(unittest.TestCase):
             assert isinstance(fail_checks, list)
             by_name = {c["name"]: c for c in fail_checks}
             self.assertFalse(by_name["paseo_daemon"]["ok"])
+            self.assertFalse(by_name["paseo_config"]["ok"])
+            self.assertEqual(runner_fail.config_called, 0)
             self.assertFalse(by_name["csr_home"]["ok"])
 
             # Failure scenario 2: malformed config JSON -> non-zero exit with config check failed
@@ -574,6 +639,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             assert isinstance(broken_checks, list)
             broken_by_name = {c["name"]: c for c in broken_checks}
             self.assertFalse(broken_by_name["config"]["ok"])
+            self.assertFalse(broken_by_name["paseo_config"]["ok"])
 
     def test_cli_freeze_rejects_already_frozen_without_mutating_design(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-cli-freeze-guard-") as tmp:
@@ -581,7 +647,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             repo_dir = _init_git_repo(tmp_path / "freeze-repo")
             design_v1 = tmp_path / "v1.md"
             design_v2 = tmp_path / "v2.md"
-            design_v1.write_text("# Original Frozen Design\n", encoding="utf-8")
+            design_v1.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             design_v2.write_text("# Overwrite Attempt\n", encoding="utf-8")
 
             rc, init_out, _ = _invoke_cli(
@@ -599,7 +665,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertFalse(out_f2["ok"])
             self.assertEqual(
                 (run_dir / "design.md").read_text(encoding="utf-8"),
-                "# Original Frozen Design\n",
+                _VALID_DESIGN_MD,
             )
 
     def test_cli_run_detach_locked_and_abort_ignores_stale_unrelated_pid(self) -> None:
@@ -607,7 +673,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "lock-repo")
             design_src = tmp_path / "design.md"
-            design_src.write_text("# Lock Guard Design\n", encoding="utf-8")
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             rc, init_out, _ = _invoke_cli(
                 ["init", "--repo", str(repo_dir), "--title", "Lock guard", "--design-file", str(design_src)]
             )
@@ -701,7 +767,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "sync-repo")
             design_src = tmp_path / "design.md"
-            design_src.write_text("# Sync Script Design\n", encoding="utf-8")
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             rc, init_out, _ = _invoke_cli(
                 ["init", "--repo", str(repo_dir), "--title", "Sync script test", "--design-file", str(design_src)]
             )
@@ -910,6 +976,110 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(rc_os, 1)
             self.assertFalse(out_os["ok"])
             self.assertEqual(out_os["error_code"], "PERMISSIONERROR")
+
+    def test_cli_freeze_and_pre_frozen_intake_reject_incomplete_design(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-design-guard-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "guard-repo")
+
+            incomplete_design = tmp_path / "incomplete.md"
+            incomplete_design.write_text(
+                "# Incomplete\n\n## Intent\nOnly intent.\n\n## Goals / Non-Goals\nGoals.\n",
+                encoding="utf-8",
+            )
+            empty_section_design = tmp_path / "empty-section.md"
+            empty_section_design.write_text(
+                "# Empty Section\n\n"
+                "## Intent\nIntent.\n\n"
+                "## Goals / Non-Goals\nGoals.\n\n"
+                "## Constraints\n<!-- placeholder only -->\n\n"
+                "## Approaches\nA vs B.\n\n"
+                "## What's Left to the Builder\nDetails.\n",
+                encoding="utf-8",
+            )
+
+            # 1. freeze rejects missing sections
+            rc_init, out_init, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Incomplete design test"]
+            )
+            self.assertEqual(rc_init, 0, out_init)
+            run_dir = Path(str(out_init["run_dir"]))
+
+            rc_f1, out_f1, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--design-file", str(incomplete_design)]
+            )
+            self.assertNotEqual(rc_f1, 0)
+            self.assertFalse(out_f1["ok"])
+            self.assertIn("Approaches", str(out_f1.get("message", "")))
+
+            # 2. freeze rejects empty / comment-only section
+            rc_f2, out_f2, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--design-file", str(empty_section_design)]
+            )
+            self.assertNotEqual(rc_f2, 0)
+            self.assertFalse(out_f2["ok"])
+            self.assertIn("Constraints", str(out_f2.get("message", "")))
+
+            # 3. pre-frozen intake rejects incomplete design without creating run dir
+            for label, dpath, expected_sec in (
+                ("missing", incomplete_design, "Approaches"),
+                ("empty", empty_section_design, "Constraints"),
+            ):
+                intake_file = tmp_path / f"prefrozen-{label}.json"
+                intake_file.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "run_id": f"prefrozen-{label}",
+                            "target_repo": {"name": "guard-repo", "root": str(repo_dir), "base_branch": "main"},
+                            "title": f"Pre-frozen {label}",
+                            "design": {
+                                "spec_path": str(dpath),
+                                "frozen": True,
+                                "frozen_by": "policy",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rc_pf, out_pf, _ = _invoke_cli(["init", "--intake", str(intake_file)])
+                self.assertNotEqual(rc_pf, 0)
+                self.assertFalse(out_pf["ok"])
+                self.assertIn(expected_sec, str(out_pf.get("message", "")))
+                self.assertFalse((repo_dir / ".factory" / "runs" / f"prefrozen-{label}").exists())
+
+    def test_cli_freeze_invalid_design_file_preserves_existing_design(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-freeze-preserve-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "preserve-repo")
+            valid_design = tmp_path / "valid.md"
+            valid_content = _VALID_DESIGN_MD
+            valid_design.write_text(valid_content, encoding="utf-8")
+
+            rc_init, out_init, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Preserve design on failed freeze",
+                    "--design-file",
+                    str(valid_design),
+                ]
+            )
+            self.assertEqual(rc_init, 0, out_init)
+            run_dir = Path(str(out_init["run_dir"]))
+            dest_design = run_dir / "design.md"
+            self.assertEqual(dest_design.read_text(encoding="utf-8"), valid_content)
+
+            bad_design = tmp_path / "bad.md"
+            bad_design.write_text("# Broken\n\n## Intent\nOnly one section.\n", encoding="utf-8")
+            rc_f, out_f, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--design-file", str(bad_design)]
+            )
+            self.assertNotEqual(rc_f, 0)
+            self.assertFalse(out_f["ok"])
+            self.assertEqual(dest_design.read_text(encoding="utf-8"), valid_content)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import unittest
+from typing import Any
 
-from factory.context_pack import render_stage_brief
+from factory.context_pack import REQUIRED_DESIGN_SECTIONS, render_stage_brief, validate_design_doc
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
@@ -47,6 +48,26 @@ from factory.models import (
     TargetRepoRef,
 )
 from factory.states import InvalidTransitionError, ReverifyOrigin, State, VerifySubstep
+
+_VALID_DESIGN_MD = """# Approved Design
+
+## Intent
+Clarify why this change exists and what user problem it solves.
+
+## Goals / Non-Goals
+- Goal: deliver the requested capability cleanly.
+- Non-Goal: unrelated refactoring.
+
+## Constraints
+- Python 3.10+ standard library only.
+
+## Approaches
+- Approach A (chosen): minimal in-place change.
+- Approach B: separate module.
+
+## What's Left to the Builder
+- Internal helper naming and test fixture layout.
+"""
 
 
 def _make_repo_cfg(**budget_overrides: int) -> RepoConfig:
@@ -164,7 +185,7 @@ class TestStateMachineInvariants(unittest.TestCase):
             intake,
             frozen_at="2026-12-28T10:05:00+08:00",
             frozen_by="human",
-            design_text="# Approved Design\nDetails...",
+            design_text=_VALID_DESIGN_MD,
         )
         self.assertEqual(frozen.state, State.DESIGN_FROZEN)
 
@@ -1436,6 +1457,173 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(rebased.reverify_origin, ReverifyOrigin.MERGING_REBASE)
         self.assertFalse(rebased.last_review_merge_allowed)
         self.assertIsNone(rebased.csr_post_push_resolve)
+
+    def test_validate_design_doc_accepts_valid_five_sections(self) -> None:
+        self.assertEqual(
+            REQUIRED_DESIGN_SECTIONS,
+            (
+                "Intent",
+                "Goals / Non-Goals",
+                "Constraints",
+                "Approaches",
+                "What's Left to the Builder",
+            ),
+        )
+        chinese_and_compact_slash = """# 方案设计
+
+## Intent
+解决设计冻结缺少结构校验的问题。
+
+## Goals/Non-Goals
+- 目标：冻结前强校验五段结构。
+- 非目标：不引入外部依赖。
+
+## Constraints
+仅使用 Python 3.10+ 标准库。
+
+## Approaches
+- 方案 A：在 L2 context_pack 增加纯函数校验（推荐）。
+- 方案 B：新增独立校验模块。
+
+## What's Left to the Builder
+测试夹具命名与错误提示措辞细节。
+"""
+        validate_design_doc(_VALID_DESIGN_MD)
+        validate_design_doc(chinese_and_compact_slash)
+
+    def test_validate_design_doc_rejects_missing_sections(self) -> None:
+        incomplete = """# Incomplete Design
+
+## Intent
+Some intent.
+
+## Goals / Non-Goals
+Some goals.
+
+## What's Left to the Builder
+Builder details.
+"""
+        with self.assertRaises(ValueError) as ctx:
+            validate_design_doc(incomplete)
+        msg = str(ctx.exception)
+        self.assertIn("Constraints", msg)
+        self.assertIn("Approaches", msg)
+
+        with self.assertRaises(ValueError):
+            validate_design_doc("   \n\t  ")
+        bad_text: Any = None
+        with self.assertRaises(ValueError):
+            validate_design_doc(bad_text)
+
+        # freeze_design also enforces validate_design_doc
+        designing = begin_design(RunState(run_id="r1", repo_name="traceboard", state=State.INTAKE))
+        with self.assertRaises(ValueError) as freeze_ctx:
+            freeze_design(
+                designing,
+                _make_intake(frozen=False),
+                frozen_at="2026-12-28T10:05:00+08:00",
+                design_text=incomplete,
+            )
+        self.assertIn("Approaches", str(freeze_ctx.exception))
+
+    def test_validate_design_doc_rejects_empty_or_comment_only_section(self) -> None:
+        comment_only = """# Design With Empty Constraints
+
+## Intent
+Real intent.
+
+## Goals / Non-Goals
+Real goals.
+
+## Constraints
+
+<!-- todo: fill in later -->
+   <!-- multi-line
+        comment -->
+
+## Approaches
+Approach A vs B.
+
+## What's Left to the Builder
+Builder owns helper names.
+"""
+        with self.assertRaises(ValueError) as ctx:
+            validate_design_doc(comment_only)
+        self.assertIn("Constraints", str(ctx.exception))
+
+    def test_validate_design_doc_ignores_headings_inside_fenced_code_blocks(self) -> None:
+        fenced_fake_heading = """# Design With Fenced Heading
+
+## Intent
+Real intent.
+
+## Goals / Non-Goals
+Real goals.
+
+## Constraints
+Real constraints.
+
+```markdown
+## Approaches
+This heading is inside a fenced code block and must not count.
+```
+
+~~~text
+## What's Left to the Builder
+Also inside a tilde fenced block.
+~~~
+"""
+        with self.assertRaises(ValueError) as ctx:
+            validate_design_doc(fenced_fake_heading)
+        msg = str(ctx.exception)
+        self.assertIn("Approaches", msg)
+        self.assertIn("What's Left to the Builder", msg)
+
+    def test_validate_design_doc_does_not_treat_inline_triple_backticks_as_fence(self) -> None:
+        inline_triple = """# Design With Inline Triple Backticks
+
+## Intent
+```code``` appears at the start of a line as inline code.
+
+## Goals / Non-Goals
+Goals here.
+
+## Constraints
+Constraints here.
+
+## Approaches
+Approach A vs B.
+
+## What's Left to the Builder
+Builder details.
+"""
+        validate_design_doc(inline_triple)
+
+    def test_validate_design_doc_ignores_headings_inside_multiline_html_comment(self) -> None:
+        commented_template = """# Template Wrapped In HTML Comment
+
+<!--
+## Intent
+Placeholder intent.
+
+## Goals / Non-Goals
+Placeholder goals.
+
+## Constraints
+Placeholder constraints.
+
+## Approaches
+Placeholder approaches.
+
+## What's Left to the Builder
+Placeholder builder notes.
+-->
+"""
+        with self.assertRaises(ValueError) as ctx:
+            validate_design_doc(commented_template)
+        msg = str(ctx.exception)
+        for sec in REQUIRED_DESIGN_SECTIONS:
+            self.assertIn(sec, msg)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,9 @@
         "codex": "Full Access"
       },
       "stage_overrides": {
-        "planning": {},
+        "planning": {
+          "thinking": "high"
+        },
         "implementing": {},
         "verifying_audit": {},
         "verifying_visual": {},

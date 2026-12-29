@@ -6,6 +6,7 @@ import copy
 import re
 from typing import Any
 
+from factory.context_pack import validate_design_doc
 from factory.models import (
     CIStatus,
     CSRResolveOutcome,
@@ -131,8 +132,8 @@ def freeze_design(
     """Freeze a non-empty approved design: DESIGNING -> DESIGN_FROZEN."""
     _require_state(state, State.DESIGNING, "freeze_design")
     intake.validate()
-    if design_text is not None and not design_text.strip():
-        raise ValueError("Design document content must be non-empty before freezing")
+    if design_text is not None:
+        validate_design_doc(design_text)
     if not isinstance(frozen_at, str) or not frozen_at.strip() or not isinstance(frozen_by, str) or not frozen_by.strip():
         raise ValueError("frozen_at and frozen_by must be non-empty strings")
     nxt = _transition(state, State.DESIGN_FROZEN, "freeze_design", frozen_by=frozen_by.strip(), frozen_at=frozen_at.strip())

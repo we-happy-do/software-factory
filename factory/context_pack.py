@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 
 from factory.models import IntakeSpec, RepoConfig, RunState
@@ -24,6 +25,105 @@ _DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
 }
 
 _TRUNCATION_SUFFIX = "\n...[truncated]"
+
+REQUIRED_DESIGN_SECTIONS: tuple[str, ...] = (
+    "Intent",
+    "Goals / Non-Goals",
+    "Constraints",
+    "Approaches",
+    "What's Left to the Builder",
+)
+
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_H2_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
+
+
+def _normalize_design_heading(title: str) -> str:
+    cleaned = title.rstrip("#").strip()
+    collapsed = " ".join(cleaned.split())
+    return re.sub(r"\s*/\s*", " / ", collapsed)
+
+
+def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
+    out: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        if in_comment:
+            end = line.find("-->", idx)
+            if end == -1:
+                return "".join(out), True
+            in_comment = False
+            idx = end + 3
+        else:
+            start = line.find("<!--", idx)
+            if start == -1:
+                out.append(line[idx:])
+                break
+            out.append(line[idx:start])
+            in_comment = True
+            idx = start + 4
+    return "".join(out), in_comment
+
+
+def validate_design_doc(text: str) -> None:
+    """Validate that a design document contains all 5 required H2 sections with non-empty bodies."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Design document content must be non-empty before freezing")
+
+    sections: dict[str, list[str]] = {}
+    current_section: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    in_html_comment = False
+
+    for line in text.splitlines():
+        if fence_char is not None:
+            if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                fence_char = None
+                fence_len = 0
+            if current_section is not None:
+                sections[current_section].append(line)
+            continue
+
+        if not in_html_comment:
+            fence_match = _FENCE_OPEN_RE.match(line)
+            if fence_match is not None:
+                token = fence_match.group(1)
+                if not (token[0] == "`" and "`" in line[fence_match.end() :]):
+                    fence_char = token[0]
+                    fence_len = len(token)
+                    if current_section is not None:
+                        sections[current_section].append(line)
+                    continue
+
+        visible, in_html_comment = _strip_html_comments_line(line, in_html_comment)
+        heading_match = _H2_HEADING_RE.match(visible)
+        if heading_match is not None:
+            current_section = _normalize_design_heading(heading_match.group(1))
+            sections.setdefault(current_section, [])
+            continue
+
+        if current_section is not None and visible:
+            sections[current_section].append(visible)
+
+    missing: list[str] = []
+    empty: list[str] = []
+    for required in REQUIRED_DESIGN_SECTIONS:
+        if required not in sections:
+            missing.append(required)
+            continue
+        substantive = "\n".join(sections[required]).strip()
+        if not substantive:
+            empty.append(required)
+
+    if missing or empty:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing required sections: {', '.join(missing)}")
+        if empty:
+            details.append(f"empty required sections: {', '.join(empty)}")
+        raise ValueError(f"Invalid design document ({'; '.join(details)})")
 
 
 def stage_config_key(stage: State, substep: VerifySubstep | None = None) -> str:

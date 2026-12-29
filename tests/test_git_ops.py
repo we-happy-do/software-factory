@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from factory import cmd_runner
+from factory.cmd_runner import clean_subprocess_env, run_logged_command
 from factory.git_ops import (
     GitError,
     RedlineViolation,
@@ -673,6 +675,165 @@ class TestGitOps(unittest.TestCase):
             ok, msg = check_git_credential_for_host("gist.github.com")
             self.assertFalse(ok)
             self.assertIn("timed out", msg)
+
+    def test_clean_subprocess_env_strips_only_software_factory_root(self) -> None:
+        sf_root = Path(cmd_runner.__file__).resolve().parents[1]
+
+        # 1. Only software-factory root -> PYTHONPATH key removed
+        env_only = clean_subprocess_env(base_env={"PATH": "/usr/bin", "PYTHONPATH": str(sf_root)})
+        self.assertNotIn("PYTHONPATH", env_only)
+        self.assertEqual(env_only["PATH"], "/usr/bin")
+
+        # 2. Trailing slash + empty segments + unrelated entries
+        raw_pp = f"{sf_root}/{os.pathsep}/opt/other{os.pathsep}{os.pathsep}/tmp/lib"
+        env_mixed = clean_subprocess_env(base_env={"PYTHONPATH": raw_pp})
+        self.assertEqual(env_mixed["PYTHONPATH"], f"/opt/other{os.pathsep}/tmp/lib")
+
+        # 3. Relative path resolving to software-factory root
+        rel_sf_root = os.path.relpath(sf_root, Path.cwd())
+        env_rel = clean_subprocess_env(
+            base_env={"PYTHONPATH": f"{rel_sf_root}{os.pathsep}/opt/keep"}
+        )
+        self.assertEqual(env_rel["PYTHONPATH"], "/opt/keep")
+
+        # 4. ~-prefixed path resolving to software-factory root
+        with mock.patch.dict(os.environ, {"HOME": str(sf_root.parent)}):
+            env_tilde = clean_subprocess_env(
+                base_env={"PYTHONPATH": f"~/{sf_root.name}{os.pathsep}/opt/keep"}
+            )
+        self.assertEqual(env_tilde["PYTHONPATH"], "/opt/keep")
+
+        # 5. Overrides applied after stripping
+        env_over = clean_subprocess_env(
+            base_env={"PYTHONPATH": str(sf_root)},
+            overrides={"GIT_TERMINAL_PROMPT": "0"},
+        )
+        self.assertNotIn("PYTHONPATH", env_over)
+        self.assertEqual(env_over["GIT_TERMINAL_PROMPT"], "0")
+
+        env_over_pp = clean_subprocess_env(
+            base_env={"PYTHONPATH": str(sf_root)},
+            overrides={"PYTHONPATH": "/explicit/override"},
+        )
+        self.assertEqual(env_over_pp["PYTHONPATH"], "/explicit/override")
+
+        # 6. Overrides containing software-factory root are also stripped
+        env_over_mixed = clean_subprocess_env(
+            base_env={"PATH": "/usr/bin"},
+            overrides={"PYTHONPATH": f"/opt/csr{os.pathsep}{sf_root}"},
+        )
+        self.assertEqual(env_over_mixed["PYTHONPATH"], "/opt/csr")
+
+        env_over_only_sf = clean_subprocess_env(
+            base_env={"PATH": "/usr/bin"},
+            overrides={"PYTHONPATH": str(sf_root)},
+        )
+        self.assertNotIn("PYTHONPATH", env_over_only_sf)
+
+    def test_clean_subprocess_env_resolves_relative_pythonpath_against_cwd(self) -> None:
+        sf_root = Path(cmd_runner.__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as target_tmp:
+            target_dir = Path(target_tmp).resolve()
+            # Even when parent cwd is software-factory root, "." for a target repo cwd must be kept
+            with mock.patch("pathlib.Path.cwd", return_value=sf_root):
+                env_target = clean_subprocess_env(
+                    base_env={"PYTHONPATH": f".{os.pathsep}/opt/other"},
+                    cwd=target_dir,
+                )
+                self.assertEqual(env_target["PYTHONPATH"], f".{os.pathsep}/opt/other")
+
+            # When cwd IS software-factory root, "." resolves to sf_root and is stripped
+            env_sf = clean_subprocess_env(
+                base_env={"PYTHONPATH": f".{os.pathsep}/opt/other"},
+                cwd=sf_root,
+            )
+            self.assertEqual(env_sf["PYTHONPATH"], "/opt/other")
+
+            # End-to-end via run_logged_command from sf_root into target_dir with PYTHONPATH=.
+            log_path = target_dir / "rel-pp.log"
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(sf_root)
+                with mock.patch.dict(os.environ, {"PYTHONPATH": "."}):
+                    res = run_logged_command(
+                        [
+                            "python3",
+                            "-c",
+                            "import os; print(os.environ.get('PYTHONPATH', '<UNSET>'))",
+                        ],
+                        cwd=target_dir,
+                        log_path=log_path,
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(res.returncode, 0, res.tail)
+            self.assertEqual(log_path.read_text(encoding="utf-8").strip(), ".")
+
+    def test_run_logged_command_strips_software_factory_pythonpath(self) -> None:
+        sf_root = Path(cmd_runner.__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            log_path = tmp / "pythonpath.log"
+            with mock.patch.dict(
+                os.environ,
+                {"PYTHONPATH": f"{sf_root}{os.pathsep}/opt/unrelated"},
+            ):
+                res = run_logged_command(
+                    [
+                        "python3",
+                        "-c",
+                        "import os; print(os.environ.get('PYTHONPATH', '<UNSET>'))",
+                    ],
+                    cwd=tmp,
+                    log_path=log_path,
+                )
+            self.assertEqual(res.returncode, 0, res.tail)
+            output = log_path.read_text(encoding="utf-8")
+            self.assertIn("/opt/unrelated", output)
+            self.assertNotIn(str(sf_root), output)
+
+            # When only sf_root is in PYTHONPATH, child sees <UNSET>
+            log_unset = tmp / "pythonpath-unset.log"
+            with mock.patch.dict(os.environ, {"PYTHONPATH": str(sf_root)}):
+                res_unset = run_logged_command(
+                    [
+                        "python3",
+                        "-c",
+                        "import os; print(os.environ.get('PYTHONPATH', '<UNSET>'))",
+                    ],
+                    cwd=tmp,
+                    log_path=log_unset,
+                )
+            self.assertEqual(res_unset.returncode, 0, res_unset.tail)
+            self.assertEqual(log_unset.read_text(encoding="utf-8").strip(), "<UNSET>")
+
+    def test_git_ops_subprocess_helpers_use_clean_env(self) -> None:
+        sf_root = Path(cmd_runner.__file__).resolve().parents[1]
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PYTHONPATH": f"{sf_root}{os.pathsep}/opt/keep"},
+            ),
+            mock.patch(
+                "factory.git_ops.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=["git"],
+                    returncode=0,
+                    stdout=b"protocol=https\nhost=github.com\nusername=bot\npassword=tok\n",
+                    stderr=b"",
+                ),
+            ) as mock_run,
+        ):
+            _run_git_bytes(None, ["status"])
+            env_git = mock_run.call_args.kwargs["env"]
+            self.assertEqual(env_git["PYTHONPATH"], "/opt/keep")
+            self.assertEqual(env_git["GIT_TERMINAL_PROMPT"], "0")
+
+            ok, msg = check_git_credential_for_host("github.com")
+            self.assertTrue(ok, msg)
+            env_cred = mock_run.call_args.kwargs["env"]
+            self.assertEqual(env_cred["PYTHONPATH"], "/opt/keep")
+            self.assertEqual(env_cred["GIT_TERMINAL_PROMPT"], "0")
 
 
 if __name__ == "__main__":

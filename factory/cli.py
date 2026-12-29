@@ -296,12 +296,13 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
             raise InvalidTransitionError(state.state, State.DESIGN_FROZEN, "freeze requires DESIGNING")
         design_dest = store.run_dir / "design.md"
         src = _resolve_design_source(args, {"spec_path": "" if design_dest.is_file() else intake.design.spec_path})
-        if src is not None:
-            _copy_if_distinct(src, design_dest)
-        if not design_dest.is_file() or not (design_text := design_dest.read_text(encoding="utf-8")).strip():
-            raise _CliError("DESIGN_EMPTY_OR_MISSING", f"Design file missing or empty: {design_dest}")
+        read_path = src if src is not None else design_dest
+        if not read_path.is_file() or not (design_text := read_path.read_text(encoding="utf-8")).strip():
+            raise _CliError("DESIGN_EMPTY_OR_MISSING", f"Design file missing or empty: {read_path}")
         now = _utc_now_iso()
         next_state = machine.freeze_design(state, intake, frozen_at=now, frozen_by=args.frozen_by, design_text=design_text)
+        if src is not None:
+            _copy_if_distinct(src, design_dest)
         intake.design = models.DesignRef(str(design_dest), True, args.frozen_by, now)
         store.save_intake(intake)
         store.save_state(next_state)
@@ -409,7 +410,7 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         checks.append({"name": "git", "ok": gp.returncode == 0, "detail": (gp.stdout or gp.stderr).strip() or f"rc={gp.returncode}"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         checks.append({"name": "git", "ok": False, "detail": str(exc)})
-    any_ui_evidence, csr_homes, runner_type = False, [], "paseo"
+    any_ui_evidence, csr_homes, runner_type, repo_configs = False, [], "paseo", []
     try:
         user_cfg = _resolve_config_path(args.config) if args.config else repo_registry.DEFAULT_USER_CONFIG_PATH
         ex_raw = json.loads(repo_registry.DEFAULT_EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
@@ -421,6 +422,7 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             raise repo_registry.ConfigError("No repositories configured in config")
         for name in repo_names:
             rcfg = repo_registry.load_repo_config(name, user_config_path=user_cfg)
+            repo_configs.append(rcfg)
             any_ui_evidence = any_ui_evidence or bool(rcfg.ui_evidence is not None and rcfg.commands.get("ui_evidence"))
             runner_type = rcfg.runner.type or runner_type
             ch = Path(rcfg.csr_home).expanduser().resolve()
@@ -429,10 +431,15 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         checks.append({"name": "config", "ok": True, "detail": f"Validated {len(repo_names)} repo configs"})
     except (_CliError, repo_registry.ConfigError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
-    for name, fn, kwargs in (("gh_auth", lambda: getattr(create_scm_adapter("github"), "check_auth_health", None), {"require_gist_push": any_ui_evidence}), ("paseo_daemon", lambda: getattr(create_runner(runner_type), "check_daemon_health", None), {})):
+    config_ok, runner = bool(checks[-1]["ok"]), None
+    for name, attr, pargs, kw in (("gh_auth", "check_auth_health", (), {"require_gist_push": any_ui_evidence}), ("paseo_daemon", "check_daemon_health", (), {}), ("paseo_config", "check_runner_configs", (repo_configs,), {})):
+        if name == "paseo_config" and not (config_ok and checks[-1]["ok"]):
+            checks.append({"name": name, "ok": False, "detail": "Skipped: config or paseo_daemon unhealthy"})
+            continue
         try:
-            probe = fn()
-            ok, detail = probe(**kwargs) if callable(probe) else (False, f"Adapter lacks health check for {name}")
+            target = create_scm_adapter("github") if name == "gh_auth" else (runner := create_runner(runner_type)) if name == "paseo_daemon" else runner
+            probe = getattr(target, attr, None)
+            ok, detail = probe(*pargs, **kw) if callable(probe) else (False, f"Adapter lacks health check for {name}")
         except (SCMError, RunnerError) as exc:
             ok, detail = False, str(exc)
         checks.append({"name": name, "ok": ok, "detail": detail})
