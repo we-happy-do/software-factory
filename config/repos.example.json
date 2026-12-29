@@ -69,7 +69,6 @@
         "verify": ["bash", "-lc", "fnm exec --using=24 -- npm run verify"],
         "wiki_index_check": ["bash", "-lc", "fnm exec --using=24 -- npm run wiki:index -- --check"],
         "pr_docs_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-docs"],
-        "pr_commits_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-commits"],
         "ui_evidence": ["bash", "-lc", "fnm exec --using=24 -- npm run verify:evidence -- --screenshots-only"]
       },
       "ui_evidence": {
@@ -90,7 +89,6 @@
         "verify": ["node", "scripts/verify.mjs"],
         "wiki_index_check": ["node", "scripts/wiki-index.mjs", "--check"],
         "pr_docs_check": ["node", "scripts/check-pr-docs.mjs"],
-        "pr_commits_check": ["node", "scripts/check-pr-commits.mjs"],
         "ui_evidence": null
       },
       "ui_evidence": null
@@ -104,7 +102,6 @@
         "verify": ["python3", "scripts/verify.py"],
         "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
         "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
-        "pr_commits_check": ["python3", "scripts/check_pr_commits.py"],
         "ui_evidence": null
       },
       "ui_evidence": null
@@ -118,7 +115,6 @@
         "verify": ["python3", "scripts/verify.py"],
         "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
         "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
-        "pr_commits_check": ["python3", "scripts/check_pr_commits.py"],
         "ui_evidence": null
       },
       "ui_evidence": null

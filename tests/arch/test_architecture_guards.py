@@ -678,12 +678,12 @@ class TestArchitectureGuards(unittest.TestCase):
                     f"[ARCH-008] repos.{repo_name}.command_env_template_files 禁止声明敏感文件 `{tpl}`。",
                 )
 
-        # Pin WinWin ruling: pr_commits_check enabled, ui_evidence stays null (private repo)
-        self.assertEqual(
-            repos["winwin"]["commands"]["pr_commits_check"],
-            ["node", "scripts/check-pr-commits.mjs"],
-            "[ARCH-008] winwin.commands.pr_commits_check 须指向 scripts/check-pr-commits.mjs。",
-        )
+        for repo_name, entry in repos.items():
+            self.assertNotIn(
+                "pr_commits_check",
+                entry["commands"],
+                f"[ARCH-008] repos.{repo_name}.commands 不得包含已废弃的 `pr_commits_check`。",
+            )
         self.assertIsNone(
             repos["winwin"]["ui_evidence"],
             "[ARCH-008] 私有仓 winwin.ui_evidence 默认须保持 null。",

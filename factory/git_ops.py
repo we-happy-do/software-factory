@@ -1,4 +1,4 @@
-"""L1 Git operations: worktree lifecycle, single-commit squash, rebase, redlines, and Gist push."""
+"""L1 Git operations: worktree lifecycle, append-only commits, rebase, redlines, and Gist push."""
 
 from __future__ import annotations
 
@@ -322,8 +322,8 @@ def working_tree_fingerprint(worktree: Path) -> str:
     return h.hexdigest()
 
 
-def soft_reset_single_commit(worktree: Path, base_branch: str, commit_message: str) -> str:
-    """Collapse all branch commits and working-tree changes into one logical commit."""
+def commit_changes(worktree: Path, base_branch: str, commit_message: str) -> str:
+    """Stage working-tree changes and append a commit if staged changes exist relative to base."""
     wt, msg = Path(worktree), commit_message.strip()
     if not msg:
         raise GitError("commit_message must be non-empty")
@@ -331,8 +331,8 @@ def soft_reset_single_commit(worktree: Path, base_branch: str, commit_message: s
     merge_base = _merge_base(wt, base_branch)
     if _run_git_text(wt, ["write-tree"]) == _run_git_text(wt, ["rev-parse", f"{merge_base}^{{tree}}"]):
         raise GitError("No changes relative to base branch to commit")
-    _run_git_bytes(wt, ["reset", "--soft", merge_base])
-    _run_git_bytes(wt, ["commit", "-m", msg])
+    if _run_git_bytes(wt, ["diff", "--cached", "--quiet"], check=False).returncode != 0:
+        _run_git_bytes(wt, ["commit", "-m", msg])
     return current_head_sha(wt)
 
 
@@ -419,6 +419,14 @@ def scan_redlines(
         if _matches_ratchet_path(rel, ratchet_paths):
             ratchet_hits.add(rel)
         if _is_forbidden_path(rel, forbidden_globs):
+            forbidden_hits.add(rel)
+
+    hist_out = _run_git_bytes(
+        wt, ["log", "--format=", "--name-only", "--diff-filter=d", "-z", "-m", f"{merge_base}..HEAD"]
+    ).stdout
+    for tok in hist_out.split(b"\0"):
+        rel = _normalize_rel_path(tok.decode("utf-8", errors="surrogateescape").lstrip("\n"))
+        if rel and _is_forbidden_path(rel, forbidden_globs):
             forbidden_hits.add(rel)
 
     violations: list[RedlineViolation] = []

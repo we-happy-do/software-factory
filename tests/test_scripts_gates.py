@@ -19,7 +19,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check as check_script  # noqa: E402
-import check_pr_commits  # noqa: E402
 import check_pr_docs  # noqa: E402
 import install_hooks  # noqa: E402
 import verify as verify_script  # noqa: E402
@@ -173,38 +172,6 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
         self.assertFalse(rfc_with_code.ok)
 
 
-class TestPrCommitsHygiene(unittest.TestCase):
-    def test_clean_independent_commits_pass(self) -> None:
-        commits = [
-            check_pr_commits.PrCommit("a" * 40, "feat(factory): add git ops", 1, ("factory/git_ops.py",)),
-            check_pr_commits.PrCommit("b" * 40, "docs(wiki): add wiki pages", 1, ("docs/wiki/a.md",)),
-        ]
-        res = check_pr_commits.analyze_pr_commits(commits)
-        self.assertTrue(res.ok, res.violations)
-
-    def test_detects_process_merge_self_fix_and_overflow(self) -> None:
-        commits = [
-            check_pr_commits.PrCommit("1" * 40, "wip: draft", 1, ("factory/a.py",)),
-            check_pr_commits.PrCommit("2" * 40, "Merge branch 'main'", 2, ("factory/b.py",)),
-            check_pr_commits.PrCommit("3" * 40, "fix(factory): patch typo", 1, ("factory/a.py",)),
-            check_pr_commits.PrCommit("4" * 40, "feat(factory): tweak a", 1, ("factory/a.py",)),
-            check_pr_commits.PrCommit("5" * 40, "feat(factory): tweak c", 1, ("factory/c.py",)),
-            check_pr_commits.PrCommit("6" * 40, "chore(ci): update", 1, (".github/workflows/ci.yml",)),
-        ]
-        res = check_pr_commits.analyze_pr_commits(commits)
-        self.assertFalse(res.ok)
-        codes = {v.code for v in res.violations}
-        self.assertTrue(
-            {
-                "process_prefix",
-                "merge_commit",
-                "self_fix_commit",
-                "non_independent_commits",
-                "too_many_commits",
-            }.issubset(codes)
-        )
-
-
 class TestVerifyStampHooksAndCi(unittest.TestCase):
     def test_check_and_verify_cli_parsers(self) -> None:
         check_args = check_script.build_parser().parse_args(["--guards-only", "--skip-ruff"])
@@ -286,10 +253,10 @@ class TestVerifyStampHooksAndCi(unittest.TestCase):
             "install_hooks.py",
             "wiki_index.py",
             "check_pr_docs.py",
-            "check_pr_commits.py",
         }
         actual_scripts = {p.name for p in SCRIPTS_DIR.glob("*.py")}
         self.assertTrue(expected_scripts.issubset(actual_scripts), actual_scripts)
+        self.assertNotIn("check_pr_commits.py", actual_scripts)
 
         for py_file in sorted(SCRIPTS_DIR.glob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
@@ -314,13 +281,72 @@ class TestVerifyStampHooksAndCi(unittest.TestCase):
         self.assertNotIn("ubuntu-latest", ci_text)
         self.assertIn("pip install --disable-pip-version-check ruff", ci_text)
         self.assertIn("include-hidden-files: true", ci_text)
-        self.assertIn("github.event.pull_request.head.sha", ci_text)
+        self.assertNotRegex(
+            ci_text,
+            r"pull_request:\s+types:\s+(?:\s*-\s*\S+\s*)*?-\s*edited\b",
+        )
+        self.assertNotIn("pr-title:", ci_text)
+        self.assertNotIn("pr-commits:", ci_text)
+        self.assertNotIn("check_pr_commits.py", ci_text)
         runs_on = re.findall(r"runs-on:\s*(\S+)", ci_text)
         timeouts = re.findall(r"timeout-minutes:\s*(\d+)", ci_text)
-        self.assertEqual(len(runs_on), 5)
+        self.assertEqual(len(runs_on), 4)
         self.assertTrue(all(r == "ubuntu-24.04" for r in runs_on), runs_on)
-        self.assertEqual(len(timeouts), 5)
+        self.assertEqual(len(timeouts), 4)
         self.assertTrue(all(int(t) <= 3 for t in timeouts), timeouts)
+
+        pr_title_path = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"
+        self.assertTrue(pr_title_path.is_file(), f"Missing {pr_title_path}")
+        pr_title_text = pr_title_path.read_text(encoding="utf-8")
+        self.assertNotIn("ubuntu-latest", pr_title_text)
+        self.assertRegex(
+            pr_title_text,
+            r"pull_request:\s+types:\s+(?:\s*-\s*\S+\s*)*?-\s*edited\b",
+        )
+        self.assertIn("pr-title:", pr_title_text)
+        self.assertIn("PR_TITLE: ${{ github.event.pull_request.title }}", pr_title_text)
+        pr_runs_on = re.findall(r"runs-on:\s*(\S+)", pr_title_text)
+        pr_timeouts = re.findall(r"timeout-minutes:\s*(\d+)", pr_title_text)
+        self.assertEqual(pr_runs_on, ["ubuntu-24.04"])
+        self.assertEqual(len(pr_timeouts), 1)
+        self.assertLessEqual(int(pr_timeouts[0]), 3)
+
+    def test_pre_push_hook_omits_pr_commits_guard_and_keeps_docs_and_stamp(self) -> None:
+        hook_text = (SCRIPTS_DIR / "git-hooks" / "pre-push").read_text(encoding="utf-8")
+        self.assertIn("check_pr_docs.py", hook_text)
+        self.assertIn("check_verify_stamp", hook_text)
+        self.assertNotIn("check_pr_commits.py", hook_text)
+        self.assertNotIn("SKIP_COMMIT_GUARD", hook_text)
+
+    def test_ci_pr_title_regex_contract(self) -> None:
+        pr_title_text = (REPO_ROOT / ".github" / "workflows" / "pr-title.yml").read_text(encoding="utf-8")
+        match = re.search(r'pattern = re\.compile\(r"([^"]+)"\)', pr_title_text)
+        self.assertIsNotNone(match, "Expected pr-title regex pattern in pr-title.yml")
+        assert match is not None
+        expected_regex = (
+            r"^(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)"
+            r"(\([a-z0-9._/-]+\))?!?: .+$"
+        )
+        self.assertEqual(match.group(1), expected_regex)
+        pattern = re.compile(match.group(1))
+
+        valid_titles = (
+            "feat(workflow): replace squash",
+            "fix!: drop old gate",
+            'chore(ci/pr): handle $(id) & "quotes"',
+        )
+        for title in valid_titles:
+            self.assertIsNotNone(pattern.match(title), f"Expected valid PR title: {title!r}")
+
+        invalid_titles = (
+            "wip: draft",
+            "Update README",
+            "feat(Upper): bad scope",
+            "feat: ",
+            "feat:",
+        )
+        for title in invalid_titles:
+            self.assertIsNone(pattern.match(title), f"Expected invalid PR title: {title!r}")
 
 
 class TestArchGuardsAdversarial(unittest.TestCase):

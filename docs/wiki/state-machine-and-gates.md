@@ -14,16 +14,16 @@ summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGR
 - **2 个可恢复挂起态**：`WAITING_HUMAN`（等待人工确认分诊或澄清需求）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
 - **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
 
-## 2. `VERIFYING` 四子步、单逻辑提交与 `REVERIFYING` 路由
+## 2. `VERIFYING` 四子步、确定性追加提交与 `REVERIFYING` 路由
 
-为同时满足单逻辑提交卫生、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
+为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
 
 1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
-2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再执行 `git reset --soft <merge_base>` 压缩为单条约定式提交，最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交），最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
 3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
-4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check`、`pr_commits_check` 与红线复扫，全部通过进入 `PR_OPENING`。
+4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
-进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（单提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → `git push --force-with-lease` → 可选 `core.cli resolve-comments` → `REVIEWING`）。其失败路径由 `ReverifyOrigin` 精确分流：
+进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 可选 `core.cli resolve-comments` → `REVIEWING`）。其失败路径由 `ReverifyOrigin` 精确分流：
 
 - `RESOLVING` 触发的本地验证失败 → 转入 `LOCAL_FIXING`（携带失败日志尾部，走 `systematic-debugging` 本地修完再回 `REVERIFYING`，避免重入 CSR 分诊）；
 - `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；
@@ -53,7 +53,7 @@ summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGR
 1. **工作区与 HEAD 一致**：worktree `git status --porcelain` 为空，且本地 `HEAD` 与 PR `head_sha` 及运行状态一致。
 2. **CSR 审查有效且未过期**：`last_review_merge_allowed == True` 且 `last_review_head_sha == HEAD`。
 3. **本地验收与印章匹配**：`last_verified_head_sha` / `last_verified_tree_sha` 与当前 `HEAD` / `HEAD^{tree}` 一致；目标仓存在 `verify-pass-tree` 印章文件时必须校验通过。
-4. **文档与 Commit 门禁全绿**：`wiki_index_check`、`pr_docs_check` 与已启用的 `pr_commits_check` 全部返回 0。
+4. **文档门禁全绿**：`wiki_index_check` 与 `pr_docs_check` 全部返回 0。
 5. **红线与棘轮扫描通过**：`base_branch..HEAD`（含重命名追踪）未触碰 `forbidden_path_globs`，且未在无当前单次指纹豁免下修改 `ratchet_paths`。
 6. **远端 PR 与 CI 就绪**：PR 状态为 `OPEN`、非 draft、无合并冲突，且全部 required status checks 为 `SUCCESS`。若无冲突但处于 `BEHIND` 且未超 `rebase_rounds`，内核自动执行 `git fetch` + `git rebase` 进入 `REVERIFYING(MERGING_REBASE)`；若 rebase 冲突则立即 `git rebase --abort` 并熔断 `MERGE_CONFLICT`。
 

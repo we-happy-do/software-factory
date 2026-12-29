@@ -99,7 +99,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 - **`WAITING_HUMAN`**（如确认 CSR 分诊表或澄清需求歧义）：使用 `--decision-file` 或 `--note` 原位恢复（不扣减 `review_rounds`）。
 - **`ESCALATED`（预算耗尽）**：使用 `--extra-rounds` 追加对应阶段的额外轮次。
 - **`ESCALATED`（棘轮基线拦截）**：**仅在用户明确批准本次棘轮变更后**，使用 `--allow-ratchet-once` 授予当前变更指纹的单次豁免。
-- **线下已人工修复 worktree**：使用 `--reverify` 直接跳入 `REVERIFYING` 重新执行单逻辑提交、全量 `verify` 印章、门禁与推送。
+- **线下已人工修复 worktree**：使用 `--reverify` 直接跳入 `REVERIFYING` 重新执行追加提交、全量 `verify` 印章、门禁与推送。
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \

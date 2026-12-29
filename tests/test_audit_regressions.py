@@ -19,7 +19,12 @@ from factory import cli, context_pack, git_ops, machine
 from factory.cmd_runner import _parse_env_template_text, run_logged_command
 from factory.csr_bridge import CSRVerificationError, evaluate_csr_review, parse_csr_resolve_result
 from factory.engine import FactoryEngine
-from factory.engine_stages import _matches_glob
+from factory.engine_stages import (
+    StageContext,
+    _matches_glob,
+    _run_gates_and_redlines,
+    handle_reverifying,
+)
 from factory.models import (
     ActiveAgentRef,
     AgentLaunchSpec,
@@ -41,7 +46,7 @@ from factory.models import (
 from factory.runner.base import RunnerError
 from factory.scm.base import SCMError
 from factory.scm.github import GitHubAdapter
-from factory.states import State, VerifySubstep
+from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore, ensure_factory_excluded
 from scripts import check as check_script
 
@@ -91,7 +96,7 @@ def _make_repo_cfg(repo_root: Path, **kwargs: Any) -> RepoConfig:
         "name": "demo",
         "root": str(repo_root),
         "base_branch": "main",
-        "commands": {"check": None, "verify": None, "wiki_index_check": None, "pr_docs_check": None, "pr_commits_check": None},
+        "commands": {"check": None, "verify": None, "wiki_index_check": None, "pr_docs_check": None},
         "runner": RunnerConfig(stage_timeout_sec=30),
         "budgets": BudgetsConfig(ci_poll_interval_sec=0, ci_timeout_sec=10),
         "desktop_notify": False,
@@ -823,6 +828,88 @@ class TestAuditRegressions(unittest.TestCase):
                 rc_compile = check_script._check_py_compile(root)
             self.assertEqual(rc_compile, 1)
             self.assertFalse((root / "factory" / "__pycache__").exists())
+
+    def test_reverify_push_policy_and_legacy_pr_commits_check_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "factory/reverify-policy")
+            (repo / "README.md").write_text("# Demo\nchange\n", encoding="utf-8")
+            _run_git(repo, "add", "-A")
+            _run_git(repo, "commit", "-m", "feat(demo): initial change")
+
+            intake = _make_intake(repo, run_id="run-reverify-policy")
+            store = RunStore(repo / ".factory" / "runs" / intake.run_id)
+            store.ensure_layout()
+            cfg = _make_repo_cfg(
+                repo,
+                commands={
+                    "check": None,
+                    "verify": None,
+                    "wiki_index_check": None,
+                    "pr_docs_check": None,
+                    "pr_commits_check": ["false"],
+                },
+            )
+            ctx = StageContext(
+                store=store,
+                repo_cfg=cfg,
+                intake=intake,
+                runner=_FakeRunner(lambda *_a: AgentStatus("a", "idle")),
+                scm=_FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", git_ops.current_head_sha(repo))),
+                sleep_fn=lambda _: None,
+                clock_fn=lambda: 0.0,
+                sync_skills_script=None,
+                dispatch_agent=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected agent dispatch")),
+                save_state=store.save_state,
+            )
+
+            # 1) Legacy pr_commits_check is ignored by _run_gates_and_redlines and context_pack.render_stage_brief
+            base_state = RunState(
+                run_id=intake.run_id,
+                repo_name="demo",
+                state=State.REVERIFYING,
+                base_branch="main",
+                worktree_path=str(repo),
+                branch="factory/reverify-policy",
+                commit_message="feat(demo): initial change",
+            )
+            ok, err, logs, esc_code = _run_gates_and_redlines(ctx, repo, "main", base_state, "legacy-gate")
+            self.assertTrue(ok, err)
+            self.assertEqual(err, "")
+            self.assertEqual(logs, [])
+            self.assertIsNone(esc_code)
+
+            brief = context_pack.render_stage_brief(
+                stage=State.VERIFYING,
+                substep=VerifySubstep.AUDIT_AND_WIKI,
+                intake=intake,
+                state=base_state,
+                repo_cfg=cfg,
+                result_path="/tmp/res.json",
+            )
+            self.assertNotIn("pr_commits_check", brief)
+
+            # 2) handle_reverifying force-pushes ONLY for MERGING_REBASE
+            cases = [
+                (ReverifyOrigin.RESOLVING, False),
+                (ReverifyOrigin.CI_FIXING, False),
+                (ReverifyOrigin.MERGING_REBASE, True),
+            ]
+            for origin, expected_force in cases:
+                st = RunState(
+                    run_id=intake.run_id,
+                    repo_name="demo",
+                    state=State.REVERIFYING,
+                    reverify_origin=origin,
+                    base_branch="main",
+                    worktree_path=str(repo),
+                    branch="factory/reverify-policy",
+                    commit_message="feat(demo): initial change",
+                )
+                with mock.patch("factory.engine_stages.git_ops.push_branch") as mock_push:
+                    out = handle_reverifying(ctx, st)
+                self.assertEqual(out.state, State.REVIEWING, f"origin={origin}")
+                mock_push.assert_called_once_with(repo, "factory/reverify-policy", force_with_lease=expected_force)
 
 
 if __name__ == "__main__":

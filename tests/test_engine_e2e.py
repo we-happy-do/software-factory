@@ -10,7 +10,9 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from factory import git_ops
 from factory.engine import FactoryEngine
 from factory.git_ops import current_head_sha, current_head_tree
 from factory.machine import apply_resume
@@ -368,18 +370,6 @@ print(f"verify passed and stamped {tree}")
         "#!/usr/bin/env python3\nprint('pr docs ok')\n",
     )
     _write_exec(
-        target_repo / "scripts" / "pr_commits_check.py",
-        """#!/usr/bin/env python3
-import subprocess, sys
-base = subprocess.check_output(["git", "merge-base", "origin/main", "HEAD"], text=True).strip()
-count = int(subprocess.check_output(["git", "rev-list", "--count", f"{base}..HEAD"], text=True).strip())
-if count != 1:
-    print(f"expected single logical commit, found {count}", file=sys.stderr)
-    sys.exit(1)
-print("single commit ok")
-""",
-    )
-    _write_exec(
         target_repo / "scripts" / "ui_evidence.py",
         f"""#!/usr/bin/env python3
 from pathlib import Path
@@ -427,7 +417,6 @@ def _make_repo_cfg(target_repo: Path, csr_home: Path, *, ui: bool = True) -> Rep
             "verify": ["python3", "scripts/verify.py"],
             "wiki_index_check": ["python3", "scripts/wiki_check.py"],
             "pr_docs_check": ["python3", "scripts/pr_docs_check.py"],
-            "pr_commits_check": ["python3", "scripts/pr_commits_check.py"],
             "ui_evidence": ["python3", "scripts/ui_evidence.py"] if ui else None,
         },
         ui_evidence=UIEvidenceConfig(
@@ -607,7 +596,17 @@ class TestFactoryEngineE2E(unittest.TestCase):
             sleeps: list[float] = []
             engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=sleeps.append)
 
-            final_state = engine.run_until_pause()
+            real_push_branch = git_ops.push_branch
+            push_force_flags: list[bool] = []
+
+            def _spy_push_branch(
+                wt_path: Path, branch: str, *, force_with_lease: bool = False
+            ) -> None:
+                push_force_flags.append(force_with_lease)
+                real_push_branch(wt_path, branch, force_with_lease=force_with_lease)
+
+            with mock.patch("factory.engine_stages.git_ops.push_branch", side_effect=_spy_push_branch):
+                final_state = engine.run_until_pause()
 
             self.assertEqual(final_state.state, State.MERGED)
             self.assertEqual(final_state.budgets.review_rounds, 1)
@@ -623,12 +622,13 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIsNone(scm.gist_uploads[0][0])
             self.assertEqual(scm.gist_uploads[1][0], final_state.ui_evidence_gist_id)
             self.assertEqual(scm.gist_uploads[2][0], final_state.ui_evidence_gist_id)
-            # Single commit relative to main (via merged head_sha) and remote/local branch deleted
+            # Append-only commits relative to main (implement + resolve; rebase reverify adds 0)
+            self.assertEqual(push_force_flags, [False, False, True])
             self.assertEqual(len(scm.merged_calls), 1)
             self.assertEqual(scm.merged_calls[0][3], final_state.head_sha)
             base = _git(target_repo, "merge-base", "refs/remotes/origin/main", final_state.head_sha)
             commit_count = int(_git(target_repo, "rev-list", "--count", f"{base}..{final_state.head_sha}"))
-            self.assertEqual(commit_count, 1)
+            self.assertEqual(commit_count, 2)
             self.assertEqual(_git(origin_bare, "branch", "--list", final_state.branch), "")
             self.assertEqual(_git(target_repo, "branch", "--list", final_state.branch), "")
             # Post-push CSR resolve-comments invoked
