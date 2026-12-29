@@ -488,6 +488,107 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(cfg.runner.default_thinking, "medium")
             self.assertEqual(cfg.runner.stage_overrides["planning"], {"thinking": "high"})
 
+    def test_csr_auto_resolve_three_layer_merge_and_rejects_non_bool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nonexistent = tmp_path / "nonexistent-repos.json"
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                default_cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertIs(default_cfg.csr_auto_resolve, True)
+
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"csr": {"auto_resolve": False}},
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            layer2_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertIs(layer2_cfg.csr_auto_resolve, False)
+
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+            repo_override_path.write_text(
+                json.dumps({"csr": {"auto_resolve": True}}),
+                encoding="utf-8",
+            )
+            layer3_true_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertIs(layer3_true_cfg.csr_auto_resolve, True)
+
+            # Layer 3 false overrides Layer 1 true (without Layer 2 override)
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repo_override_path.write_text(
+                json.dumps({"csr": {"auto_resolve": False}}),
+                encoding="utf-8",
+            )
+            layer3_false_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertIs(layer3_false_cfg.csr_auto_resolve, False)
+
+            # Reject non-bool values in Layer 3 and Layer 2
+            for bad in ("false", 0, 1, None):
+                with self.subTest(layer=3, bad=bad):
+                    repo_override_path.write_text(
+                        json.dumps({"csr": {"auto_resolve": bad}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+            repo_override_path.unlink()
+            for bad in ("false", 0, 1, None):
+                with self.subTest(layer=2, bad=bad):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"csr": {"auto_resolve": bad}},
+                                "repos": {"demo": {"root": str(target_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
 
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:

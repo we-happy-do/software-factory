@@ -11,7 +11,7 @@ summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGR
 所有合法状态与出边硬编码在 `factory/states.py`（L0）的 `State` 枚举与 `ALLOWED_TRANSITIONS` 中，任意非法转移都会被 `assert_transition` 以 `InvalidTransitionError` 拦截：
 
 - **15 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` → `WORKSPACE_READY` → `PLANNING` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
-- **2 个可恢复挂起态**：`WAITING_HUMAN`（等待人工确认分诊或澄清需求）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
+- **2 个可恢复挂起态**：`WAITING_HUMAN`（用于需求澄清、半自动分诊确认（`csr.auto_resolve: false`），或 `csr.auto_resolve: true` 时 `RESOLVING` 触发 `P0` 误报争议/无法自消的需求歧义安全阀）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
 - **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
 - **设计冻结结构门禁（`DESIGNING` → `DESIGN_FROZEN`）**：`factory/machine.py` 的 `freeze_design` 在冻结前调用 L2 `context_pack.validate_design_doc`，强制校验 `design.md` 包含全部 5 个必选二级章节（`## Intent`、`## Goals / Non-Goals`、`## Constraints`、`## Approaches`、`## What's Left to the Builder`），忽略围栏代码块内的伪标题且正文不可仅为空白或 HTML 注释，不合规即拒绝冻结。
 

@@ -133,6 +133,8 @@ def _normalize_repo_layer(layer: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(csr, Mapping):
         if "home" in csr and "csr_home" not in out:
             out["csr_home"] = csr["home"]
+        if "auto_resolve" in csr and "csr_auto_resolve" not in out:
+            out["csr_auto_resolve"] = csr["auto_resolve"]
         if "max_review_rounds" in csr:
             budgets = out.get("budgets")
             if not isinstance(budgets, dict):

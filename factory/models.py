@@ -168,6 +168,7 @@ class IntakeOverrides(SerializableModel):
     provider: str | None = None
     csr_review_skill: str | None = None
     csr_resolve_skill: str | None = None
+    csr_auto_resolve: bool | None = None
     merge_method: str | None = None
 
 
@@ -206,6 +207,14 @@ class IntakeSpec(SerializableModel):
             and self.overrides.merge_method not in VALID_MERGE_METHODS
         ):
             raise ValueError(f"Unsupported merge_method: {self.overrides.merge_method!r}")
+        if (
+            self.overrides.csr_auto_resolve is not None
+            and not isinstance(self.overrides.csr_auto_resolve, bool)
+        ):
+            raise ValueError(
+                "IntakeSpec.overrides.csr_auto_resolve must be a bool or None, "
+                f"got {self.overrides.csr_auto_resolve!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IntakeSpec:
@@ -299,6 +308,7 @@ class RepoConfig(SerializableModel):
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     stage_skills: dict[str, list[str]] = field(default_factory=dict)
     csr_home: str = "~/code/code-swarm-review"
+    csr_auto_resolve: bool = True
     budgets: BudgetsConfig = field(default_factory=BudgetsConfig)
     ratchet_paths: list[str] = field(default_factory=lambda: ["tests/arch/ratchet-baseline.json"])
     forbidden_path_globs: list[str] = field(

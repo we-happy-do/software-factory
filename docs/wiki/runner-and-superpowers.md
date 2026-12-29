@@ -30,10 +30,10 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 | `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`；禁擅改棘轮与提交 |
 | `verifying_visual` | `verification-before-completion` | 只读巡检 `1280x800` / `1920x1080` PNG 截图布局与交互态；禁改代码，缺陷写 `status: "failed"` |
 | `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
-| `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 服从所配 CSR Skill 分诊边界；需人工确认写 `status: "needs_human"`，自主或获批模式仅改工作区并可填 `csr_post_push_resolve` |
+| `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
 
-**CSR 策略完全解耦**：`factory/csr_bridge.py`（L2）只对 `preflight.json` 与 `final.json` 执行严格 fail-closed 校验（核对 `head_sha`、`score_result.merge_allowed` 与 `open_blocking_fps`）并解析 `RESOLVING` 结果状态（`resolved` / `dismissed_only` / `needs_human` / `no_actionable_changes`）；`IntakeSpec.overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill` 与 `merge_method`。
+**CSR 策略完全解耦**：`factory/csr_bridge.py`（L2）只对 `preflight.json` 与 `final.json` 执行严格 fail-closed 校验（核对 `head_sha`、`score_result.merge_allowed` 与 `open_blocking_fps`）并解析 `RESOLVING` 结果状态（`resolved` / `dismissed_only` / `needs_human` / `no_actionable_changes`）；`IntakeSpec.overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
 
 ## 3. `GitHubAdapter` 与 `gist_git` 二进制证据上传
 
@@ -45,8 +45,8 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 ## 4. 外循环输入契约、三层配置合并与工作区引导
 
-- **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill` 与 `merge_method`。
-- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。默认配置中 `default_thinking` 为 `"medium"`，而 `stage_overrides.planning` 默认覆盖为 `{"thinking": "high"}`。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`mode`/`thinking` 与正整数 `timeout_sec`，拒绝 `bool` 与空白串）及 `stage_timeout_sec`，非法配置立即以 `ConfigError` 拦截。
+- **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
+- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。默认配置中 `default_thinking` 为 `"medium"`、`stage_overrides.planning` 默认覆盖为 `{"thinking": "high"}`，且 `defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`mode`/`thinking` 与正整数 `timeout_sec`，拒绝 `bool` 与空白串）及 `stage_timeout_sec`，非法配置立即以 `ConfigError` 拦截。
 - **安全引导、外部工作区边界与零污染**：
   - `WORKSPACE_READY` 默认在 `<target_repo>/.worktrees/factory-<run-id>` 建隔离 worktree，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）；若 `init` 显式传 `--use-existing-worktree <path>`（干净非默认分支）则复用并在合入或中止后保留该外部目录，仅自动清理工厂自建临时 worktree。
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。

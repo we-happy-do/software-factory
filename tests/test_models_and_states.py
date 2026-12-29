@@ -505,6 +505,50 @@ class TestModelsAndProtocols(unittest.TestCase):
             with self.subTest(case=label), self.assertRaises(ValueError):
                 RunnerConfig.from_dict({"stage_overrides": overrides})
 
+    def test_csr_auto_resolve_model_defaults_roundtrip_and_validation(self) -> None:
+        self.assertIs(RepoConfig(name="demo", root="/tmp/demo").csr_auto_resolve, True)
+        self.assertIs(
+            RepoConfig.from_dict({"name": "demo", "root": "/tmp/demo"}).csr_auto_resolve,
+            True,
+        )
+
+        repo_false = RepoConfig(name="demo", root="/tmp/demo", csr_auto_resolve=False)
+        restored_repo = RepoConfig.from_dict(json.loads(json.dumps(repo_false.to_dict())))
+        self.assertIs(restored_repo.csr_auto_resolve, False)
+
+        for bad in ("true", "false", 1, 0, None):
+            with self.subTest(repo_bad=bad), self.assertRaises(ValueError):
+                RepoConfig.from_dict({"name": "demo", "root": "/tmp/demo", "csr_auto_resolve": bad})
+
+        self.assertIsNone(IntakeOverrides().csr_auto_resolve)
+        self.assertIsNone(IntakeOverrides.from_dict({}).csr_auto_resolve)
+
+        for flag in (False, True):
+            with self.subTest(override_flag=flag):
+                spec = self._sample_intake()
+                spec.overrides = IntakeOverrides(
+                    provider="codex",
+                    merge_method="squash",
+                    csr_auto_resolve=flag,
+                )
+                encoded = json.dumps(spec.to_dict(), ensure_ascii=False)
+                restored_spec = IntakeSpec.from_dict(json.loads(encoded))
+                self.assertEqual(restored_spec, spec)
+                self.assertIs(restored_spec.overrides.csr_auto_resolve, flag)
+
+        for bad in ("false", 0, 1):
+            with self.subTest(intake_bad=bad):
+                payload = self._sample_intake().to_dict()
+                payload["overrides"]["csr_auto_resolve"] = bad
+                with self.assertRaises(ValueError):
+                    IntakeSpec.from_dict(payload)
+
+                bad_direct = self._sample_intake()
+                bad_any: Any = bad
+                bad_direct.overrides = IntakeOverrides(csr_auto_resolve=bad_any)
+                with self.assertRaises(ValueError):
+                    bad_direct.validate()
+
 
 if __name__ == "__main__":
     unittest.main()
