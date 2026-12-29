@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Mapping
+import math
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from factory.models import RepoConfig
@@ -227,3 +230,136 @@ def validate_runner_models(
             if thinking not in union:
                 issues.append(f"{repo_name}.{stage}: invalid thinking {thinking!r} for provider {prov!r}")
     return issues
+
+
+_PERMANENT_AGENT_CREATE_MARKERS: tuple[str, ...] = (
+    "unknown provider",
+    "invalid provider",
+    "provider not found",
+    "unknown model",
+    "invalid model",
+    "model not found",
+    "invalid mode",
+    "invalid thinking",
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "authentication failed",
+    "invalid api key",
+    "cwd does not exist",
+    "directory does not exist",
+    "no such file or directory",
+    "econnrefused",
+    "enoent",
+    "not running",
+    "cannot connect",
+    "failed to connect",
+)
+
+
+def _extract_error_from_mapping(obj: Mapping[str, Any]) -> tuple[str, str] | None:
+    nested = obj.get("error")
+    containers: tuple[Mapping[str, Any], ...] = (nested, obj) if isinstance(nested, Mapping) else (obj,)
+    for container in containers:
+        code = _extract_str_field(container, ("code",))
+        if code is not None:
+            message = _extract_str_field(container, ("message", "detail", "error")) or ""
+            return code, message
+    return None
+
+
+def _extract_error_from_stream(stream: str) -> tuple[str, str] | None:
+    stripped = stream.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, Mapping):
+        found = _extract_error_from_mapping(parsed)
+        if found is not None:
+            return found
+    decoder = json.JSONDecoder()
+    idx = 0
+    while (brace_idx := stripped.find("{", idx)) != -1:
+        try:
+            obj, end_idx = decoder.raw_decode(stripped, brace_idx)
+        except json.JSONDecodeError:
+            idx = brace_idx + 1
+            continue
+        if isinstance(obj, Mapping):
+            found = _extract_error_from_mapping(obj)
+            if found is not None:
+                return found
+        idx = max(end_idx, brace_idx + 1)
+    return None
+
+
+def extract_paseo_error_info(stdout: str, stderr: str) -> tuple[str | None, str]:
+    """Extract structured error code and message from Paseo CLI stderr/stdout."""
+    for stream in (stderr, stdout):
+        found = _extract_error_from_stream(stream)
+        if found is not None:
+            return found
+    return None, ""
+
+
+def is_retryable_launch_failure(returncode: int, stdout: str, stderr: str) -> bool:
+    """Return True only for deterministic transient AGENT_CREATE_FAILED launch failures."""
+    if isinstance(returncode, bool) or not isinstance(returncode, int) or returncode == 0:
+        return False
+    code, message = extract_paseo_error_info(stdout, stderr)
+    if code is None or code.strip().upper() != "AGENT_CREATE_FAILED":
+        return False
+    combined = f"{message}\n{stderr}\n{stdout}".lower()
+    return not any(marker in combined for marker in _PERMANENT_AGENT_CREATE_MARKERS)
+
+
+def provider_launch_lock_filename(
+    provider: str,
+    *,
+    host: str | None = None,
+    home: str | None = None,
+) -> str:
+    """Build a normalized, traversal-safe SHA-256 lock filename for `(host, home, provider)`."""
+    norm_provider = provider.strip().lower()
+    if not norm_provider:
+        raise ValueError("provider must be non-empty")
+    norm_host = (host or "").strip().lower()
+    norm_home_raw = (home or "").strip().replace("\\", "/")
+    norm_home = norm_home_raw.rstrip("/") or ("/" if norm_home_raw else "")
+    target_key = json.dumps([norm_host, norm_home, norm_provider], separators=(",", ":"))
+    digest = hashlib.sha256(target_key.encode("utf-8")).hexdigest()[:16]
+    sanitized = re.sub(r"[^a-z0-9._-]+", "-", norm_provider)
+    sanitized = re.sub(r"\.{2,}", "-", sanitized)
+    slug = sanitized.strip(".-")[:32].strip(".-") or "provider"
+    return f"paseo-launch-{slug}-{digest}.lock"
+
+
+def normalize_launch_retry_params(
+    launch_max_retries: int,
+    launch_retry_delays: Sequence[float],
+) -> tuple[int, tuple[float, ...]]:
+    """Validate and normalize launch retry count and backoff delay sequence."""
+    if (
+        isinstance(launch_max_retries, bool)
+        or not isinstance(launch_max_retries, int)
+        or launch_max_retries < 0
+    ):
+        raise ValueError("launch_max_retries must be a non-negative integer")
+    if isinstance(launch_retry_delays, (str, bytes, bytearray)) or not isinstance(
+        launch_retry_delays, Sequence
+    ):
+        raise ValueError("launch_retry_delays must be a sequence of non-negative finite numbers")
+    delays: list[float] = []
+    for delay in launch_retry_delays:
+        if (
+            isinstance(delay, bool)
+            or not isinstance(delay, (int, float))
+            or not math.isfinite(delay)
+            or delay < 0
+        ):
+            raise ValueError("launch_retry_delays entries must be non-negative finite numbers")
+        delays.append(float(delay))
+    return launch_max_retries, tuple(delays)

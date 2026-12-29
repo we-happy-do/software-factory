@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import os
 import subprocess
+import time
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig
@@ -29,10 +35,16 @@ from factory.runner.paseo_helpers import (
 from factory.runner.paseo_helpers import (
     collect_runner_config_targets,
     evaluate_daemon_status_payload,
+    is_retryable_launch_failure,
+    normalize_launch_retry_params,
     parse_provider_inventory,
+    provider_launch_lock_filename,
     validate_runner_models,
 )
 
+DEFAULT_LAUNCH_MAX_RETRIES: int = 2
+DEFAULT_LAUNCH_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+LAUNCH_LOCK_DIR_ENV: str = "FACTORY_PASEO_LOCK_DIR"
 VALID_SEND_BEHAVIORS: frozenset[str] = frozenset({"queue", "steer", "interrupt"})
 
 _TIMEOUT_MARKERS: tuple[str, ...] = ("timed out", "timeout", "deadline exceeded")
@@ -55,10 +67,79 @@ class PaseoRunner:
         binary: str = "paseo",
         host: str | None = None,
         home: str | None = None,
+        launch_lock_dir: Path | str | None = None,
+        launch_lock_enabled: bool = True,
+        launch_max_retries: int = DEFAULT_LAUNCH_MAX_RETRIES,
+        launch_retry_delays: Sequence[float] = DEFAULT_LAUNCH_RETRY_DELAYS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
+        if not isinstance(launch_lock_enabled, bool):
+            raise ValueError("launch_lock_enabled must be a bool")
+        resolved_lock_dir: Path | None
+        if launch_lock_dir is None:
+            resolved_lock_dir = None
+        elif isinstance(launch_lock_dir, Path):
+            if not str(launch_lock_dir).strip():
+                raise ValueError("launch_lock_dir must be a non-empty path")
+            resolved_lock_dir = launch_lock_dir
+        elif isinstance(launch_lock_dir, str):
+            if not launch_lock_dir.strip():
+                raise ValueError("launch_lock_dir must be a non-empty path")
+            resolved_lock_dir = Path(launch_lock_dir.strip())
+        else:
+            raise ValueError("launch_lock_dir must be a Path, str, or None")
+        if not callable(sleep_fn):
+            raise ValueError("sleep_fn must be callable")
+        max_retries, retry_delays = normalize_launch_retry_params(
+            launch_max_retries, launch_retry_delays
+        )
         self.binary = binary
         self.host = host
         self.home = home
+        self.launch_lock_dir = resolved_lock_dir
+        self.launch_lock_enabled = launch_lock_enabled
+        self.launch_max_retries = max_retries
+        self.launch_retry_delays = retry_delays
+        self.sleep_fn = sleep_fn
+
+    def _resolve_launch_lock_dir(self) -> Path:
+        if self.launch_lock_dir is not None:
+            return self.launch_lock_dir.expanduser()
+        env_dir = os.environ.get(LAUNCH_LOCK_DIR_ENV, "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser()
+        return Path.home() / ".config" / "software-factory" / "locks"
+
+    @contextlib.contextmanager
+    def _provider_launch_lock(self, provider: str) -> Iterator[None]:
+        if not self.launch_lock_enabled:
+            yield
+            return
+        eff_host = (self.host or "").strip() or os.environ.get("PASEO_HOST", "").strip() or None
+        eff_home_raw = (self.home or "").strip() or os.environ.get("PASEO_HOME", "").strip() or None
+        eff_home = os.path.normpath(str(Path(eff_home_raw).expanduser())) if eff_home_raw else None
+        lock_dir = self._resolve_launch_lock_dir()
+        lock_path = lock_dir / provider_launch_lock_filename(provider, host=eff_host, home=eff_home)
+        fd: int | None = None
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise RunnerError(
+                f"paseo run failed to acquire provider launch lock ({lock_path}): {exc}",
+                code="RUNNER_UNAVAILABLE",
+            ) from exc
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def _build_cmd(self, subargs: list[str]) -> list[str]:
         cmd = [self.binary, *subargs]
@@ -164,29 +245,52 @@ class PaseoRunner:
         subargs.extend(["--", spec.prompt])
 
         cmd = [self.binary, *subargs]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RunnerError(
-                f"paseo run failed to invoke CLI: {exc}",
-                code="RUNNER_UNAVAILABLE",
-            ) from exc
+        for attempt in range(1, self.launch_max_retries + 2):
+            with self._provider_launch_lock(spec.provider):
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise RunnerError(
+                        f"paseo run failed to invoke CLI: {exc}",
+                        code="RUNNER_UNAVAILABLE",
+                    ) from exc
 
-        self._require_ok(proc, context="run")
-        payload = self._parse_json_dict(proc.stdout, context="run")
-        agent_id = _extract_agent_id(payload)
-        if not agent_id:
+            if proc.returncode == 0:
+                payload = self._parse_json_dict(proc.stdout, context="run")
+                agent_id = _extract_agent_id(payload)
+                if not agent_id:
+                    raise RunnerError(
+                        f"paseo run JSON missing agent id: {payload!r}",
+                        code="RUNNER_UNAVAILABLE",
+                    )
+                return agent_id
+
+            if attempt <= self.launch_max_retries and is_retryable_launch_failure(
+                proc.returncode, proc.stdout, proc.stderr
+            ):
+                delay = (
+                    self.launch_retry_delays[min(attempt - 1, len(self.launch_retry_delays) - 1)]
+                    if self.launch_retry_delays
+                    else 0.0
+                )
+                self.sleep_fn(delay)
+                continue
+
+            if attempt == 1:
+                self._require_ok(proc, context="run")
+            detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
             raise RunnerError(
-                f"paseo run JSON missing agent id: {payload!r}",
+                f"paseo run failed after {attempt} attempts (rc={proc.returncode}): {detail}",
                 code="RUNNER_UNAVAILABLE",
             )
-        return agent_id
+
+        raise RunnerError("paseo run failed unexpectedly", code="RUNNER_UNAVAILABLE")
 
     def wait(self, agent_id: str, timeout_sec: int) -> AgentStatus:
         """Wait for a Paseo agent to settle, converting wait timeouts to status='timeout'."""
