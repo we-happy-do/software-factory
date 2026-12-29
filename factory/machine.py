@@ -453,7 +453,8 @@ def apply_resume(
     esc = state.escalation
     if reverify:
         missing_ws = not (state.worktree_path and state.worktree_path.strip() and state.branch and state.branch.strip())
-        if missing_ws or (esc is not None and esc.paused_from_state == State.WORKSPACE_READY):
+        src_state = state.resume_target_state if (esc is not None and esc.paused_from_state == State.QUEUED and state.resume_target_state is not None) else (esc.paused_from_state if esc is not None else None)
+        if missing_ws or src_state in {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED, State.WORKSPACE_READY}:
             raise ValueError("Cannot resume with --reverify before workspace initialization completes (worktree_path and branch required)")
         target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
     else:

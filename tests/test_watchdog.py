@@ -636,6 +636,44 @@ class TestWatchdog(unittest.TestCase):
             self.assertEqual(dead_after.state, State.ESCALATED)
             self.assertIsNone(dead_after.phase_wait)
 
+    def test_escalate_dead_worker_finalizes_interrupted_pre_verify_merge_wait(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "demo-repo"
+            repo_dir.mkdir()
+            store = _make_run(repo_dir, "run-killed-pre-wait", State.VERIFYING)
+            st = store.load_state()
+            st.concurrency_metrics.pre_verify_merge_wait_completed = True
+            st.concurrency_metrics.pre_verify_merge_waited = True
+            st.concurrency_metrics.pre_verify_merge_wait_reason = "waiting"
+            st.concurrency_metrics.pre_verify_merge_wait_sec = 0.0
+            st.phase_wait = PhaseWaitState(
+                kind="PRE_VERIFY_MERGE_WAIT",
+                started_at="2026-12-29T10:00:00Z",
+                holders=["run-merging-peer"],
+                resource_key="/tmp/demo-repo/.git",
+                reason="waiting_for_active_merge",
+            )
+            store.save_state(st)
+
+            runner = StubRunner()
+            with (
+                mock.patch("factory.reporting.send_desktop_notification"),
+                mock.patch("factory.watchdog._utc_now_iso", return_value="2026-12-29T10:05:00Z"),
+            ):
+                res = run_watchdog(repo=str(repo_dir), runner_factory=lambda _cfg: runner)
+
+            self.assertEqual([e["run_id"] for e in res["escalated"]], ["run-killed-pre-wait"])
+            after = store.load_state()
+            self.assertEqual(after.state, State.ESCALATED)
+            self.assertIsNone(after.phase_wait)
+            self.assertTrue(after.concurrency_metrics.pre_verify_merge_wait_completed)
+            self.assertEqual(after.concurrency_metrics.pre_verify_merge_wait_reason, "interrupted")
+            # Elapsed 300s must be clamped to default pre_verify_merge_wait_sec (60s)
+            self.assertGreater(after.concurrency_metrics.pre_verify_merge_wait_sec, 0.0)
+            self.assertLessEqual(after.concurrency_metrics.pre_verify_merge_wait_sec, 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()

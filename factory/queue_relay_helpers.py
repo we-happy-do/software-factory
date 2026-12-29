@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,9 @@ from factory.states import TERMINAL_STATES, State
 from factory.store import RunStore
 
 __all__ = [
-    "assert_external_worktree_available", "assert_foreground_admission_allowed",
-    "build_candidate_snapshot", "build_run_status_payload", "collect_phase_resources",
+    "assert_external_worktree_available", "assert_external_worktree_available_locked",
+    "assert_foreground_admission_allowed", "build_candidate_snapshot",
+    "build_run_status_payload", "claim_external_worktree_lock", "collect_phase_resources",
     "collect_registered_repo_policies", "is_run_actively_locked", "load_queue_context",
     "mark_live_supervisors", "upsert_registry_preserving_dispatch", "utc_now_iso",
 ]
@@ -150,25 +152,32 @@ def build_candidate_snapshot(
     )
 
 
-def assert_external_worktree_available(
-    worktree: Path, repo_root: Path, *, config_path: Path | None, self_run_id: str = "",
+def assert_external_worktree_available_locked(
+    qstore: QueueStore,
+    repo_configs: Mapping[str, RepoConfig],
+    defaults_queue: QueueConfig,
+    worktree: Path,
+    repo_root: Path,
+    *,
+    config_path: Path | None,
+    self_run_dir: Path | None = None,
 ) -> None:
-    """Reject duplicate claim of an external worktree or branch owned by a non-terminal run."""
-    defaults_queue, repo_configs, qstore = load_queue_context(config_path)
+    """Reject duplicate claim of an external worktree or branch (caller holds scheduler lock)."""
     resolved_root = Path(repo_root).expanduser().resolve()
     scan_configs = dict(repo_configs)
     known_roots = {Path(rc.root).expanduser().resolve() for rc in scan_configs.values() if rc.root}
     if resolved_root not in known_roots:
         scan_configs[f"__target__:{resolved_root.name}"] = RepoConfig(name=resolved_root.name, root=str(resolved_root))
-    with qstore.acquire_scheduler_lock():
-        snapshots, _ = qstore.discover_runs(
-            scan_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
-        )
-    wt_owners, br_owners = detect_workspace_conflicts(snapshots, include_queued=True)
+    snapshots, _ = qstore.discover_runs(
+        scan_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
+    )
+    resolved_self = str(Path(self_run_dir).expanduser().resolve()) if self_run_dir is not None else None
+    other_snaps = [s for s in snapshots if resolved_self is None or s.run_dir != resolved_self]
+    wt_owners, br_owners = detect_workspace_conflicts(other_snaps, include_queued=True)
     wt_real = resolve_worktree_real_path(worktree)
     if wt_real is not None:
         norm_wt = "/" if wt_real == "/" else wt_real.rstrip("/")
-        if wt_blockers := sorted({rid for rid in wt_owners.get(norm_wt, ()) if rid != self_run_id}):
+        if wt_blockers := sorted(set(wt_owners.get(norm_wt, ()))):
             raise QueueValidationError(
                 f"Worktree {norm_wt} is already owned by non-terminal run(s): {', '.join(wt_blockers)}",
                 code="WORKTREE_CONFLICT",
@@ -177,17 +186,50 @@ def assert_external_worktree_available(
         ident, _ = resolve_repo_identity(resolved_root)
         if ident is None:
             ident, _ = resolve_repo_identity(worktree)
-        if ident is not None and (br_blockers := sorted({rid for rid in br_owners.get((ident, branch), ()) if rid != self_run_id})):
+        if ident is not None and (br_blockers := sorted(set(br_owners.get((ident, branch), ())))):
             raise QueueValidationError(
                 f"Branch {branch!r} is already owned by non-terminal run(s): {', '.join(br_blockers)}",
                 code="BRANCH_CONFLICT",
             )
 
 
+def assert_external_worktree_available(
+    worktree: Path,
+    repo_root: Path,
+    *,
+    config_path: Path | None,
+    self_run_dir: Path | None = None,
+    self_run_id: str = "",
+) -> None:
+    """Reject duplicate claim of an external worktree or branch owned by a non-terminal run."""
+    del self_run_id
+    defaults_queue, repo_configs, qstore = load_queue_context(config_path)
+    with qstore.acquire_scheduler_lock():
+        assert_external_worktree_available_locked(
+            qstore, repo_configs, defaults_queue, worktree, repo_root,
+            config_path=config_path, self_run_dir=self_run_dir,
+        )
+
+
+@contextmanager
+def claim_external_worktree_lock(
+    worktree: Path, repo_root: Path, *, config_path: Path | None, self_run_dir: Path | None = None,
+) -> Iterator[None]:
+    """Hold scheduler lock across external worktree availability check and initial state write."""
+    defaults_queue, repo_configs, qstore = load_queue_context(config_path)
+    with qstore.acquire_scheduler_lock():
+        assert_external_worktree_available_locked(
+            qstore, repo_configs, defaults_queue, worktree, repo_root,
+            config_path=config_path, self_run_dir=self_run_dir,
+        )
+        yield
+
+
 def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, config_path: Path | None) -> Path:
     """Enforce unified capacity, dependency, conflict, and lease rules for foreground `run`."""
     defaults_queue, repo_configs, qstore = load_queue_context(config_path)
     resolved_dir = Path(run_dir).expanduser().resolve()
+    cand_dir_str = str(resolved_dir)
     store = RunStore(resolved_dir)
     with qstore.acquire_scheduler_lock():
         snapshots, ambiguous_ids = qstore.discover_runs(
@@ -195,9 +237,15 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
         )
         mark_live_supervisors(snapshots)
         by_id = {snap.run_id: snap for snap in snapshots if snap.run_id not in ambiguous_ids}
-        if state.run_id in ambiguous_ids:
+        reg_entry = qstore.load_registry().get(state.run_id)
+        known_dirs = set(ambiguous_ids.get(state.run_id, ()))
+        known_dirs.update(snap.run_dir for snap in snapshots if snap.run_id == state.run_id)
+        if reg_entry is not None and reg_entry.run_dir:
+            known_dirs.add(str(Path(reg_entry.run_dir).expanduser().resolve()))
+        if any(d != cand_dir_str for d in known_dirs):
+            all_dirs = sorted(known_dirs | {cand_dir_str})
             raise QueueValidationError(
-                f"Duplicate cross-repo run_id {state.run_id!r} found in: {', '.join(ambiguous_ids[state.run_id])}",
+                f"Duplicate cross-repo run_id {state.run_id!r} found in: {', '.join(all_dirs)}",
                 code="AMBIGUOUS_RUN_ID",
             )
         if state.depends_on:
@@ -206,7 +254,6 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
             if unsatisfied := [d for d in state.depends_on if d not in by_id or by_id[d].corrupt_error is not None or by_id[d].state != State.MERGED]:
                 raise QueueValidationError(f"upstream dependencies not MERGED: {', '.join(unsatisfied)}", code="DEPENDENCY_NOT_SATISFIED")
 
-        reg_entry = qstore.load_registry().get(state.run_id)
         ppid, my_pid = os.getppid(), os.getpid()
         sup_pid = watchdog.live_factory_pid_from_file(resolved_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=resolved_dir)
         is_supervised_child = ppid > 1 and (

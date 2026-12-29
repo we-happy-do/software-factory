@@ -151,11 +151,14 @@ def fetch_and_check_base_included(
     try:
         has_origin = _run_git(wt, ["remote", "get-url", "origin"], timeout_sec=15).returncode == 0
         if has_origin:
+            full_remote_ref = f"refs/remotes/origin/{norm_base}"
+            refspec = f"+refs/heads/{norm_base}:{full_remote_ref}"
             with repo_git_admin_lock(wt):
-                fetch_proc = _run_git(wt, ["fetch", "origin", norm_base], timeout_sec=timeout_sec)
-            if fetch_proc.returncode != 0:
-                detail = (fetch_proc.stderr or fetch_proc.stdout).strip() or f"rc={fetch_proc.returncode}"
-                raise RuntimeError(f"git fetch origin {norm_base} failed: {detail}")
+                fetch_proc = _run_git(wt, ["fetch", "origin", refspec], timeout_sec=timeout_sec)
+                if fetch_proc.returncode != 0:
+                    detail = (fetch_proc.stderr or fetch_proc.stdout).strip() or f"rc={fetch_proc.returncode}"
+                    raise RuntimeError(f"git fetch origin {norm_base} failed: {detail}")
+                sha_proc = _run_git(wt, ["rev-parse", f"{full_remote_ref}^{{commit}}"], timeout_sec=15)
             base_ref = f"origin/{norm_base}"
         else:
             if _run_git(wt, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{norm_base}"]).returncode == 0:
@@ -167,8 +170,8 @@ def fetch_and_check_base_included(
                 base_ref = norm_base
             else:
                 raise RuntimeError(f"Base branch ref not found in {wt}: {base_branch!r}")
+            sha_proc = _run_git(wt, ["rev-parse", f"{base_ref}^{{commit}}"], timeout_sec=15)
 
-        sha_proc = _run_git(wt, ["rev-parse", f"{base_ref}^{{commit}}"], timeout_sec=15)
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
             detail = (sha_proc.stderr or sha_proc.stdout).strip() or f"rc={sha_proc.returncode}"
             raise RuntimeError(f"Failed to resolve {base_ref} commit SHA: {detail}")

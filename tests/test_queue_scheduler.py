@@ -900,6 +900,31 @@ class TestQueueScheduler(unittest.TestCase):
                 else:
                     self.assertLessEqual(total_w, max_conc)
 
+    def test_unresolved_aliases_sharing_root_identity_stay_single_concurrent(self) -> None:
+        from factory.queue_policy import effective_repo_key
+
+        r1 = _snap(
+            "run-alias-a",
+            repo="alias-a",
+            repo_identity="unresolved:/tmp/shared-non-git-root",
+            repo_identity_resolved=False,
+            max_concurrent_runs_per_repo=1,
+            queued_at="2026-12-29T00:00:01Z",
+        )
+        r2 = _snap(
+            "run-alias-b",
+            repo="alias-b",
+            repo_identity="unresolved:/tmp/shared-non-git-root",
+            repo_identity_resolved=False,
+            max_concurrent_runs_per_repo=1,
+            queued_at="2026-12-29T00:00:02Z",
+        )
+        self.assertEqual(effective_repo_key(r1), "unresolved:/tmp/shared-non-git-root")
+        self.assertEqual(effective_repo_key(r2), "unresolved:/tmp/shared-non-git-root")
+        plan = evaluate_queue_and_plan([r1, r2], max_concurrent_runs=4)
+        self.assertEqual(plan.dispatch_run_ids, ["run-alias-a"])
+        self.assertEqual(plan.blocked_reasons["run-alias-b"], "REPO_BUSY")
+
 
 if __name__ == "__main__":
     unittest.main()

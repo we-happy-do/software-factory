@@ -1010,6 +1010,43 @@ class TestGitOps(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 fetch_and_check_base_included(wt, "nonexistent-branch")
 
+    def test_restricted_fetch_refspec_updates_remote_tracking_base_for_check_and_rebase(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            origin, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-restricted-fetch", "restricted-fetch", "main")
+            wt = ws.worktree_path
+
+            (wt / "feature.txt").write_text("feature\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: add feature")
+
+            # Restrict remote.origin.fetch so it does NOT cover refs/heads/main (simulates single-branch/narrow fetch)
+            _git(wt, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/unrelated:refs/remotes/origin/unrelated")
+
+            # Peer pushes a new commit to origin/main
+            peer = tmp / "peer"
+            _git(tmp, "clone", str(origin), str(peer))
+            _git(peer, "config", "user.name", "Peer")
+            _git(peer, "config", "user.email", "peer@example.com")
+            (peer / "peer_restricted.txt").write_text("peer\n", encoding="utf-8")
+            _git(peer, "add", "peer_restricted.txt")
+            _git(peer, "commit", "-m", "feat: peer advance under restricted fetch")
+            _git(peer, "push", "origin", "main")
+            peer_sha = _git(peer, "rev-parse", "HEAD")
+
+            # fetch_and_check_base_included must see the new peer_sha even with restricted remote.origin.fetch
+            included, base_sha, _base_ref = fetch_and_check_base_included(wt, "main")
+            self.assertFalse(included)
+            self.assertEqual(base_sha, peer_sha)
+
+            # rebase_onto_base must actually rebase onto peer_sha
+            rebased_ok, _detail = rebase_onto_base(wt, "main")
+            self.assertTrue(rebased_ok)
+            included_after, base_sha_after, _ = fetch_and_check_base_included(wt, "main")
+            self.assertTrue(included_after)
+            self.assertEqual(base_sha_after, peer_sha)
+            self.assertTrue((wt / "peer_restricted.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

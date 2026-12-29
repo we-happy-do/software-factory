@@ -259,6 +259,27 @@ def handle_ci_waiting(ctx: StageContext, state: RunState) -> RunState:
         ctx.sleep_fn(ctx.repo_cfg.budgets.ci_poll_interval_sec)
 
 
+def _validate_pr_merge_snapshot(
+    pr: Any, *, local_head: str, expected_base: str, state: RunState
+) -> RunState | None:
+    if pr.head_sha != local_head:
+        return machine.escalate(state, "MERGE_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
+    if pr.state.strip().upper() != "OPEN":
+        return machine.escalate(state, "MERGE_GATE_PR_NOT_OPEN", f"PR #{pr.number} state is {pr.state!r}", [])
+    if pr.is_draft:
+        return machine.escalate(state, "MERGE_GATE_PR_DRAFT", f"PR #{pr.number} is still a draft", [])
+    if pr.base_branch.strip().removeprefix("origin/") != expected_base:
+        return machine.escalate(
+            state, "MERGE_GATE_BASE_MISMATCH",
+            f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [],
+        )
+    mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
+    if mergeable == "CONFLICTING" or merge_st == "DIRTY":
+        record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
+        return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
+    return None
+
+
 def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: RunState) -> RunState:
     assert state.pr_number is not None
     try:
@@ -295,17 +316,10 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         return machine.escalate(state, esc_code or "MERGE_GATE_CHECKS_FAILED", err, logs)
 
     # Gate 6: OPEN, non-draft, matching base_branch, non-conflicting, fresh base ancestry, CI SUCCESS
-    pr_state, mergeable, merge_st = pr.state.strip().upper(), pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
-    if pr_state != "OPEN":
-        return machine.escalate(state, "MERGE_GATE_PR_NOT_OPEN", f"PR #{pr.number} state is {pr.state!r}", [])
-    if pr.is_draft:
-        return machine.escalate(state, "MERGE_GATE_PR_DRAFT", f"PR #{pr.number} is still a draft", [])
     expected_base = base.strip().removeprefix("origin/")
-    if pr.base_branch.strip().removeprefix("origin/") != expected_base:
-        return machine.escalate(state, "MERGE_GATE_BASE_MISMATCH", f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [])
-    if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-        record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
-        return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
+    if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
+        return err_st
+    merge_st = pr.merge_state_status.strip().upper()
 
     try:
         base_included, base_sha, _base_ref = fetch_and_check_base_included(wt, base)
@@ -319,12 +333,9 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
                 pr = ctx.scm.get_pr_status(wt, state.pr_number)
             except SCMError as exc:
                 return machine.escalate(state, exc.code, str(exc), [])
-            if pr.state.strip().upper() != "OPEN":
-                return machine.escalate(state, "MERGE_GATE_PR_NOT_OPEN", f"PR #{pr.number} state is {pr.state!r}", [])
-            mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
-            if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-                record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
-                return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
+            if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
+                return err_st
+            merge_st = pr.merge_state_status.strip().upper()
             try:
                 base_included, base_sha, _base_ref = fetch_and_check_base_included(wt, base)
             except RuntimeError as exc:

@@ -941,6 +941,62 @@ class TestPhaseConcurrencyE2E(unittest.TestCase):
             self.assertEqual(phase_locks.probe_verify_slots(1), [])
             self.assertEqual(phase_locks.probe_all_merge_locks(), [])
 
+    def test_merging_behind_refresh_revalidates_base_branch_draft_and_head_sha(self) -> None:
+        from dataclasses import replace
+
+        for case, mutator, expected_code in (
+            ("base_changed", lambda pr: replace(pr, base_branch="release", merge_state_status="CLEAN"), "MERGE_GATE_BASE_MISMATCH"),
+            ("draft_changed", lambda pr: replace(pr, is_draft=True, merge_state_status="CLEAN"), "MERGE_GATE_PR_DRAFT"),
+            ("head_changed", lambda pr: replace(pr, head_sha="f" * 40, merge_state_status="CLEAN"), "MERGE_GATE_SHA_MISMATCH"),
+        ):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(prefix=f"factory-pce-refresh-{case}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, repo, csr_home = _create_git_env(tmp)
+                queue_dir = tmp / "queue"
+                phase_locks = PhaseLockManager(queue_dir)
+                repo_cfg = _make_repo_cfg(repo, csr_home)
+                store, intake, st = _seed_run(repo, f"run-ref-{case}", state_val=State.MERGING)
+                ws = git_ops.prepare_worktree(repo, f"run-ref-{case}", f"br-{case}", "main")
+                (ws.worktree_path / "f.txt").write_text("ok\n", encoding="utf-8")
+                git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): ok")
+                git_ops.push_branch(ws.worktree_path, ws.branch, force_with_lease=False)
+                head, tree = current_head_sha(ws.worktree_path), current_head_tree(ws.worktree_path)
+
+                scm = _GitBackedSCM(origin_bare, tmp)
+                pr = scm.create_or_update_pr(ws.worktree_path, "main", ws.branch, "feat(demo): ok", "body")
+                calls = [0]
+                orig_get = scm.get_pr_status
+
+                def _hook_get_pr(repo_root: Path, pr_num: int, _orig: Any = orig_get, _mut: Any = mutator, _c: list[int] = calls) -> PRSnapshot:
+                    _c[0] += 1
+                    snap = _orig(repo_root, pr_num)
+                    if _c[0] == 1:
+                        return replace(snap, merge_state_status="BEHIND")
+                    return _mut(snap)
+
+                scm.get_pr_status = _hook_get_pr  # type: ignore[method-assign]
+                st.worktree_path, st.branch = str(ws.worktree_path), ws.branch
+                st.pr_number, st.pr_url = pr.number, pr.url
+                st.head_sha = st.last_verified_head_sha = st.last_review_head_sha = head
+                st.last_verified_tree_sha = tree
+                st.last_review_merge_allowed = True
+                store.save_state(st)
+
+                ctx = StageContext(
+                    store=store, repo_cfg=repo_cfg, intake=intake,
+                    runner=_StubRunner(lambda *_: {}), scm=scm,
+                    sleep_fn=lambda _: None, clock_fn=time.monotonic, sync_skills_script=None,
+                    dispatch_agent=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no agent")),
+                    save_state=store.save_state, phase_locks=phase_locks,
+                )
+                res = handle_merging(ctx, st)
+                self.assertEqual(res.state, State.ESCALATED)
+                assert res.escalation is not None
+                self.assertEqual(res.escalation.code, expected_code)
+
 
 if __name__ == "__main__":
     unittest.main()

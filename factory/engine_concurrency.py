@@ -21,6 +21,7 @@ from factory.queue_store import resolve_queue_dir
 from factory.repo_identity import resolve_repo_identity
 
 __all__ = [
+    "finalize_interrupted_phase_wait",
     "hold_merge_lock",
     "hold_verify_slot",
     "record_auto_rebase",
@@ -316,3 +317,30 @@ def record_conflict_escalation(state: RunState, *, key: str) -> bool:
         return False
     state.concurrency_metrics.conflict_escalation_count += 1
     return True
+
+
+def finalize_interrupted_phase_wait(
+    state: RunState,
+    *,
+    now_iso: str,
+    max_pre_verify_wait_sec: int,
+) -> None:
+    """Finalize an interrupted pre-verify wait on dead-worker escalation, preserving one-shot guard."""
+    metrics = state.concurrency_metrics
+    pw = state.phase_wait
+    is_pre_wait = (
+        metrics.pre_verify_merge_wait_reason == "waiting"
+        or (pw is not None and pw.kind == "PRE_VERIFY_MERGE_WAIT")
+    )
+    if not is_pre_wait:
+        return
+    metrics.pre_verify_merge_wait_completed = True
+    metrics.pre_verify_merge_waited = True
+    metrics.pre_verify_merge_wait_reason = "interrupted"
+    if pw is not None and pw.kind == "PRE_VERIFY_MERGE_WAIT" and pw.started_at:
+        start_dt = _parse_iso_utc(pw.started_at)
+        end_dt = _parse_iso_utc(now_iso)
+        if start_dt is not None and end_dt is not None:
+            elapsed = max(0.0, (end_dt - start_dt).total_seconds())
+            cap = float(max(0, max_pre_verify_wait_sec))
+            metrics.pre_verify_merge_wait_sec += min(elapsed, cap)

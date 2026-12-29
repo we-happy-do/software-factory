@@ -71,6 +71,9 @@ def effective_repo_key(item: QueueRunSnapshot | RepoPolicyEntry) -> str:
     """Return canonical repo identity key, or fail-closed unresolved key."""
     if is_repo_identity_resolved(item):
         return item.repo_identity.strip()
+    raw = item.repo_identity.strip() if isinstance(item.repo_identity, str) else ""
+    if raw:
+        return raw if raw.startswith("unresolved:") else f"unresolved:{raw}"
     return f"unresolved:{item.repo_name}"
 
 

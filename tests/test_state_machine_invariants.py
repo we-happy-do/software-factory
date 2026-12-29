@@ -824,6 +824,23 @@ class TestStateMachineInvariants(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_resume(esc_uninit_wt, cfg, reverify=True)
 
+        # Legacy save escalated before WORKSPACE_READY with pre-populated branch must still be rejected
+        for pre_st in (State.DESIGN_FROZEN, State.QUEUED, State.WORKSPACE_READY):
+            esc_legacy_pre_ws = escalate(
+                RunState(
+                    run_id="r2c",
+                    repo_name="traceboard",
+                    state=pre_st,
+                    worktree_path="/tmp/wt",
+                    branch="feat/pre-populated",
+                ),
+                code="WORKSPACE_SETUP_FAILED",
+                reason="pre-ws failure",
+                evidence_paths=[],
+            )
+            with self.assertRaises(ValueError):
+                apply_resume(esc_legacy_pre_ws, cfg, reverify=True)
+
         # Without worktree_path, --reverify must fail fast
         esc_no_wt = escalate(
             RunState(run_id="r3", repo_name="traceboard", state=State.DESIGN_FROZEN),

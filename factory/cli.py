@@ -25,7 +25,6 @@ from factory import (
     models,
     queue_relay,
     queue_relay_helpers,
-    repo_identity,
     repo_registry,
     watchdog,
 )
@@ -231,18 +230,22 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         wt = Path(args.use_existing_worktree).expanduser().resolve()
         if not wt.is_dir():
             raise _CliError("WORKTREE_NOT_FOUND", f"Existing worktree directory not found: {wt}")
-        queue_relay_helpers.assert_external_worktree_available(wt, repo_root, config_path=cfg_path, self_run_id=run_id)
         wt_to_exclude, state.worktree_path, state.created_worktree_by_factory = wt, str(wt), False
-        if (wt_branch := repo_identity.resolve_worktree_branch(wt)) is not None:
-            state.branch = wt_branch
     if wt_to_exclude is not None:
         _ensure_excluded_or_error(wt_to_exclude)
     _ensure_excluded_or_error(repo_root)
-    store.ensure_layout()
-    if src_design is not None:
-        _copy_if_distinct(src_design, design_dest)
-    store.save_intake(intake)
-    store.save_state(state)
+    init_guard = (
+        queue_relay_helpers.claim_external_worktree_lock(wt_to_exclude, repo_root, config_path=cfg_path, self_run_dir=run_dir)
+        if wt_to_exclude is not None else contextlib.nullcontext()
+    )
+    with init_guard:
+        if store.intake_path.exists() or store.state_path.exists():
+            raise _CliError("RUN_ALREADY_EXISTS", f"Run directory already initialized: {run_dir}")
+        store.ensure_layout()
+        if src_design is not None:
+            _copy_if_distinct(src_design, design_dest)
+        store.save_intake(intake)
+        store.save_state(state)
     if merged_deps:
         queue_relay.register_and_validate_dependencies(run_id, repo_name, run_dir, raw_deps, after_refs, config_path=cfg_path, register_entry=True)
     out: dict[str, Any] = {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "caller_agent_id": state.caller_agent_id}

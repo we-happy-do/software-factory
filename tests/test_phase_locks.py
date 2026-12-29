@@ -514,6 +514,98 @@ class TestPhaseLocks(unittest.TestCase):
         with self.assertRaises(ValueError):
             mgr.wait_for_active_merge("/tmp/a/.git", "main", max_wait_sec=True, self_run_id="r1")
 
+    def test_lowering_verify_quota_counts_and_probes_active_high_slots(self) -> None:
+        from factory.phase_locks import PhaseLockManager
+
+        mgr = PhaseLockManager(self.queue_dir)
+        marker_dir = Path(self._tmp.name) / "markers-high-slot"
+        marker_dir.mkdir(parents=True, exist_ok=True)
+
+        # Spawn 3 workers under old quota=3 so verify-slot-2.lock is occupied.
+        p0 = self._spawn_worker(
+            {
+                "kind": "verify",
+                "queue_dir": str(self.queue_dir),
+                "max_slots": 3,
+                "run_id": "run-hi-0",
+                "repo_name": "repo-a",
+                "repo_identity": "/tmp/repo-a/.git",
+                "ready_file": str(marker_dir / "p0.ready"),
+                "release_file": str(marker_dir / "p0.release"),
+            }
+        )
+        p1 = self._spawn_worker(
+            {
+                "kind": "verify",
+                "queue_dir": str(self.queue_dir),
+                "max_slots": 3,
+                "run_id": "run-hi-1",
+                "repo_name": "repo-b",
+                "repo_identity": "/tmp/repo-b/.git",
+                "ready_file": str(marker_dir / "p1.ready"),
+                "release_file": str(marker_dir / "p1.release"),
+            }
+        )
+        p2 = self._spawn_worker(
+            {
+                "kind": "verify",
+                "queue_dir": str(self.queue_dir),
+                "max_slots": 3,
+                "run_id": "run-hi-2",
+                "repo_name": "repo-c",
+                "repo_identity": "/tmp/repo-c/.git",
+                "ready_file": str(marker_dir / "p2.ready"),
+                "release_file": str(marker_dir / "p2.release"),
+            }
+        )
+        r0 = _wait_for_file(marker_dir / "p0.ready")
+        r1 = _wait_for_file(marker_dir / "p1.ready")
+        r2 = _wait_for_file(marker_dir / "p2.ready")
+        self.assertEqual({r0["slot"], r1["slot"], r2["slot"]}, {0, 1, 2})
+
+        # Release slots 0 and 1 so ONLY the high slot (slot 2) stays occupied.
+        by_slot = {r0["slot"]: (p0, "p0.release"), r1["slot"]: (p1, "p1.release"), r2["slot"]: (p2, "p2.release")}
+        high_proc, high_rel = by_slot[2]
+        high_run_id = {0: "run-hi-0", 1: "run-hi-1", 2: "run-hi-2"}[
+            [r0["slot"], r1["slot"], r2["slot"]].index(2)
+        ]
+        for s in (0, 1):
+            proc, rel_name = by_slot[s]
+            (marker_dir / rel_name).write_text("go", encoding="utf-8")
+            self.assertEqual(proc.wait(timeout=5), 0)
+
+        # Now quota is lowered to 1: probe_verify_slots(1) MUST still report the active high slot!
+        active = mgr.probe_verify_slots(1)
+        self.assertEqual([item["run_id"] for item in active], [high_run_id])
+        self.assertEqual([item["slot"] for item in active], [2])
+
+        # New worker with quota=1 must WAIT while the high slot is held, not oversubscribe slot 0!
+        p_new = self._spawn_worker(
+            {
+                "kind": "verify",
+                "queue_dir": str(self.queue_dir),
+                "max_slots": 1,
+                "run_id": "run-low-quota",
+                "repo_name": "repo-d",
+                "repo_identity": "/tmp/repo-d/.git",
+                "ready_file": str(marker_dir / "pnew.ready"),
+                "wait_file": str(marker_dir / "pnew.wait"),
+                "release_file": str(marker_dir / "pnew.release"),
+            }
+        )
+        w_new = _wait_for_file(marker_dir / "pnew.wait")
+        self.assertTrue(w_new["waiting"])
+        self.assertIn(high_run_id, w_new["holders"])
+        self.assertFalse((marker_dir / "pnew.ready").exists())
+
+        # Releasing the high slot lets p_new proceed into slot 0.
+        (marker_dir / high_rel).write_text("go", encoding="utf-8")
+        self.assertEqual(high_proc.wait(timeout=5), 0)
+        r_new = _wait_for_file(marker_dir / "pnew.ready")
+        self.assertEqual(r_new["slot"], 0)
+        (marker_dir / "pnew.release").write_text("go", encoding="utf-8")
+        self.assertEqual(p_new.wait(timeout=5), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

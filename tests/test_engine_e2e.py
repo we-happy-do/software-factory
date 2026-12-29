@@ -532,6 +532,16 @@ def _write_csr_artifacts(
 
 
 class TestFactoryEngineE2E(unittest.TestCase):
+    def setUp(self) -> None:
+        self._isolated_queue_tmp = tempfile.TemporaryDirectory(prefix="factory-e2e-queue-")
+        self.addCleanup(self._isolated_queue_tmp.cleanup)
+        self._queue_env_patcher = mock.patch.dict(
+            os.environ,
+            {"FACTORY_QUEUE_DIR": str(Path(self._isolated_queue_tmp.name) / "queue")},
+        )
+        self._queue_env_patcher.start()
+        self.addCleanup(self._queue_env_patcher.stop)
+
     def test_e2e_golden_ui_path_with_review_fix_and_behind_rebase(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-golden-") as td:
             tmp = Path(td)

@@ -167,10 +167,20 @@ class PhaseLockManager:
     def _merge_lock_path(self, repo_identity: str) -> Path:
         return self.lock_dir / f"merge-{repo_identity_lock_key(repo_identity)}.lock"
 
+    def _existing_verify_slot_indices(self) -> set[int]:
+        if not self.lock_dir.is_dir():
+            return set()
+        indices: set[int] = set()
+        for lock_path in self.lock_dir.glob("verify-slot-*.lock"):
+            suffix = lock_path.name[len("verify-slot-") : -len(".lock")]
+            if suffix.isdigit():
+                indices.add(int(suffix))
+        return indices
+
     def probe_verify_slots(self, max_slots: int) -> list[dict[str, Any]]:
         limit = _require_positive_int(max_slots, "max_slots")
         active: list[dict[str, Any]] = []
-        for idx in range(limit):
+        for idx in sorted(set(range(limit)) | self._existing_verify_slot_indices()):
             meta = _probe_lock_file(self._verify_slot_path(idx))
             if meta is not None:
                 entry = dict(meta)
@@ -229,26 +239,43 @@ class PhaseLockManager:
                 raise
 
         current_metas: list[dict[str, Any]] = []
+        cand_idx: int | None = None
+        cand_fd: int | None = None
         try:
+            for high_idx in sorted(idx for idx in self._existing_verify_slot_indices() if idx >= max_slots):
+                meta = _probe_lock_file(self._verify_slot_path(high_idx))
+                if meta is not None:
+                    meta.setdefault("slot", high_idx)
+                    current_metas.append(meta)
+
             for idx in range(max_slots):
-                slot_fd = os.open(self._verify_slot_path(idx), os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    fcntl.flock(slot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    if exc.errno in _CONTENTION_ERRNOS:
-                        meta = _read_metadata_fd(slot_fd)
+                if cand_fd is None and len(current_metas) < max_slots:
+                    slot_fd = os.open(self._verify_slot_path(idx), os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(slot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in _CONTENTION_ERRNOS:
+                            meta = _read_metadata_fd(slot_fd)
+                            meta.setdefault("slot", idx)
+                            current_metas.append(meta)
+                            os.close(slot_fd)
+                            continue
+                        os.close(slot_fd)
+                        raise
+                    cand_idx, cand_fd = idx, slot_fd
+                else:
+                    meta = _probe_lock_file(self._verify_slot_path(idx))
+                    if meta is not None:
                         meta.setdefault("slot", idx)
                         current_metas.append(meta)
-                        os.close(slot_fd)
-                        continue
-                    os.close(slot_fd)
-                    raise
+
+            if cand_fd is not None and len(current_metas) < max_slots:
                 try:
                     _write_metadata_fd(
-                        slot_fd,
+                        cand_fd,
                         {
                             "kind": "verify_slot",
-                            "slot": idx,
+                            "slot": cand_idx,
                             "run_id": run_id,
                             "repo_name": repo_name,
                             "repo_identity": repo_identity,
@@ -257,11 +284,16 @@ class PhaseLockManager:
                         },
                     )
                 except BaseException:
-                    _release_fd(slot_fd, clear_metadata=False)
+                    _release_fd(cand_fd, clear_metadata=False)
+                    cand_fd = None
                     raise
-                return idx, slot_fd, current_metas
+                claimed_idx, claimed_fd = cand_idx, cand_fd
+                cand_fd = None
+                return claimed_idx, claimed_fd, current_metas
             return None, None, current_metas
         finally:
+            if cand_fd is not None:
+                _release_fd(cand_fd, clear_metadata=False)
             _release_fd(select_fd, clear_metadata=False)
 
     @contextmanager
