@@ -48,6 +48,31 @@ class TestOperationCommands(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.mgr = PhaseLockManager(self.tmp)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux subreaper")
+    def test_guard_reaps_orphans_while_leader_runs(self):
+        script = """
+import os, time
+from pathlib import Path
+child = os.fork()
+if child == 0:
+    orphan = os.fork()
+    if orphan:
+        Path("orphan").write_text(str(orphan))
+    os._exit(0)
+os.waitpid(child, 0)
+pid = Path("orphan").read_text()
+for _ in range(100):
+    if not Path("/proc", pid).exists():
+        raise SystemExit(0)
+    time.sleep(0.01)
+raise SystemExit("orphan still present")
+"""
+        with _verify(self.mgr, "verify") as fds:
+            result = run_logged_command(
+                [sys.executable, "-c", script], self.tmp, self.tmp / "log", guard_fds=fds, timeout_sec=5,
+            )
+        self.assertEqual(result.returncode, 0, result.tail)
+
     def test_exit_status_timeout_and_start_error(self):
         with _verify(self.mgr, "verify") as fds:
             for cmd, rc, timeout in (

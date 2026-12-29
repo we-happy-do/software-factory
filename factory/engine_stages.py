@@ -18,12 +18,12 @@ from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     capture_ui,
-    collect_pngs,
     commit_and_verify,
     git_stdout,
     render_pr_body,
     run_csr_resolve_comments,
     slugify_run_id,
+    snapshot_pngs,
     stage_attempt_num,
     ui_required,
     upload_ui_assets,
@@ -140,9 +140,13 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     if substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
         active = state.active_agent
         if active and active.state == State.VERIFYING and active.substep == substep and active.round_num == rnum:
-            return _run_verify_agent("Visual UI check failed", [])
+            if pngs := snapshot_pngs(ctx, state):
+                return _run_verify_agent("Visual UI check failed", [str(p) for p in pngs])
+            ctx.runner.stop(active.agent_id)
+            state.active_agent = None
+            ctx.save_state(state)
         ok, err, log_p = capture_ui(ctx, wt, state, f"ui-evidence-r{rnum}.log")
-        pngs = collect_pngs(wt, ctx.repo_cfg) if ok else []
+        pngs = snapshot_pngs(ctx, state) if ok else []
         if not ok or not pngs:
             return machine.on_verifying_step_done(
                 state, substep=substep, passed=False, repo_cfg=ctx.repo_cfg,
@@ -163,12 +167,13 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
     wt, base, branch = wt_path(state), base_branch_for(state, ctx.repo_cfg), state.branch or slugify_run_id(ctx.intake.run_id)
     assets: list[UploadedAsset] = []
     if ui_required(wt, base, ctx.intake, ctx.repo_cfg) and ctx.repo_cfg.ui_evidence and ctx.repo_cfg.ui_evidence.embed_in_pr_body:
-        pngs = collect_pngs(wt, ctx.repo_cfg)
-        if pngs:
-            up = upload_ui_assets(ctx, state, pngs)
-            if isinstance(up[1], str):
-                return machine.escalate(state, up[0], up[1], [str(p) for p in pngs])
-            assets = up[1]
+        pngs = snapshot_pngs(ctx, state)
+        if not pngs:
+            return machine.escalate(state, "UI_EVIDENCE_MISSING", "Missing or changed UI snapshot", [])
+        up = upload_ui_assets(ctx, state, pngs)
+        if isinstance(up[1], str):
+            return machine.escalate(state, up[0], up[1], [str(p) for p in pngs])
+        assets = up[1]
     try:
         git_ops.push_branch(wt, branch, force_with_lease=False)
     except git_ops.GitError as exc:
@@ -201,7 +206,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
     ui_req, pngs = ui_required(wt, base, ctx.intake, ctx.repo_cfg), []
     if ui_req:
         ui_ok, ui_err, ui_log = capture_ui(ctx, wt, state, f"{tag}-ui-evidence.log")
-        pngs = collect_pngs(wt, ctx.repo_cfg) if ui_ok else []
+        pngs = snapshot_pngs(ctx, state) if ui_ok else []
         if not ui_ok or not pngs:
             return _fail(ui_err if not ui_ok else "ui_evidence produced zero PNG screenshots", [ui_log] if ui_log else [])
 

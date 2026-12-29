@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -386,6 +386,63 @@ class TestOperationStages(unittest.TestCase):
             self.store, self.cfg, self.runner, self.scm,
             sleep_fn=sleep_fn, phase_locks=self.mgr, queue_dir=self.mgr.queue_dir,
         )
+
+    def _visual_path(self):
+        prompt = self.runner.launches[-1][1].prompt
+        return Path(prompt.split("待检查截图路径：\n- ")[1].splitlines()[0])
+
+    def test_shared_output_overwritten_immediately_after_unlock(self):
+        uploaded = []
+        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"'
+
+        @contextmanager
+        def overwrite_after_unlock(*args):
+            with engine_concurrency.hold_operation(*args) as fds:
+                yield fds
+            if args[-1] == "ui_evidence":
+                self.shot.write_text("peer")
+
+        def upload(files, **kwargs):
+            uploaded.append((files[0], files[0].read_text()))
+            if len(uploaded) == 1:
+                _push_commit_to_origin_main(self.origin, self.tmp, "peer", "peer", "feat: peer")
+            return "gist", []
+
+        with (
+            mock.patch("factory.engine_helpers.hold_operation", overwrite_after_unlock),
+            mock.patch.object(self.scm, "upload_evidence", upload),
+        ):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual([data for _, data in uploaded], ["ours\n", "ours\n"])
+        self.assertNotEqual(uploaded[0][0], uploaded[1][0])
+
+    def test_missing_visual_file_prevents_reusing_agent(self):
+        wait = self.runner.wait
+
+        def interrupt(agent_id, timeout_sec):
+            if self.runner.launches[-1][1].labels["factory_stage"] == "verifying_visual":
+                raise KeyboardInterrupt
+            return wait(agent_id, timeout_sec)
+
+        with mock.patch.object(self.runner, "wait", interrupt), self.assertRaises(KeyboardInterrupt):
+            self._engine().run_until_pause()
+        self._visual_path().unlink()
+        final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 2)
+
+    def test_pr_opening_requires_visual_files(self):
+        from factory.engine_stages import handle_pr_opening
+
+        def remove_evidence(ctx, state):
+            self._visual_path().unlink()
+            return handle_pr_opening(ctx, state)
+
+        with mock.patch("factory.engine.handle_pr_opening", remove_evidence):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.ESCALATED)
+        self.assertEqual(final.escalation.code, "UI_EVIDENCE_MISSING")
 
     def test_command_boundaries(self):
         self.cfg.workspace_setup = [["true"], ["true"]]

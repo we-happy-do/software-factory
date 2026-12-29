@@ -288,8 +288,10 @@ class TestQueueRelayE2E(unittest.TestCase):
             launches.append(RunStore(run_dir).load_state().run_id)
             return os.getpid(), run_dir / "worker.log"
 
+        supervisor_pid = os.getpid() + 1000
         with (
             mock.patch.dict(os.environ, env),
+            contextlib.ExitStack() as supervisor,
             mock.patch.object(queue_relay, "spawn_detached_worker", spawn),
         ):
             if entry == "status":
@@ -303,7 +305,10 @@ class TestQueueRelayE2E(unittest.TestCase):
                 return
             if entry in {"foreground", "supervised", "direct"}:
                 if entry == "supervised":
-                    qstore.mark_dispatched(rid, os.getppid(), "2026-12-29T00:00:00Z")
+                    live = {os.getpid(), supervisor_pid}
+                    supervisor.enter_context(mock.patch("os.getppid", return_value=supervisor_pid))
+                    supervisor.enter_context(mock.patch("factory.queue_store.is_pid_alive", side_effect=live.__contains__))
+                    qstore.mark_dispatched(rid, supervisor_pid, "2026-12-29T00:00:00Z")
                 try:
                     if entry == "direct":
                         queue_relay.enqueue_and_dispatch([path], after_refs=[], config_path=cfg)
@@ -314,7 +319,7 @@ class TestQueueRelayE2E(unittest.TestCase):
                     return
                 self.assertFalse(busy)
                 lease = qstore.load_registry()[rid]
-                self.assertEqual(lease.dispatched_pid, os.getppid() if entry == "supervised" else os.getpid())
+                self.assertEqual(lease.dispatched_pid, supervisor_pid if entry == "supervised" else os.getpid())
             elif entry == "resume":
                 resumed = store.load_state()
                 resumed.state = State.IMPLEMENTING

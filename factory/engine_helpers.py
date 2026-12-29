@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -103,11 +105,21 @@ def ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> boo
     return any(matches_glob(p, g) for p in changed for g in cfg.ui_evidence.path_globs)
 
 
-def collect_pngs(wt: Path, cfg: RepoConfig) -> list[Path]:
-    if cfg.ui_evidence is None:
+def snapshot_pngs(ctx: StageContext, state: RunState) -> list[Path]:
+    """Accept only the complete set of files saved with this run's visual check."""
+    root = ctx.store.results_dir.resolve()
+    files = []
+    try:
+        for name, digest in state.ui_snapshot.items():
+            path = root / name
+            if path.resolve() != path or not path.is_relative_to(root) or path.suffix != ".png":
+                return []
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                return []
+            files.append(path)
+    except OSError:
         return []
-    out_dir = wt / cfg.ui_evidence.output_dir
-    return sorted(p for p in out_dir.rglob("*.png") if p.is_file()) if out_dir.is_dir() else []
+    return files
 
 
 def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> str | None:
@@ -141,10 +153,32 @@ def run_cmd(
 
 
 def capture_ui(ctx: StageContext, wt: Path, state: RunState, log_name: str) -> tuple[bool, str, str | None]:
-    if not ctx.repo_cfg.commands.get("ui_evidence"):
+    state.ui_snapshot = {}
+    cfg = ctx.repo_cfg.ui_evidence
+    if not cfg or not ctx.repo_cfg.commands.get("ui_evidence"):
         return True, "", None
     with hold_operation(ctx, wt, state, "ui_evidence") as fds:
-        return run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
+        ok, err, log = run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
+        if not ok:
+            return ok, err, log
+        source = wt / cfg.output_dir
+        root = ctx.store.results_dir
+        manifest = {}
+        try:
+            shots = sorted(p for p in source.rglob("*.png") if p.is_file())
+            snapshot = Path(tempfile.mkdtemp(prefix=Path(log_name).stem + "-", dir=root))
+            for shot in shots:
+                if shot.is_symlink():
+                    return False, f"Invalid screenshot symlink: {shot}", log
+                target = snapshot / shot.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                data = shot.read_bytes()
+                target.write_bytes(data)
+                manifest[str(target.relative_to(root))] = hashlib.sha256(data).hexdigest()
+        except OSError as exc:
+            return False, f"Failed to snapshot UI evidence: {exc}", log
+        state.ui_snapshot = manifest
+        return True, "", log
 
 
 def run_gates_and_redlines(

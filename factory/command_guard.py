@@ -26,6 +26,15 @@ def _leader_running(proc: subprocess.Popen[bytes]) -> bool:
     # Leave the leader waitable until after killpg so its PGID cannot be reused.
     if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
         flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        # This isolated guard owns only the leader and its adopted descendants.
+        # Bound each drain so a busy fork loop cannot starve timeout/cancellation.
+        for _ in range(256):
+            exited = os.waitid(os.P_ALL, 0, flags)
+            if exited is None:
+                return True
+            if exited.si_pid == proc.pid:
+                return False
+            os.waitpid(exited.si_pid, 0)
         return os.waitid(os.P_PID, proc.pid, flags) is None
     return proc.poll() is None
 
