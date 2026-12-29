@@ -23,6 +23,7 @@ from factory.states import State
 from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
+_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
 _GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
 _PR_SHA_SYNC_MAX_ATTEMPTS = 4
 _PR_SHA_SYNC_RETRY_DELAY_SEC = 2.0
@@ -136,27 +137,41 @@ def run_gates_and_redlines(
     return (False, redline_err, logs, "REDLINE_VIOLATION") if redline_err else (True, "", logs, None)
 
 
+def _redact_url_credentials(text: str) -> str:
+    return _CRED_URL_RE.sub(r"\1***@", text)
+
+
 def _remote_branch_exists(wt: Path, branch: str) -> bool:
-    """Return True if `origin` already publishes `refs/heads/<branch>`; raise GitError on failure."""
+    """Return True if any `origin` push target publishes `refs/heads/<branch>`; raise GitError on failure."""
     env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=wt)
     remote = subprocess.run(
-        ["git", "-C", str(wt), "remote", "get-url", "origin"],
+        ["git", "-C", str(wt), "remote", "get-url", "--push", "--all", "origin"],
         capture_output=True, text=True, env=env, check=False, timeout=30,
     )
     if remote.returncode != 0:
         return False
+    targets = list(dict.fromkeys(ln.strip() for ln in remote.stdout.splitlines() if ln.strip()))
+    if not targets:
+        return False
     ref = f"refs/heads/{branch}"
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(wt), "ls-remote", "--heads", "origin", ref],
-            capture_output=True, text=True, env=env, check=False, timeout=60,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise git_ops.GitError(f"git ls-remote --heads origin {ref} timed out after 60s") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        raise git_ops.GitError(f"git ls-remote --heads origin {ref} failed (rc={proc.returncode}): {detail}")
-    return any(len(parts := ln.split()) >= 2 and parts[-1] == ref for ln in proc.stdout.splitlines())
+    for idx, target in enumerate(targets, 1):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(wt), "ls-remote", "--heads", target, ref],
+                capture_output=True, text=True, env=env, check=False, timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise git_ops.GitError(
+                f"git ls-remote --heads origin push target #{idx} {ref} timed out after 60s"
+            ) from exc
+        if proc.returncode != 0:
+            detail = _redact_url_credentials((proc.stderr or proc.stdout).strip())
+            raise git_ops.GitError(
+                f"git ls-remote --heads origin push target #{idx} {ref} failed (rc={proc.returncode}): {detail}"
+            )
+        if any(len(parts := ln.split()) >= 2 and parts[-1] == ref for ln in proc.stdout.splitlines()):
+            return True
+    return False
 
 
 def commit_and_verify(
@@ -333,8 +348,7 @@ def check_pr_before_review(
             f"(mergeable={pr.mergeable!r}, merge_state_status={pr.merge_state_status!r})",
             [],
             suggested_actions=[
-                f"Resolve conflicts against {state.base_branch} in worktree {wt}, "
-                "then run factory.cli resume --reverify --detach"
+                f"Resolve conflicts against {state.base_branch} in worktree {wt}."
             ],
         )
     return None

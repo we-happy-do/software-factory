@@ -133,13 +133,8 @@ def _matches_ratchet_path(rel_path: str, ratchet_paths: Sequence[str]) -> bool:
 
 def _collect_diff_entries(worktree: Path, merge_base: str) -> list[tuple[str, str, str | None]]:
     entries: list[tuple[str, str, str | None]] = []
-    tokens = [
-        t
-        for t in _run_git_bytes(
-            worktree, ["diff", "--name-status", "-M", "-z", merge_base]
-        ).stdout.split(b"\0")
-        if t
-    ]
+    raw = _run_git_bytes(worktree, ["diff", "--name-status", "-M", "-z", merge_base]).stdout
+    tokens = [t for t in raw.split(b"\0") if t]
     idx = 0
     while idx + 1 < len(tokens):
         status = tokens[idx].decode("utf-8", errors="replace")
@@ -342,25 +337,33 @@ def push_branch(worktree: Path, branch: str, *, force_with_lease: bool = False) 
 
 def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
     """Fetch `origin/<base_branch>` if available and rebase onto it; auto-abort on conflict."""
-    wt = Path(worktree)
+    wt, norm_base = Path(worktree), base_branch.strip().removeprefix("origin/")
     if _run_git_bytes(wt, ["remote", "get-url", "origin"], check=False).returncode == 0:
-        _run_git_bytes(wt, ["fetch", "origin", base_branch])
-        target_ref = f"origin/{base_branch}"
+        _run_git_bytes(wt, ["fetch", "origin", norm_base])
+        target_ref = f"origin/{norm_base}"
     else:
-        target_ref = _resolve_base_ref(wt, base_branch)
-
+        target_ref = _resolve_base_ref(wt, norm_base)
+    anc = _run_git_bytes(wt, ["merge-base", "--is-ancestor", target_ref, "HEAD"], check=False)
+    if anc.returncode == 0:
+        return True, f"Already up to date with {target_ref}"
+    if anc.returncode != 1:
+        detail = (anc.stderr or anc.stdout).decode("utf-8", errors="replace").strip()
+        raise GitError(f"git merge-base --is-ancestor {target_ref} HEAD failed (rc={anc.returncode}): {detail}")
+    if _run_git_text(wt, ["rev-list", "--merges", f"{target_ref}..HEAD"]):
+        raise GitError(
+            f"Cannot safely rebase onto {target_ref}: branch contains merge commits; resolve manually and resume"
+        )
     proc = _run_git_bytes(wt, ["rebase", target_ref], check=False)
     if proc.returncode == 0:
         out = (proc.stdout or proc.stderr).decode("utf-8", errors="replace").strip()
         return True, out or f"Rebased cleanly onto {target_ref}"
-
     unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
     conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
     detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
     _run_git_bytes(wt, ["rebase", "--abort"], check=False)
     if conflicted:
         return False, f"Rebase conflict on {', '.join(conflicted)}: {detail}"
-    return False, f"Rebase failed against {target_ref}: {detail}"
+    raise GitError(f"Rebase failed against {target_ref}: {detail}")
 
 
 def changed_files_from_base(worktree: Path, base_branch: str) -> list[str]:

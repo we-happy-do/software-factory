@@ -1890,6 +1890,19 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 self.assertEqual(final_state.state, State.MERGED)
                 self.assertEqual(review_calls, 1)
                 self.assertEqual(push_force_flags, [False])
+                self.assertIsNotNone(final_state.head_sha)
+                merged_readme = subprocess.run(
+                    ["git", "-C", str(origin_bare), "show", f"{final_state.head_sha}:README.md"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                expected_readme = (
+                    "# Demo Repo\nupstream conflict line\nfeature conflict line\nhuman extra edit\n"
+                    if leave_uncommitted
+                    else "# Demo Repo\nupstream conflict line\nfeature conflict line\n"
+                )
+                self.assertEqual(merged_readme, expected_readme)
 
     def test_pre_verify_rebase_git_error_escalates_and_plain_resume_retries_in_place(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-preverify-giterr-") as td:
@@ -2676,6 +2689,33 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertGreaterEqual(scm.pr_status_calls, 2)
             self.assertEqual(len(sleeps2), scm.pr_status_calls - 1)
             self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+
+    def test_remote_branch_exists_uses_push_urls_and_redacts_credentials(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-pushurl-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, _ = _create_temp_git_env(tmp)
+            push_bare = tmp / "push-target.git"
+            subprocess.run(["git", "init", "--bare", str(push_bare)], check=True, capture_output=True)
+
+            ws = git_ops.prepare_worktree(target_repo, "20261229-073001-pushurl", "pushurl-demo", "main")
+            wt = ws.worktree_path
+            (wt / "PUSHURL.txt").write_text("pushurl test\n", encoding="utf-8")
+            git_ops.commit_changes(wt, "main", "feat(demo): pushurl test")
+
+            # Configure a separate pushurl where the branch IS published (while fetch origin does NOT have it)
+            _git(wt, "remote", "set-url", "--push", "origin", str(push_bare))
+            git_ops.push_branch(wt, ws.branch, force_with_lease=False)
+
+            # Verify fetch origin does not have the branch, but _remote_branch_exists detects it on pushurl
+            fetch_heads = _git(origin_bare, "for-each-ref", "--format=%(refname)", f"refs/heads/{ws.branch}")
+            self.assertEqual(fetch_heads, "")
+            self.assertTrue(engine_helpers._remote_branch_exists(wt, ws.branch))
+
+            # Configure an unreachable pushurl containing credentials and ensure credentials are never leaked
+            _git(wt, "remote", "set-url", "--push", "origin", "https://user:s3cr3t-token@127.0.0.1:1/repo.git")
+            with self.assertRaises(git_ops.GitError) as ctx:
+                engine_helpers._remote_branch_exists(wt, ws.branch)
+            self.assertNotIn("s3cr3t-token", str(ctx.exception))
 
 
 if __name__ == "__main__":
