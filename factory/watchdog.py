@@ -26,7 +26,7 @@ SUPERVISOR_PID_FILE = "supervisor.pid"
 WORKER_PID_FILE = "worker.pid"
 PRE_EXECUTION_STATES: frozenset[State] = frozenset({State.INTAKE, State.DESIGNING})
 WATCHDOG_EXECUTION_STATES: frozenset[State] = (
-    ACTIVE_STATES - PRE_EXECUTION_STATES - frozenset({State.DESIGN_FROZEN})
+    ACTIVE_STATES - PRE_EXECUTION_STATES - frozenset({State.DESIGN_FROZEN, State.QUEUED})
 )
 
 _DETACH_BOOT = (
@@ -158,7 +158,7 @@ def _is_eligible_for_escalation(
 ) -> bool:
     if state.state in WATCHDOG_EXECUTION_STATES:
         return True
-    if state.state == State.DESIGN_FROZEN:
+    if state.state in {State.DESIGN_FROZEN, State.QUEUED}:
         if not require_pid_for_design_frozen:
             return True
         return (store.run_dir / WORKER_PID_FILE).is_file() or (store.run_dir / SUPERVISOR_PID_FILE).is_file()

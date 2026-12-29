@@ -1738,6 +1738,54 @@ Placeholder builder notes.
         self.assertIn(result_path, tight_brief)
         self.assertTrue(tight_brief.rstrip().endswith("```"))
 
+    def test_queued_transitions_workspace_ready_and_resumed_target(self) -> None:
+        from factory.queue_scheduler import (
+            activate_queued_resume,
+            enqueue_run,
+            park_resumed_in_queue,
+        )
+
+        cfg = _make_repo_cfg()
+        frozen = RunState(run_id="r-q1", repo_name="traceboard", state=State.DESIGN_FROZEN)
+        queued = enqueue_run(
+            frozen,
+            queued_at="2026-12-29T01:00:00Z",
+            block_reason="CONCURRENCY_LIMIT",
+        )
+        self.assertEqual(queued.state, State.QUEUED)
+
+        ready = on_workspace_ready(
+            queued,
+            worktree_path="/tmp/wt-q1",
+            branch="factory/q1",
+            intake=_make_intake(frozen=True),
+        )
+        self.assertEqual(ready.state, State.WORKSPACE_READY)
+        self.assertIsNone(ready.queued_at)
+        self.assertIsNone(ready.queue_block_reason)
+
+        # WAITING_HUMAN -> QUEUED -> REVIEWING via park_resumed_in_queue & activate_queued_resume
+        paused = escalate(_make_state_in_reviewing(), "NEEDS_HUMAN", "Confirm fix", [])
+        paused.state = State.WAITING_HUMAN
+        resumed = apply_resume(paused, cfg, decision_note="Go ahead")
+        parked = park_resumed_in_queue(
+            paused,
+            resumed,
+            queued_at="2026-12-29T01:10:00Z",
+            block_reason="REPO_BUSY",
+        )
+        self.assertEqual(parked.state, State.QUEUED)
+        self.assertEqual(parked.resume_target_state, State.REVIEWING)
+
+        with self.assertRaises(InvalidTransitionError):
+            on_workspace_ready(parked, worktree_path="/tmp/wt-q1", branch="factory/q1")
+
+        activated = activate_queued_resume(parked)
+        self.assertEqual(activated.state, State.REVIEWING)
+        self.assertIsNone(activated.resume_target_state)
+        self.assertIsNone(activated.queued_at)
+        self.assertIsNone(activated.queue_block_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

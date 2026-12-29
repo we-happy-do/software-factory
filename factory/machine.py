@@ -145,14 +145,18 @@ def on_workspace_ready(
     state: RunState, *, worktree_path: str, branch: str, created_worktree_by_factory: bool = True,
     base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None,
 ) -> RunState:
-    """Transition DESIGN_FROZEN -> WORKSPACE_READY once worktree and setup succeed."""
-    _require_state(state, State.DESIGN_FROZEN, "on_workspace_ready")
+    """Transition DESIGN_FROZEN or QUEUED (non-resume) -> WORKSPACE_READY once setup succeeds."""
+    if state.state not in {State.DESIGN_FROZEN, State.QUEUED}:
+        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "on_workspace_ready requires DESIGN_FROZEN or QUEUED")
+    if state.state == State.QUEUED and state.resume_target_state is not None:
+        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "queued resume must use activate_queued_resume")
     if intake is not None and not intake.design.frozen:
         raise ValueError("Cannot advance to WORKSPACE_READY while intake.design.frozen is False")
     if not worktree_path.strip() or not branch.strip():
         raise ValueError("worktree_path and branch must be non-empty")
     nxt = _transition(state, State.WORKSPACE_READY, "workspace_ready", branch=branch.strip())
     nxt.worktree_path, nxt.branch, nxt.created_worktree_by_factory = worktree_path.strip(), branch.strip(), created_worktree_by_factory
+    nxt.queued_at = nxt.queue_block_reason = None
     if base_branch and base_branch.strip():
         nxt.base_branch = base_branch.strip()
     if initial_tree_fp is not None:

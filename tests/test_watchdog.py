@@ -286,6 +286,7 @@ class TestWatchdog(unittest.TestCase):
                 State.INTAKE,
                 State.DESIGNING,
                 State.DESIGN_FROZEN,
+                State.QUEUED,
                 State.WAITING_HUMAN,
                 State.ESCALATED,
                 State.MERGED,

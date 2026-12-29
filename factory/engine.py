@@ -46,6 +46,7 @@ from factory.models import (
     RunState,
     StageResult,
 )
+from factory.queue_scheduler import activate_queued_resume
 from factory.reporting import finalize_run_reports_and_notify, notify_paseo_caller
 from factory.runner.base import AgentRunner, RunnerError
 from factory.scm.base import SCMAdapter
@@ -328,6 +329,12 @@ class FactoryEngine:
 
     def _step(self, ctx: StageContext, state: RunState) -> RunState:
         st = state.state
+        if st == State.QUEUED:
+            return (
+                activate_queued_resume(state)
+                if state.resume_target_state is not None
+                else handle_workspace_ready(ctx, state)
+            )
         if st == State.DESIGN_FROZEN:
             return handle_workspace_ready(ctx, state)
         if st == State.WORKSPACE_READY:

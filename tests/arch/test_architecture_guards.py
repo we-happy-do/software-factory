@@ -25,17 +25,20 @@ MODULE_LAYERS: dict[str, str] = {
     # L0: Root package, pure domain models, state enum/transitions, Runner & SCM Protocols
     "factory": "L0",
     "factory.models": "L0",
+    "factory.queue_models": "L0",
     "factory.states": "L0",
     "factory.runner.base": "L0",
     "factory.scm.base": "L0",
     # L1: Low-level boundaries & infrastructure (atomic IO/lock, config merge, git ops, cmd runner, notify)
     "factory.store": "L1",
+    "factory.queue_store": "L1",
     "factory.repo_registry": "L1",
     "factory.git_ops": "L1",
     "factory.cmd_runner": "L1",
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
+    "factory.queue_scheduler": "L2",
     "factory.csr_bridge": "L2",
     "factory.context_pack": "L2",
     # L3: External tool/platform adapters (paseo confined to runner.paseo, gh confined to scm.github)
@@ -50,6 +53,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.reporting": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
+    "factory.queue_relay": "L4",
     "factory.cli": "L4",
     "factory.cli_stubs": "L4",
 }
@@ -665,6 +669,7 @@ class TestArchitectureGuards(unittest.TestCase):
             "stage_skills",
             "csr",
             "budgets",
+            "queue",
             "redlines",
             "notifications",
         ):
@@ -675,6 +680,10 @@ class TestArchitectureGuards(unittest.TestCase):
             True,
             "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
         )
+        defaults_queue = defaults["queue"]
+        self.assertIsInstance(defaults_queue, dict, "[ARCH-008] defaults.queue 必须为 JSON 对象。")
+        for qkey in ("max_concurrent_runs", "weight", "concurrency_group", "auto_pull_on_merge"):
+            self.assertIn(qkey, defaults_queue, f"[ARCH-008] defaults.queue 缺少字段 `{qkey}`。")
 
         repos = data["repos"]
         for repo_name in ("traceboard", "winwin", "code-swarm-review", "software-factory"):
@@ -694,6 +703,16 @@ class TestArchitectureGuards(unittest.TestCase):
                 entry["commands"],
                 f"[ARCH-008] repos.{repo_name}.commands 不得包含已废弃的 `pr_commits_check`。",
             )
+        self.assertEqual(
+            repos["traceboard"].get("queue", {}).get("concurrency_group"),
+            "heavy-web",
+            "[ARCH-008] traceboard.queue.concurrency_group 须为 'heavy-web'。",
+        )
+        self.assertEqual(
+            repos["winwin"].get("queue", {}).get("concurrency_group"),
+            "heavy-web",
+            "[ARCH-008] winwin.queue.concurrency_group 须为 'heavy-web'。",
+        )
         self.assertIsNone(
             repos["winwin"]["ui_evidence"],
             "[ARCH-008] 私有仓 winwin.ui_evidence 默认须保持 null。",

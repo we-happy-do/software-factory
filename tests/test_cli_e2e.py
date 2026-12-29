@@ -361,7 +361,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
             rc, freeze_out, _ = _invoke_cli(["freeze", "--run", str(run_dir)])
             self.assertEqual(rc, 0, freeze_out)
 
-            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+            with mock.patch.dict(
+                os.environ,
+                {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
+            ):
                 rc, detach_out, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])
             self.assertEqual(rc, 0, detach_out)
             self.assertTrue(detach_out["ok"])
@@ -429,7 +432,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
             decision_file = tmp_path / "decision.md"
             decision_file.write_text("Approved ratchet bump + extra round.\n", encoding="utf-8")
 
-            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+            with mock.patch.dict(
+                os.environ,
+                {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
+            ):
                 rc, res_out, _ = _invoke_cli(
                     [
                         "resume",
@@ -493,9 +499,13 @@ class TestFactoryCLIE2E(unittest.TestCase):
             abort_runner = _RecordingAbortRunner()
             register_runner("paseo", lambda **_: abort_runner)
             try:
-                rc, ab_out, _ = _invoke_cli(
-                    ["abort", "--run", str(run_dir), "--reason", "operator cancelled"]
-                )
+                with (
+                    mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(tmp_path / "queue")}),
+                    mock.patch("factory.cli.queue_relay.on_worker_exit", return_value={"auto_pull": None, "dispatched": []}),
+                ):
+                    rc, ab_out, _ = _invoke_cli(
+                        ["abort", "--run", str(run_dir), "--reason", "operator cancelled"]
+                    )
             finally:
                 unregister_runner("paseo")
                 if sleeper.poll() is None:
@@ -683,7 +693,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
             store = RunStore(run_dir)
 
             # 1. run --detach while worker.lock is held fails with RUN_ALREADY_LOCKED
-            with store.acquire_lock():
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(tmp_path / "queue")}),
+                store.acquire_lock(),
+            ):
                 rc_locked, out_locked, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])
             self.assertNotEqual(rc_locked, 0)
             self.assertFalse(out_locked["ok"])
@@ -696,7 +709,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
             )
             (run_dir / "worker.pid").write_text(f"{unrelated.pid}\n", encoding="utf-8")
             try:
-                with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                with mock.patch.dict(
+                    os.environ,
+                    {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
+                ):
                     rc_ab, out_ab, _ = _invoke_cli(["abort", "--run", str(run_dir), "--reason", "stale pid check"])
                 self.assertEqual(rc_ab, 0, out_ab)
                 self.assertIsNone(out_ab["terminated_pid"])
@@ -793,12 +809,14 @@ class TestFactoryCLIE2E(unittest.TestCase):
 
             env_clean = {k: v for k, v in os.environ.items() if k not in {"FACTORY_TEST_STUB_MODE", "FACTORY_SYNC_SKILLS_SCRIPT"}}
             env_clean["HOME"] = str(fake_home)
+            env_clean["FACTORY_QUEUE_DIR"] = str(tmp_path / "queue")
             register_runner("paseo", lambda **_: _RecordingAbortRunner())
             register_scm_adapter("github", lambda **_: _HealthySCMStub())
             try:
                 with (
                     mock.patch.dict(os.environ, env_clean, clear=True),
                     mock.patch("factory.cli.FactoryEngine", _FakeEngine),
+                    mock.patch("factory.cli.queue_relay.on_worker_exit", return_value={"auto_pull": None, "dispatched": []}),
                 ):
                     rc_run, out_run, _ = _invoke_cli(["run", "--run", str(run_dir)])
             finally:
@@ -822,17 +840,26 @@ class TestFactoryCLIE2E(unittest.TestCase):
         sub_flags: dict[str, set[str]] = {}
         sub_required: dict[str, set[str]] = {}
         sub_mutex_required: dict[str, list[set[str]]] = {}
-        for name, subparser in subparsers_action.choices.items():
+
+        def _collect_parser(prefix: str, sp: argparse.ArgumentParser) -> None:
+            nested = next(
+                (a for a in sp._actions if isinstance(a, argparse._SubParsersAction)),
+                None,
+            )
+            if nested is not None:
+                for child_name, child_sp in nested.choices.items():
+                    _collect_parser(f"{prefix} {child_name}", child_sp)
+                return
             flags: set[str] = set()
             req: set[str] = set()
-            for act in subparser._actions:
+            for act in sp._actions:
                 for opt in act.option_strings:
                     if opt.startswith("--"):
                         flags.add(opt)
                         if act.required:
                             req.add(opt)
             mutex_groups: list[set[str]] = []
-            for grp in getattr(subparser, "_mutually_exclusive_groups", []):
+            for grp in getattr(sp, "_mutually_exclusive_groups", []):
                 if grp.required:
                     grp_flags = {
                         opt
@@ -842,9 +869,12 @@ class TestFactoryCLIE2E(unittest.TestCase):
                     }
                     if grp_flags:
                         mutex_groups.append(grp_flags)
-            sub_flags[name] = flags
-            sub_required[name] = req
-            sub_mutex_required[name] = mutex_groups
+            sub_flags[prefix] = flags
+            sub_required[prefix] = req
+            sub_mutex_required[prefix] = mutex_groups
+
+        for name, subparser in subparsers_action.choices.items():
+            _collect_parser(name, subparser)
 
         root = Path(__file__).resolve().parents[1]
         skill_doc = root / "skills" / "factory-deliver" / "SKILL.md"
@@ -859,16 +889,24 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertIn(subcmd, texts[skill_doc], f"Subcommand {subcmd!r} missing from SKILL.md")
 
         cmd_re = re.compile(
-            r"python3\s+-m\s+factory\.cli\s+([a-z0-9-]+|<[a-z0-9_-]+>|--help)([^\n`]*)"
+            r"python3\s+-m\s+factory\.cli\s+([a-z0-9-]+|<[a-z0-9_-]+>|--help)(?:\s+([a-z0-9-]+))?([^\n`]*)"
         )
         flag_re = re.compile(r"(--[a-z][a-z0-9-]*)")
         all_known_flags = set().union(*sub_flags.values()) | {"--help"}
         matched_any_cmd = False
 
+        def _resolve_cmd(m: re.Match[str]) -> tuple[str, str]:
+            first = m.group(1)
+            second = m.group(2)
+            rest = m.group(3)
+            if second and f"{first} {second}" in sub_flags:
+                return f"{first} {second}", rest
+            return first, (f" {second}{rest}" if second else rest)
+
         for doc_path, text in texts.items():
             normalized = text.replace("\\\n", " ")
             for match in cmd_re.finditer(normalized):
-                subcmd = match.group(1)
+                subcmd, rest = _resolve_cmd(match)
                 if subcmd in {"<subcommand>", "--help"}:
                     continue
                 matched_any_cmd = True
@@ -877,7 +915,6 @@ class TestFactoryCLIE2E(unittest.TestCase):
                     sub_flags,
                     f"Unknown subcommand {subcmd!r} referenced in {doc_path.relative_to(root)}",
                 )
-                rest = match.group(2)
                 used_flags = set(flag_re.findall(rest))
                 allowed = sub_flags[subcmd] | {"--help"}
                 for flg in used_flags:
@@ -916,10 +953,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
             )
             normalized_block = block.replace("\\\n", " ")
             for cmd_match in cmd_re.finditer(normalized_block):
-                subcmd = cmd_match.group(1)
+                subcmd, rest = _resolve_cmd(cmd_match)
                 if subcmd in {"<subcommand>", "--help"}:
                     continue
-                used_flags = set(flag_re.findall(cmd_match.group(2)))
+                used_flags = set(flag_re.findall(rest))
                 if "--help" in used_flags:
                     continue
                 missing = sub_required[subcmd] - used_flags

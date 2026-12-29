@@ -16,15 +16,28 @@ from unittest import mock
 from factory.cmd_runner import CommandResult, load_safe_env_template, run_logged_command
 from factory.models import (
     DesignRef,
+    EscalationInfo,
     IntakeSource,
     IntakeSpec,
+    QueueConfig,
+    RepoConfig,
     RunState,
     TargetRepoRef,
 )
 from factory.notify import send_desktop_notification
+from factory.queue_models import QueueRegistryEntry
+from factory.queue_store import (
+    QueueStore,
+    fast_forward_main_repo,
+    is_pid_alive,
+    parse_other_pid,
+    probe_worker_lock,
+    resolve_queue_dir,
+)
 from factory.repo_registry import (
     ConfigError,
     list_registered_repo_names,
+    load_all_repo_configs,
     load_repo_config,
     validate_template_env_paths,
 )
@@ -826,6 +839,166 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             example_config_path=example_cfg_path,
                         )
 
+    def test_queue_config_three_layer_merge_and_load_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tb_repo = tmp_path / "traceboard"
+            ww_repo = tmp_path / "winwin"
+            csr_repo = tmp_path / "code-swarm-review"
+            sf_repo = tmp_path / "software-factory"
+            for repo_dir in (tb_repo, ww_repo, csr_repo, sf_repo):
+                repo_dir.mkdir()
+
+            # Baseline from example config (with missing user config file and isolated HOME)
+            missing_user_cfg = tmp_path / "nonexistent-repos.json"
+            with mock.patch.dict(os.environ, {"HOME": str(tmp_path)}):
+                base_defaults_q, base_repos = load_all_repo_configs(
+                    user_config_path=missing_user_cfg,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(
+                base_defaults_q,
+                QueueConfig(
+                    max_concurrent_runs=2,
+                    weight=1,
+                    concurrency_group=None,
+                    auto_pull_on_merge=True,
+                    state_dir=None,
+                ),
+            )
+            self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
+            self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
+            self.assertIsNone(base_repos["code-swarm-review"].queue.concurrency_group)
+            self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 2)
+            self.assertEqual(base_repos["traceboard"].queue.weight, 1)
+            self.assertTrue(base_repos["traceboard"].queue.auto_pull_on_merge)
+
+            # Layer 2: user config overrides defaults.queue.max_concurrent_runs=3 and state_dir with ~
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg = {
+                "version": 1,
+                "defaults": {
+                    "queue": {
+                        "max_concurrent_runs": 3,
+                        "state_dir": "~/custom-factory-queue-state",
+                    }
+                },
+                "repos": {
+                    "traceboard": {"root": str(tb_repo)},
+                    "winwin": {"root": str(ww_repo)},
+                    "code-swarm-review": {"root": str(csr_repo)},
+                    "software-factory": {"root": str(sf_repo)},
+                },
+            }
+            user_cfg_path.write_text(json.dumps(user_cfg), encoding="utf-8")
+
+            # Layer 3: repo-level .factory/repo.json overrides weight=2 and strips concurrency_group
+            (tb_repo / ".factory").mkdir()
+            (tb_repo / ".factory" / "repo.json").write_text(
+                json.dumps({"queue": {"weight": 2}}),
+                encoding="utf-8",
+            )
+            (ww_repo / ".factory").mkdir()
+            (ww_repo / ".factory" / "repo.json").write_text(
+                json.dumps({"queue": {"concurrency_group": "  heavy-web  "}}),
+                encoding="utf-8",
+            )
+
+            defaults_q, repo_configs = load_all_repo_configs(
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            expected_state_dir = str(Path("~/custom-factory-queue-state").expanduser())
+            self.assertEqual(defaults_q.max_concurrent_runs, 3)
+            self.assertEqual(defaults_q.weight, 1)
+            self.assertIsNone(defaults_q.concurrency_group)
+            self.assertTrue(defaults_q.auto_pull_on_merge)
+            self.assertEqual(defaults_q.state_dir, expected_state_dir)
+
+            self.assertEqual(repo_configs["traceboard"].queue.max_concurrent_runs, 3)
+            self.assertEqual(repo_configs["traceboard"].queue.weight, 2)
+            self.assertEqual(repo_configs["traceboard"].queue.concurrency_group, "heavy-web")
+            self.assertTrue(repo_configs["traceboard"].queue.auto_pull_on_merge)
+            self.assertEqual(repo_configs["traceboard"].queue.state_dir, expected_state_dir)
+
+            self.assertEqual(repo_configs["winwin"].queue.max_concurrent_runs, 3)
+            self.assertEqual(repo_configs["winwin"].queue.weight, 1)
+            self.assertEqual(repo_configs["winwin"].queue.concurrency_group, "heavy-web")
+
+            single_tb = load_repo_config(
+                "traceboard",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(single_tb, repo_configs["traceboard"])
+
+    def test_queue_config_invalid_values_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "traceboard-local"
+            target_repo.mkdir()
+            (target_repo / ".factory").mkdir()
+
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {"traceboard": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            invalid_queue_payloads: list[object] = [
+                {"max_concurrent_runs": 0},
+                {"max_concurrent_runs": -1},
+                {"max_concurrent_runs": True},
+                {"weight": 0},
+                {"weight": -2},
+                {"weight": False},
+                {"concurrency_group": "   "},
+                {"concurrency_group": ""},
+                {"concurrency_group": 123},
+                {"auto_pull_on_merge": "yes"},
+                {"auto_pull_on_merge": 1},
+                {"state_dir": "   "},
+                {"state_dir": ""},
+                {"state_dir": 456},
+                "not-a-dict",
+            ]
+            for bad_queue in invalid_queue_payloads:
+                with self.subTest(bad_queue=bad_queue):
+                    (target_repo / ".factory" / "repo.json").write_text(
+                        json.dumps({"queue": bad_queue}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+            # Invalid defaults.queue in user config must also fail closed in load_all_repo_configs
+            (target_repo / ".factory" / "repo.json").write_text(
+                json.dumps({}), encoding="utf-8"
+            )
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"max_concurrent_runs": 0}},
+                        "repos": {"traceboard": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_all_repo_configs(
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
 
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:
@@ -892,6 +1065,311 @@ class TestCmdRunnerAndNotify(unittest.TestCase):
             mock.patch("factory.notify.subprocess.run", side_effect=OSError("no dbus")),
         ):
             self.assertFalse(send_desktop_notification("Done", "PR merged"))
+
+
+class TestQueueStoreAndFastForward(unittest.TestCase):
+    def test_resolve_queue_dir_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_dir = tmp_path / "from-env"
+            state_dir = tmp_path / "from-defaults"
+            cfg_path = tmp_path / "cfg-dir" / "repos.json"
+
+            # 1. FACTORY_QUEUE_DIR wins over everything
+            with mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(env_dir)}, clear=False):
+                resolved = resolve_queue_dir(
+                    defaults_queue=QueueConfig(state_dir=str(state_dir)),
+                    config_path=cfg_path,
+                )
+            self.assertEqual(resolved, env_dir.resolve())
+
+            # 2. defaults_queue.state_dir wins over config_path and home default
+            with mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": ""}, clear=False):
+                resolved = resolve_queue_dir(
+                    defaults_queue=QueueConfig(state_dir=str(state_dir)),
+                    config_path=cfg_path,
+                )
+            self.assertEqual(resolved, state_dir.resolve())
+
+            # 3. config_path.parent / ".factory-queue" wins over home default
+            with mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": "   "}, clear=False):
+                resolved = resolve_queue_dir(
+                    defaults_queue=QueueConfig(state_dir=None),
+                    config_path=cfg_path,
+                )
+            self.assertEqual(resolved, (cfg_path.parent / ".factory-queue").resolve())
+
+            # 4. Fallback to ~/.config/software-factory/queue
+            env_copy = os.environ.copy()
+            env_copy.pop("FACTORY_QUEUE_DIR", None)
+            with mock.patch.dict(os.environ, env_copy, clear=True):
+                resolved = resolve_queue_dir(defaults_queue=None, config_path=None)
+            self.assertEqual(
+                resolved,
+                (Path.home() / ".config" / "software-factory" / "queue").resolve(),
+            )
+
+    def test_queue_store_registry_discovery_stale_pid_and_corrupt_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            queue_dir = tmp_path / "queue-state"
+            repo_a = tmp_path / "repo-a"
+            repo_b = tmp_path / "repo-b"
+            (repo_a / ".factory" / "runs").mkdir(parents=True)
+            (repo_b / ".factory" / "runs").mkdir(parents=True)
+
+            repo_configs = {
+                "repo-a": RepoConfig(
+                    name="repo-a",
+                    root=str(repo_a),
+                    queue=QueueConfig(weight=2, concurrency_group="heavy-web"),
+                ),
+                "repo-b": RepoConfig(
+                    name="repo-b",
+                    root=str(repo_b),
+                    queue=QueueConfig(weight=1, concurrency_group=None),
+                ),
+            }
+
+            qstore = QueueStore(queue_dir)
+
+            # Spawn and reap a short-lived child to get a guaranteed dead PID
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead_proc.wait(timeout=5)
+            dead_pid = dead_proc.pid
+            self.assertFalse(is_pid_alive(dead_pid))
+            self.assertFalse(is_pid_alive(0))
+            self.assertFalse(is_pid_alive(-42))
+            self.assertTrue(is_pid_alive(os.getpid()))
+            with (
+                mock.patch("factory.queue_store.os.kill", return_value=None),
+                mock.patch.object(Path, "is_dir", return_value=True),
+                mock.patch.object(Path, "read_text", return_value="99999 (my (zombie)) Z 1 2 3\n"),
+            ):
+                self.assertFalse(is_pid_alive(99999))
+            self.assertIsNone(parse_other_pid(f"pid={os.getpid()}\n"))
+            self.assertEqual(parse_other_pid(f"pid={dead_pid}\n"), dead_pid)
+
+            # Run 1: registered in repo-a with stale dispatched_pid
+            run1_dir = repo_a / ".factory" / "runs" / "run-1"
+            RunStore(run1_dir).save_state(
+                RunState(
+                    run_id="run-1",
+                    repo_name="repo-a",
+                    state=State.QUEUED,
+                    depends_on=["run-2"],
+                    created_at="2026-12-29T00:00:00Z",
+                    updated_at="2026-12-29T00:01:00Z",
+                    queued_at="2026-12-29T00:01:00Z",
+                )
+            )
+            qstore.upsert_entry(
+                QueueRegistryEntry(
+                    run_id="run-1",
+                    repo_name="repo-a",
+                    run_dir=str(run1_dir),
+                    registered_at="2026-12-29T00:01:00Z",
+                )
+            )
+            qstore.mark_dispatched("run-1", dead_pid, "2026-12-29T00:02:00Z")
+
+            # Run 2: unregistered on disk in repo-b (with escalation metadata)
+            run2_dir = repo_b / ".factory" / "runs" / "run-2"
+            RunStore(run2_dir).save_state(
+                RunState(
+                    run_id="run-2",
+                    repo_name="repo-b",
+                    state=State.WAITING_HUMAN,
+                    created_at="2026-12-29T00:00:00Z",
+                    updated_at="2026-12-29T00:03:00Z",
+                    escalation=EscalationInfo(
+                        code="NEED_APPROVAL",
+                        reason="Waiting for human sign-off",
+                        paused_from_state=State.REVIEWING,
+                    ),
+                )
+            )
+
+            # Non-directory entry inside runs/ should be ignored
+            (repo_b / ".factory" / "runs" / "README.txt").write_text("ignore me", encoding="utf-8")
+
+            # Run 3: corrupt state.json in repo-a must not crash discovery
+            corrupt_dir = repo_a / ".factory" / "runs" / "run-corrupt"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "state.json").write_text("{truncated json", encoding="utf-8")
+
+            # Duplicate run_id across repo-a and repo-b -> reported in ambiguous_ids
+            dup_a = repo_a / ".factory" / "runs" / "dup-run"
+            dup_b = repo_b / ".factory" / "runs" / "dup-run"
+            RunStore(dup_a).save_state(RunState(run_id="dup-run", repo_name="repo-a", state=State.QUEUED))
+            RunStore(dup_b).save_state(RunState(run_id="dup-run", repo_name="repo-b", state=State.QUEUED))
+
+            with qstore.acquire_scheduler_lock():
+                snapshots, ambiguous_ids = qstore.discover_runs(repo_configs)
+
+            # Duplicate ID detected with both resolved directories
+            self.assertEqual(
+                ambiguous_ids,
+                {"dup-run": sorted([str(dup_a.resolve()), str(dup_b.resolve())])},
+            )
+
+            by_dir = {snap.run_dir: snap for snap in snapshots}
+            self.assertEqual(len(by_dir), 5)
+
+            # Stale dispatched_pid was detected and cleared both in snapshot and registry.json
+            snap1 = by_dir[str(run1_dir.resolve())]
+            self.assertEqual(snap1.run_id, "run-1")
+            self.assertEqual(snap1.state, State.QUEUED)
+            self.assertEqual(snap1.weight, 2)
+            self.assertEqual(snap1.concurrency_group, "heavy-web")
+            self.assertEqual(snap1.depends_on, ["run-2"])
+            self.assertIsNone(snap1.dispatched_pid)
+            self.assertFalse(snap1.is_locked)
+            self.assertIsNone(snap1.corrupt_error)
+
+            reloaded_reg = qstore.load_registry()
+            self.assertIsNone(reloaded_reg["run-1"].dispatched_pid)
+            self.assertIsNone(reloaded_reg["run-1"].dispatched_at)
+
+            # Unregistered run discovered with escalation info
+            snap2 = by_dir[str(run2_dir.resolve())]
+            self.assertEqual(snap2.run_id, "run-2")
+            self.assertEqual(snap2.state, State.WAITING_HUMAN)
+            self.assertEqual(snap2.weight, 1)
+            self.assertIsNone(snap2.concurrency_group)
+            self.assertEqual(snap2.escalation_code, "NEED_APPROVAL")
+            self.assertEqual(snap2.escalation_reason, "Waiting for human sign-off")
+            self.assertIsNone(snap2.corrupt_error)
+
+            # Corrupt run isolated with corrupt_error while healthy runs remain intact
+            snap_corrupt = by_dir[str(corrupt_dir.resolve())]
+            self.assertEqual(snap_corrupt.run_id, "run-corrupt")
+            self.assertEqual(snap_corrupt.state, State.ESCALATED)
+            self.assertIsNotNone(snap_corrupt.corrupt_error)
+
+            # clear_dispatched is idempotent
+            qstore.mark_dispatched("run-1", os.getpid(), "2026-12-29T00:05:00Z")
+            self.assertEqual(qstore.load_registry()["run-1"].dispatched_pid, os.getpid())
+            qstore.clear_dispatched("run-1")
+            self.assertIsNone(qstore.load_registry()["run-1"].dispatched_pid)
+            qstore.clear_dispatched("non-existent-run")
+
+            # probe_worker_lock on missing lock returns (False, None)
+            self.assertEqual(probe_worker_lock(run1_dir / "worker.lock"), (False, None))
+
+    def test_fast_forward_main_repo_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            git_env = os.environ.copy()
+            git_env.update(
+                {
+                    "GIT_AUTHOR_NAME": "Factory Test",
+                    "GIT_AUTHOR_EMAIL": "test@example.com",
+                    "GIT_COMMITTER_NAME": "Factory Test",
+                    "GIT_COMMITTER_EMAIL": "test@example.com",
+                }
+            )
+
+            # Create bare remote, clone main_repo and peer_repo
+            bare_remote = tmp_path / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+
+            seed_repo = tmp_path / "seed"
+            _init_git_repo(seed_repo)
+            subprocess.run(["git", "remote", "add", "origin", str(bare_remote)], cwd=seed_repo, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_repo, check=True, capture_output=True)
+
+            main_repo = tmp_path / "main-clone"
+            peer_repo = tmp_path / "peer-clone"
+            subprocess.run(["git", "clone", str(bare_remote), str(main_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare_remote), str(peer_repo)], check=True, capture_output=True)
+
+            # Peer pushes a new commit to origin/main
+            (peer_repo / "CHANGELOG.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=peer_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "feat: peer commit"],
+                cwd=peer_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True)
+            expected_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=peer_repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            # 1. Clean main branch -> fast-forward succeeds, HEAD advances, log written
+            ff_log = tmp_path / "logs" / "ff-ok.log"
+            ok, msg = fast_forward_main_repo(main_repo, "main", log_path=ff_log)
+            self.assertTrue(ok, msg)
+            actual_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=main_repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(actual_sha, expected_sha)
+            self.assertTrue(ff_log.is_file())
+            self.assertTrue(ff_log.read_text(encoding="utf-8").strip())
+
+            # 2. Dirty working tree -> skipped and uncommitted file preserved
+            dirty_file = main_repo / "uncommitted.txt"
+            dirty_file.write_text("keep me\n", encoding="utf-8")
+            ok_dirty, msg_dirty = fast_forward_main_repo(main_repo, "main")
+            self.assertFalse(ok_dirty)
+            self.assertEqual(msg_dirty, "skipped: dirty working tree")
+            self.assertEqual(dirty_file.read_text(encoding="utf-8"), "keep me\n")
+            dirty_file.unlink()
+
+            # 3. Checked out on feature branch (not base_branch) -> skipped
+            subprocess.run(["git", "checkout", "-b", "feat/other"], cwd=main_repo, check=True, capture_output=True)
+            ok_branch, msg_branch = fast_forward_main_repo(main_repo, "main")
+            self.assertFalse(ok_branch)
+            self.assertTrue(msg_branch.startswith("skipped: current branch"), msg_branch)
+            subprocess.run(["git", "checkout", "main"], cwd=main_repo, check=True, capture_output=True)
+
+            # 4. Repo with no origin remote -> skipped
+            no_origin = tmp_path / "no-origin"
+            _init_git_repo(no_origin)
+            ok_no_origin, msg_no_origin = fast_forward_main_repo(no_origin, "main")
+            self.assertFalse(ok_no_origin)
+            self.assertEqual(msg_no_origin, "skipped: no origin remote")
+
+            # 5. Diverged local branch where --ff-only fails -> returns (False, ...) without raising and logs detail
+            (main_repo / "local-only.txt").write_text("local\n", encoding="utf-8")
+            subprocess.run(["git", "add", "local-only.txt"], cwd=main_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "chore: local diverge"],
+                cwd=main_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
+            (peer_repo / "remote-only.txt").write_text("remote\n", encoding="utf-8")
+            subprocess.run(["git", "add", "remote-only.txt"], cwd=peer_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "chore: remote diverge"],
+                cwd=peer_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True)
+
+            fail_log = tmp_path / "logs" / "ff-fail.log"
+            ok_div, msg_div = fast_forward_main_repo(main_repo, "main", log_path=fail_log)
+            self.assertFalse(ok_div)
+            self.assertTrue(msg_div)
+            self.assertTrue(fail_log.is_file())
+            fail_log_text = fail_log.read_text(encoding="utf-8")
+            self.assertTrue(fail_log_text.strip())
+            self.assertIn("fast-forward", fail_log_text.lower())
 
 
 if __name__ == "__main__":

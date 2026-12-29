@@ -1,19 +1,21 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
 
-## 1. 15+4 确定性状态拓扑
+## 1. 16+4 确定性状态拓扑
 
 所有合法状态与出边硬编码在 `factory/states.py`（L0）的 `State` 枚举与 `ALLOWED_TRANSITIONS` 中，任意非法转移都会被 `assert_transition` 以 `InvalidTransitionError` 拦截：
 
-- **15 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` → `WORKSPACE_READY` → `PLANNING` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
+- **16 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` →（可选 `QUEUED`）→ `WORKSPACE_READY` → `PLANNING` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
 - **2 个可恢复挂起态**：`WAITING_HUMAN`（用于需求澄清、半自动分诊确认（`csr.auto_resolve: false`），或 `csr.auto_resolve: true` 时 `RESOLVING` 触发 `P0` 误报争议/无法自消的需求歧义安全阀）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
 - **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
 - **设计冻结结构门禁（`DESIGNING` → `DESIGN_FROZEN`）**：`factory/machine.py` 的 `freeze_design` 在冻结前调用 L2 `context_pack.validate_design_doc`，强制校验 `design.md` 包含全部 5 个必选二级章节（`## Intent`、`## Goals / Non-Goals`、`## Constraints`、`## Approaches`、`## What's Left to the Builder`），忽略围栏代码块内的伪标题且正文不可仅为空白或 HTML 注释，不合规即拒绝冻结。
+
+当 `resume --detach` 遇到并发槽满或同仓/同并发组忙时，任务记录 `resume_target_state` 并停泊在 `QUEUED`，待空槽释放后由接力调度自动经 `activate_queued_resume` 恢复至原阶段。
 
 ## 2. `VERIFYING` 四子步、确定性追加提交与 `REVERIFYING` 路由
 
@@ -78,7 +80,17 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 为避免后台任务因未捕获异常、OOM/`SIGKILL` 或宿主机重启而静默“假活”，内核在 L4 提供三层确定性崩溃保护（零外部守护进程、零额外 LLM 开销）：
 
 1. **引擎内异常兜底（`RUNTIME_ERROR`）**：`FactoryEngine.run_until_pause` 在单步执行外层捕获意外 `Exception`，将完整堆栈落盘至 `<run_dir>/logs/runtime-error.log`，随即调用 `machine.escalate(..., "RUNTIME_ERROR", ...)` 持久化为 `ESCALATED`，并通过 `finalize_run_reports_and_notify` 生成 `escalation-report.md` 与桌面 / Paseo `[factory-notify]` 告警。
-2. **内置零轮询轻量监督进程（`WORKER_CRASHED`）**：`factory.cli run --detach`（及 `resume --detach`）先拉起监督进程（`supervisor.pid`，日志 `<run_dir>/logs/supervisor.log`），由其启动实际 worker 子进程（`worker.pid`，日志 `<run_dir>/logs/worker.log`）并阻塞等待 `wait()`。若 worker 非正常退出（如 OOM、`SIGKILL` 或进程崩溃）且状态仍为活跃态，监督进程立即加锁核验并熔断为 `ESCALATED (WORKER_CRASHED)`、落盘报告并推送通知；用户主动 `factory.cli abort` 时优先向监督进程发送 `SIGTERM` 协同停止 worker，避免误报 `WORKER_CRASHED` 并清理 PID 文件。
-3. **确定性跨仓死进程巡检（`factory.cli watchdog` → `WORKER_DEAD`）**：面向宿主机重启或监督进程本身失活的兜底防线。`watchdog`（支持 `--all` / `--repo` / `--dry-run`）扫描已注册仓库的 `.factory/runs/*`，自动跳过 `INTAKE`/`DESIGNING`、未启动过的 `DESIGN_FROZEN`、挂起态与终态；先通过非阻塞 `fcntl.flock` 探测 `worker.lock` 并校验 `supervisor.pid` 是否为存活的 `factory.cli` 进程，确认无活进程后在 `store.acquire_lock()` 排他锁内二次重载 `state.json` 防 TOCTOU 竞态，幂等熔断为 `ESCALATED (WORKER_DEAD)` 并落盘报告与推送告警。
+2. **内置零轮询轻量监督进程（`WORKER_CRASHED`）**：`factory.cli run --detach`（及 `resume --detach`）先拉起监督进程（`supervisor.pid`，日志 `<run_dir>/logs/supervisor.log`），由其启动实际 worker 子进程（`worker.pid`，日志 `<run_dir>/logs/worker.log`）并阻塞等待 `wait()`。若 worker 非正常退出（如 OOM、`SIGKILL` 或进程崩溃）且状态仍为活跃态，监督进程立即加锁核验并熔断为 `ESCALATED (WORKER_CRASHED)`、落盘报告、推送通知并触发队列接力释放并发槽；用户主动 `factory.cli abort` 时优先向监督进程发送 `SIGTERM` 协同停止 worker，避免误报 `WORKER_CRASHED` 并清理 PID 文件。
+3. **确定性跨仓死进程巡检（`factory.cli watchdog` → `WORKER_DEAD`）**：面向宿主机重启或监督进程本身失活的兜底防线。`watchdog`（支持 `--all` / `--repo` / `--dry-run`）扫描已注册仓库的 `.factory/runs/*`，自动跳过 `INTAKE`/`DESIGNING`、未启动过的 `DESIGN_FROZEN`/`QUEUED`、挂起态与终态；先通过非阻塞 `fcntl.flock` 探测 `worker.lock` 并校验 `supervisor.pid` 是否为存活的 `factory.cli` 进程，确认无活进程后在 `store.acquire_lock()` 排他锁内二次重载 `state.json` 防 TOCTOU 竞态，幂等熔断为 `ESCALATED (WORKER_DEAD)` 并落盘报告与推送告警。
+
+## 8. 跨仓 DAG 依赖队列与零守护进程接力调度
+
+`factory/queue_scheduler.py`（L2 纯函数）、`factory/queue_store.py`（L1 原子存储与锁）与 `factory/queue_relay.py`（L4 接力协调器）共同提供零守护进程的跨仓 DAG 队列：
+
+- **DAG 依赖校验**：`init` / `freeze` / `run` / `queue enqueue` 支持可重复 `--after <run_id_or_dir>`，在 `scheduler.lock` 保护下校验存在性（`DEPENDENCY_NOT_FOUND`）、同名唯一性（`AMBIGUOUS_DEPENDENCY`）与全图无环（`CYCLIC_DEPENDENCY`）；前台 `run` 若有未 `MERGED` 上游则 fail-closed 拒绝（`DEPENDENCY_NOT_SATISFIED`）。
+- **并发配额与防饿死**：按 `(queued_at or created_at, run_id)` FIFO 公平选优，严格执行三项约束——同仓库强制单并发互斥（`REPO_BUSY`）、同 `concurrency_group` 互斥（`CONCURRENCY_GROUP_BUSY`）与全局权重上限 `max_concurrent_runs`（`CONCURRENCY_LIMIT`，空载 `used_weight == 0` 时允许单个超大权重任务保底启动防止永久饿死）。`DESIGNING`/`DESIGN_FROZEN`/`WAITING_HUMAN`/`ESCALATED`/`MERGED`/`ABORTED` 不占用并发槽位。
+- **两级锁偏序与防双拉起租约**：全局 `scheduler.lock`（阻塞排他锁）与单 run `worker.lock`（非阻塞排他锁）严格遵循**绝不在持有 `worker.lock` 时获取 `scheduler.lock`** 的无死锁偏序；派发子进程后在释放 `scheduler.lock` 前原子写入 `dispatched_pid` 租约，杜绝并发双拉起与配额超发。
+- **接力时机与 `auto_pull_on_merge`**：在 `run --detach`、`queue enqueue`、`queue dispatch`、`resume --detach`、`abort` 及任意后台 worker 退出释放 `worker.lock` 后的 `on_worker_exit` 自动触发接力；若终态为 `MERGED` 且 `auto_pull_on_merge=true`，先对干净且位于 `base_branch` 的主仓安全执行 `git pull --ff-only`（脏工作区或非默认分支自动跳过且不破坏 `MERGED`），再解锁并拉起下游。
+- **失败与暂停传播隔离**：上游进入 `WAITING_HUMAN`（`BLOCKED_UPSTREAM_PAUSED`）、`ESCALATED`（`BLOCKED_UPSTREAM_ESCALATED`）或 `ABORTED`（`BLOCKED_UPSTREAM_ABORTED`）时，直接与传递下游保持受阻并在 `queue status` 中精准标出 `blocking_runs` 与 `root_blockers`（以及聚合的 `paused_or_failed_blockers`），完全不影响无依赖独立任务填补空槽继续推进；上游经 `resume` 最终 `MERGED` 后下游自动解锁。
 
 相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。
