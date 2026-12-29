@@ -449,6 +449,26 @@ class TestReporting(unittest.TestCase):
             self.assertIn("交付报告", render_delivery_report(intake, state_m))
             self.assertIn("挂起 / 熔断报告", render_escalation_report(intake, state_p, store_p.run_dir))
 
+    def test_render_escalation_report_merge_conflict_includes_quoted_run_dir_resume_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run with space"
+            intake = _make_intake()
+            state = _make_state(
+                state=State.ESCALATED,
+                escalation=EscalationInfo(
+                    code="MERGE_CONFLICT",
+                    reason="PR #12 has merge conflicts before REVIEWING",
+                    paused_from_state=State.REVIEWING,
+                    suggested_actions=["Resolve conflicts against main in worktree /tmp/wt."],
+                ),
+            )
+            report = render_escalation_report(intake, state, run_dir)
+            self.assertIn("Resolve conflicts against main in worktree /tmp/wt.", report)
+            self.assertIn(
+                f"`python3 -m factory.cli resume --run '{run_dir}' --reverify --detach`",
+                report,
+            )
+
     def test_render_paseo_callback_message_heartbeat_content_substep_and_truncation(self) -> None:
         run_dir = Path("/tmp/factory-runs/run-20261229-01")
         intake = _make_intake()

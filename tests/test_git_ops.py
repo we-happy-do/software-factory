@@ -278,6 +278,89 @@ class TestGitOps(unittest.TestCase):
             self.assertFalse((git_dir / "rebase-apply").exists())
             self.assertEqual(_git(wt, "status", "--porcelain"), "")
 
+    def test_rebase_onto_base_strips_origin_prefix_from_base_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-003b", "rebase-origin-prefix", "main")
+            wt = ws.worktree_path
+
+            (wt / "FEATURE.txt").write_text("feature\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: add feature")
+
+            (repo / "UPSTREAM.txt").write_text("upstream\n", encoding="utf-8")
+            _git(repo, "add", "UPSTREAM.txt")
+            _git(repo, "commit", "-m", "docs: advance main")
+            _git(repo, "push", "origin", "main")
+
+            ok, summary = rebase_onto_base(wt, "origin/main")
+            self.assertTrue(ok, summary)
+            self.assertTrue((wt / "UPSTREAM.txt").is_file())
+            self.assertEqual(_git(wt, "rev-list", "--count", "origin/main..HEAD"), "1")
+
+    def test_rebase_onto_base_rejects_merge_commits_when_replay_needed_and_preserves_when_ancestor(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-003c", "rebase-merge-commit", "main")
+            wt = ws.worktree_path
+
+            # Create a side branch and merge it with an evil/merge-only edit
+            _git(wt, "checkout", "-b", "side-branch")
+            (wt / "SIDE.txt").write_text("side\n", encoding="utf-8")
+            _git(wt, "add", "SIDE.txt")
+            _git(wt, "commit", "-m", "feat: side commit")
+            _git(wt, "checkout", ws.branch)
+            (wt / "MAIN_FEATURE.txt").write_text("main feature\n", encoding="utf-8")
+            _git(wt, "add", "MAIN_FEATURE.txt")
+            _git(wt, "commit", "-m", "feat: main feature")
+            _git(wt, "merge", "--no-ff", "--no-commit", "side-branch")
+            (wt / "MERGE_ONLY.txt").write_text("merge only edit\n", encoding="utf-8")
+            _git(wt, "add", "MERGE_ONLY.txt")
+            _git(wt, "commit", "-m", "merge: combine side with merge-only edit")
+            head_with_merge = current_head_sha(wt)
+
+            # Case 1: origin/main is already an ancestor -> succeeds without rewriting history
+            ok, summary = rebase_onto_base(wt, "main")
+            self.assertTrue(ok, summary)
+            self.assertEqual(current_head_sha(wt), head_with_merge)
+            self.assertTrue((wt / "MERGE_ONLY.txt").is_file())
+
+            # Case 2: origin/main advances -> replay needed with merge commits -> raises GitError
+            (repo / "UPSTREAM_ADV.txt").write_text("advance\n", encoding="utf-8")
+            _git(repo, "add", "UPSTREAM_ADV.txt")
+            _git(repo, "commit", "-m", "docs: advance main")
+            _git(repo, "push", "origin", "main")
+
+            with self.assertRaisesRegex(GitError, "merge commit"):
+                rebase_onto_base(wt, "main")
+            self.assertEqual(current_head_sha(wt), head_with_merge)
+            self.assertTrue((wt / "MERGE_ONLY.txt").is_file())
+
+    def test_rebase_onto_base_raises_git_error_on_non_conflict_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-003d", "rebase-nonconflict", "main")
+            wt = ws.worktree_path
+
+            (wt / "FEATURE.txt").write_text("feature\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: feature commit")
+
+            (repo / "UPSTREAM.txt").write_text("upstream\n", encoding="utf-8")
+            _git(repo, "add", "UPSTREAM.txt")
+            _git(repo, "commit", "-m", "docs: advance main")
+            _git(repo, "push", "origin", "main")
+
+            # Disable rebase.autoStash explicitly so global git config cannot mask dirty-worktree failure
+            _git(wt, "config", "rebase.autoStash", "false")
+            # Dirty tracked file forces `git rebase` to fail without any unmerged conflict files
+            (wt / "README.md").write_text("# Dirty unstaged edit\n", encoding="utf-8")
+            with self.assertRaisesRegex(GitError, "Rebase failed against origin/main"):
+                rebase_onto_base(wt, "main")
+
     def test_scan_redlines_catches_forbidden_and_ratchet_including_renames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

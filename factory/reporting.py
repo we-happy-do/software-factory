@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import shlex
 import threading
 import time
 from collections.abc import Callable
@@ -105,6 +106,16 @@ def render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path)
     paused_from = esc.paused_from_state.value if esc else state.state.value
     evidence = esc.evidence_paths if esc else []
     actions = esc.suggested_actions if esc else []
+    quoted_run_dir = shlex.quote(str(run_dir))
+    rendered_actions = list(actions)
+    if code == "MERGE_CONFLICT":
+        rendered_actions.append(
+            f"`python3 -m factory.cli resume --run {quoted_run_dir} --reverify --detach`"
+        )
+    elif not rendered_actions:
+        rendered_actions.append(
+            f"`python3 -m factory.cli resume --run {quoted_run_dir} --detach`"
+        )
     lines = [
         f"# 挂起 / 熔断报告 — {intake.title}",
         "",
@@ -117,7 +128,7 @@ def render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path)
         *([f"- `{p}`" for p in evidence] or ["- （无附加文件）"]),
         "",
         "## 建议恢复操作",
-        *([f"- {act}" for act in actions] or [f"- `python3 -m factory.cli resume --run {run_dir} --detach`"]),
+        *[f"- {act}" for act in rendered_actions],
     ]
     return "\n".join(lines) + "\n"
 

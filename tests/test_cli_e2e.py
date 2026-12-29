@@ -1518,6 +1518,59 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertFalse((run_dir / "logs" / "runtime-error.log").exists())
             self.assertFalse((run_dir / "escalation-report.md").exists())
 
+    def test_cli_run_detach_stub_mode_ignores_host_default_user_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-stub-cfg-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "stub-cfg-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+            host_cfg = tmp_path / "host-repos.json"
+            host_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "other-repo": {
+                                "root": str(tmp_path / "other-repo"),
+                                "notifications": {
+                                    "paseo_events": ["WAITING_HUMAN", "FUTURE_UNSUPPORTED_EVENT"],
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch("factory.repo_registry.DEFAULT_USER_CONFIG_PATH", host_cfg):
+                rc_init, init_out, _ = _invoke_cli(
+                    [
+                        "init",
+                        "--repo",
+                        str(repo_dir),
+                        "--title",
+                        "Stub mode config isolation",
+                        "--design-file",
+                        str(design_src),
+                    ]
+                )
+                self.assertEqual(rc_init, 0, init_out)
+                run_dir = Path(str(init_out["run_dir"]))
+                rc_f, freeze_out, _ = _invoke_cli(["freeze", "--run", str(run_dir)])
+                self.assertEqual(rc_f, 0, freeze_out)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
+                ):
+                    rc_det, detach_out, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])
+            self.assertEqual(rc_det, 0, detach_out)
+            self.assertTrue(detach_out["ok"])
+            pid = detach_out["pid"]
+            self.assertIsInstance(pid, int)
+            assert isinstance(pid, int)
+            self.assertTrue(_wait_for_pid_exit(pid, timeout_sec=10.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ MODULE_LAYERS: dict[str, str] = {
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
     "factory.engine_stages": "L4",
+    "factory.engine_helpers": "L4",
     "factory.reporting": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
