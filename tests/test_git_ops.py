@@ -354,6 +354,8 @@ class TestGitOps(unittest.TestCase):
             _git(repo, "commit", "-m", "docs: advance main")
             _git(repo, "push", "origin", "main")
 
+            # Disable rebase.autoStash explicitly so global git config cannot mask dirty-worktree failure
+            _git(wt, "config", "rebase.autoStash", "false")
             # Dirty tracked file forces `git rebase` to fail without any unmerged conflict files
             (wt / "README.md").write_text("# Dirty unstaged edit\n", encoding="utf-8")
             with self.assertRaisesRegex(GitError, "Rebase failed against origin/main"):

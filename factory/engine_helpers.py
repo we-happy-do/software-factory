@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from factory import git_ops, machine
 from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
@@ -24,6 +25,7 @@ from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
 _CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
+_HTTP_CRED_URL_RE = re.compile(r"^https?://[^/\s@]+@", re.IGNORECASE)
 _GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
 _PR_SHA_SYNC_MAX_ATTEMPTS = 4
 _PR_SHA_SYNC_RETRY_DELAY_SEC = 2.0
@@ -141,6 +143,17 @@ def _redact_url_credentials(text: str) -> str:
     return _CRED_URL_RE.sub(r"\1***@", text)
 
 
+def _has_embedded_http_credentials(url: str) -> bool:
+    stripped = url.strip()
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return bool(_HTTP_CRED_URL_RE.match(stripped))
+    return parsed.scheme.lower() in {"http", "https"} and (
+        parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+    )
+
+
 def _remote_branch_exists(wt: Path, branch: str) -> bool:
     """Return True if any `origin` push target publishes `refs/heads/<branch>`; raise GitError on failure."""
     env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=wt)
@@ -155,6 +168,24 @@ def _remote_branch_exists(wt: Path, branch: str) -> bool:
         return False
     ref = f"refs/heads/{branch}"
     for idx, target in enumerate(targets, 1):
+        if _has_embedded_http_credentials(target):
+            raise git_ops.GitError(
+                f"origin push target #{idx} embeds HTTP(S) credentials in URL; "
+                "use a Git credential helper instead"
+            )
+        try:
+            resolved = subprocess.run(
+                ["git", "-C", str(wt), "ls-remote", "--get-url", target],
+                capture_output=True, text=True, env=env, check=False, timeout=30,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise git_ops.GitError(
+                f"git ls-remote --get-url for origin push target #{idx} timed out after 30s"
+            ) from exc
+        if resolved.returncode != 0 or resolved.stdout.strip() != target:
+            raise git_ops.GitError(
+                f"origin push target #{idx} could not be resolved consistently by git ls-remote --get-url"
+            )
         try:
             proc = subprocess.run(
                 ["git", "-C", str(wt), "ls-remote", "--heads", target, ref],

@@ -2711,11 +2711,60 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(fetch_heads, "")
             self.assertTrue(engine_helpers._remote_branch_exists(wt, ws.branch))
 
-            # Configure an unreachable pushurl containing credentials and ensure credentials are never leaked
+            # T-001 (F-008): HTTP(S) pushurl with embedded credentials must be rejected BEFORE invoking ls-remote
             _git(wt, "remote", "set-url", "--push", "origin", "https://user:s3cr3t-token@127.0.0.1:1/repo.git")
-            with self.assertRaises(git_ops.GitError) as ctx:
+            with (
+                mock.patch.object(engine_helpers.subprocess, "run", wraps=subprocess.run) as run_spy,
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
                 engine_helpers._remote_branch_exists(wt, ws.branch)
-            self.assertNotIn("s3cr3t-token", str(ctx.exception))
+            err_msg = str(ctx.exception)
+            self.assertNotIn("s3cr3t-token", err_msg)
+            self.assertNotIn("127.0.0.1:1", err_msg)
+            self.assertIn("credential helper", err_msg.lower())
+            self.assertFalse(any("ls-remote" in call.args[0] for call in run_spy.call_args_list))
+
+            # T-002 (F-009): secondary insteadOf rewrite mismatch must fail closed without leaking URLs or probing
+            _git(wt, "config", "--unset-all", "remote.origin.pushurl")
+            _git(wt, "remote", "set-url", "origin", "https://origin.example.com/org/repo.git")
+            _git(wt, "config", "url.https://push.example.com/.pushInsteadOf", "https://origin.example.com/")
+            _git(wt, "config", "url.https://mirror.example.com/.insteadOf", "https://push.example.com/")
+            with (
+                mock.patch.object(engine_helpers.subprocess, "run", wraps=subprocess.run) as run_spy,
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
+                engine_helpers._remote_branch_exists(wt, ws.branch)
+            rewrite_err = str(ctx.exception)
+            self.assertNotIn("push.example.com", rewrite_err)
+            self.assertNotIn("mirror.example.com", rewrite_err)
+            self.assertNotIn("origin.example.com", rewrite_err)
+            self.assertFalse(any("--heads" in call.args[0] for call in run_spy.call_args_list))
+            _git(wt, "config", "--unset", "url.https://push.example.com/.pushInsteadOf")
+            _git(wt, "config", "--unset", "url.https://mirror.example.com/.insteadOf")
+            _git(wt, "remote", "set-url", "origin", str(origin_bare))
+
+            # T-003 (F-011): ls-remote failure stderr containing credentials must be visibly redacted
+            _git(wt, "remote", "set-url", "--push", "origin", "https://example.com/org/repo.git")
+            real_run = subprocess.run
+
+            def _fake_ls_remote_failure(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if "ls-remote" in cmd and "--heads" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        128,
+                        stdout="",
+                        stderr="fatal: Authentication failed for 'https://user:s3cr3t-token@example.com/org/repo.git/'\n",
+                    )
+                return real_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(engine_helpers.subprocess, "run", side_effect=_fake_ls_remote_failure),
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
+                engine_helpers._remote_branch_exists(wt, ws.branch)
+            redacted_err = str(ctx.exception)
+            self.assertNotIn("s3cr3t-token", redacted_err)
+            self.assertIn("https://***@example.com/org/repo.git/", redacted_err)
 
 
 if __name__ == "__main__":
