@@ -8,7 +8,7 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 ## 1. 顶层会话隔离与 `PaseoRunner` 双步防重派
 
-`factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`），其纯 JSON 解析与校验辅助拆分为 L3 `factory/runner/paseo_helpers.py`（零 `paseo` CLI 与 `subprocess` 调用）。
+`factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`），其纯 JSON 解析、启动错误抽取与重试判定、锁文件名归一化及配置校验辅助拆分为 L3 `factory/runner/paseo_helpers.py`（零 `paseo` CLI、`subprocess` 与 `fcntl` 调用）。
 
 此外，`PaseoRunner` 提供异步消息发送能力 `send_message(agent_id, message, *, behavior="queue")`（底层调用 `paseo send <agent_id> --behavior <behavior> --no-wait --prompt <message>`，超时 15 秒；为保持既有 `@runtime_checkable` fake 兼容，不扩展 L0 `AgentRunner` Protocol，由调用点通过 `callable(getattr(runner, "send_message", None))` 防护），用于后台引擎向前台发起会话推送 `[factory-notify]` 进度回调。
 
@@ -20,6 +20,12 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
    - 超时自动 `paseo stop <agent_id>` 并抓取 `paseo logs --tail 40` 落盘，熔断至 `ESCALATED (STAGE_TIMEOUT)`；
    - 会话结束但未写出合法 `result.json`（或未通过阶段 Schema 校验）时抓尾段日志并转 `ESCALATED (INVALID_STAGE_OUTPUT)`；
    - Paseo Daemon 不可达或返回畸形 JSON 时抛出 `RunnerError` 转 `ESCALATED (RUNNER_UNAVAILABLE)`。
+
+**Provider 冷启动叶子锁与有限瞬态重试（`PaseoRunner.launch()`）**：
+
+- **按目标三元组隔离的严格叶子锁**：`PaseoRunner.launch()` 在校验 `AgentLaunchSpec` 通过后（非法 spec 直接短路上报 `INVALID_LAUNCH_SPEC`，不建锁目录与锁文件），通过 `_provider_launch_lock` 对每次 `paseo run --no-wait` 按 `(host/PASEO_HOST, home/PASEO_HOME, provider)` 串行加排他 `fcntl.flock(LOCK_EX)`（由 `provider_launch_lock_filename` 生成经大小写/空白/尾部斜杠归一化的 SHA-256 锁文件名；锁目录优先级为 `launch_lock_dir` > 环境变量 `FACTORY_PASEO_LOCK_DIR` > `~/.config/software-factory/locks`，可通过 `launch_lock_enabled=False` 关闭）。该锁遵循严格偏序 `worker.lock` -> `provider-launch.lock`，**仅在单次 `subprocess.run(cmd, timeout=60)` 期间持有**，并在 `finally` 中立即解锁并关闭文件描述符——绝不在退避 `sleep_fn`、JSON 解析或 `wait()` 期间持锁，也不在锁内再获取其他锁；建目录或加锁遇 `OSError` 时以 `RunnerError(code="RUNNER_UNAVAILABLE")` 零重试快速失败。
+- **有限短退避重试**：默认 `launch_max_retries=2`（`DEFAULT_LAUNCH_MAX_RETRIES`）、`launch_retry_delays=(2.0, 5.0)`（`DEFAULT_LAUNCH_RETRY_DELAYS`，由 `factory/runner/paseo_helpers.py` 的 `normalize_launch_retry_params` 校验）。仅当非零退出码返回可确定的 `AGENT_CREATE_FAILED` 错误码（由 `extract_paseo_error_info` 从 `stderr`/`stdout` 抽取并经 `is_retryable_launch_failure` 判定）且不含永久性配置、认证、路径或连接错误标记时，才在释放锁后按短退避重试。
+- **严禁重试的不变量（Fail-Fast）**：以下场景一律不重试并立即抛 `RunnerError(code="RUNNER_UNAVAILABLE")`：`subprocess.TimeoutExpired`（服务端是否已创建会话状态未知，重试会制造孤儿 Agent）、`OSError`、Daemon 不可达（如 `ECONNREFUSED` / `ENOENT` / `not running` / `cannot connect`）、含永久性标记的 `AGENT_CREATE_FAILED`（未知或非法 provider/model/mode/thinking、鉴权失败、`cwd` 不存在等），以及 `rc == 0` 但 stdout 为空、JSON 畸形或缺少 `agent_id`。
 
 ## 2. Superpowers 与 CSR 无头阶段契约
 

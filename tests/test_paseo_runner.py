@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import subprocess
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig, RunnerConfig
@@ -15,6 +22,12 @@ from factory.runner import (
 )
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
+from factory.runner.paseo_helpers import (
+    extract_paseo_error_info,
+    is_retryable_launch_failure,
+    normalize_launch_retry_params,
+    provider_launch_lock_filename,
+)
 
 
 def _completed(
@@ -32,6 +45,13 @@ def _completed(
 
 
 class TestPaseoRunner(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env_patcher = patch.dict(os.environ, {"FACTORY_PASEO_LOCK_DIR": tmp.name})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
     def test_paseo_launch_constructs_flags_and_parses_agent_id(self) -> None:
         runner = PaseoRunner()
         spec = AgentLaunchSpec(
@@ -724,6 +744,734 @@ class TestPaseoRunner(unittest.TestCase):
         self.assertEqual(stub.sent_messages, [])
         stub.send_message("agt-1", "hi", behavior="queue")
         self.assertEqual(stub.sent_messages, [("agt-1", "hi", "queue")])
+
+
+class TestPaseoLaunchHelpers(unittest.TestCase):
+    def test_extract_paseo_error_info_handles_nested_top_level_embedded_and_fallback(self) -> None:
+        # 1. Nested {"error": {"code", "message"}} in stderr
+        code, msg = extract_paseo_error_info(
+            "",
+            '{"error": {"code": "AGENT_CREATE_FAILED", "message": "Failed to create agent: ACP session does not expose model configuration"}}',
+        )
+        self.assertEqual(code, "AGENT_CREATE_FAILED")
+        self.assertIn("ACP session does not expose model configuration", msg)
+
+        # 2. Top-level {"code", "message"} in stdout when stderr is empty
+        code, msg = extract_paseo_error_info(
+            '{"code": "agent_create_failed", "message": "transient handshake glitch"}',
+            "",
+        )
+        self.assertEqual(code, "agent_create_failed")
+        self.assertEqual(msg, "transient handshake glitch")
+
+        # 3. Embedded JSON after warning prefix on stderr
+        code, msg = extract_paseo_error_info(
+            "",
+            'WARN: slow startup\nError: {"error": {"code": "AGENT_CREATE_FAILED", "message": "ACP timeout"}}',
+        )
+        self.assertEqual(code, "AGENT_CREATE_FAILED")
+        self.assertEqual(msg, "ACP timeout")
+
+        # 4. Non-error JSON on stderr falls back to stdout error JSON
+        code, msg = extract_paseo_error_info(
+            '{"error": {"code": "AGENT_CREATE_FAILED", "message": "stdout err"}}',
+            '{"ok": false}',
+        )
+        self.assertEqual(code, "AGENT_CREATE_FAILED")
+        self.assertEqual(msg, "stdout err")
+
+        # 5. Unparseable text, non-string code, blank code -> (None, "")
+        for out, err in [
+            ("", "ECONNREFUSED 127.0.0.1:6767"),
+            ('{"error": {"code": 500, "message": "num"}}', ""),
+            ("", '{"error": {"code": "   ", "message": "blank"}}'),
+            ("not json {{{", ""),
+        ]:
+            self.assertEqual(extract_paseo_error_info(out, err), (None, ""))
+
+    def test_is_retryable_launch_failure_classifies_transient_vs_permanent(self) -> None:
+        transient_stderr = json.dumps(
+            {
+                "error": {
+                    "code": "AGENT_CREATE_FAILED",
+                    "message": "Failed to create agent: ACP session does not expose model configuration",
+                }
+            }
+        )
+        self.assertTrue(is_retryable_launch_failure(1, "", transient_stderr))
+        self.assertTrue(is_retryable_launch_failure(1, transient_stderr, ""))
+        self.assertTrue(
+            is_retryable_launch_failure(
+                1,
+                "",
+                json.dumps({"error": {"code": "agent_create_failed", "message": ""}}),
+            )
+        )
+        # rc == 0 or bool rc is never retryable
+        self.assertFalse(is_retryable_launch_failure(0, "", transient_stderr))
+        bool_rc: Any = True
+        self.assertFalse(is_retryable_launch_failure(bool_rc, "", transient_stderr))
+
+        # Non-AGENT_CREATE_FAILED codes and plain text errors are never retryable
+        self.assertFalse(is_retryable_launch_failure(1, "", "ECONNREFUSED 127.0.0.1:6767"))
+        self.assertFalse(
+            is_retryable_launch_failure(
+                1,
+                "",
+                json.dumps({"error": {"code": "DAEMON_UNREACHABLE", "message": "connect failed"}}),
+            )
+        )
+
+        # Permanent AGENT_CREATE_FAILED messages must fail fast
+        permanent_messages = [
+            "Unknown provider foo",
+            "Invalid provider bar",
+            "Provider not found",
+            "Unknown model gpt-99",
+            "Invalid model x",
+            "Model not found",
+            "Invalid mode bogus",
+            "Invalid thinking turbo",
+            "Unauthorized access",
+            "Forbidden by policy",
+            "Permission denied opening socket",
+            "Authentication failed",
+            "Invalid API key",
+            "cwd does not exist: /nope",
+            "directory does not exist",
+            "No such file or directory",
+            "connect ECONNREFUSED 127.0.0.1:6767",
+            "spawn ENOENT",
+            "daemon is not running",
+            "cannot connect to daemon",
+            "failed to connect to daemon",
+        ]
+        for msg in permanent_messages:
+            with self.subTest(msg=msg):
+                payload = json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": msg}})
+                self.assertFalse(is_retryable_launch_failure(1, "", payload))
+
+    def test_provider_launch_lock_filename_normalizes_and_isolates_targets(self) -> None:
+        base = provider_launch_lock_filename("better-paseo-antigravity", host="127.0.0.1:6767", home="/tmp/paseo")
+        same_norm = provider_launch_lock_filename(
+            "  BETTER-PASEO-ANTIGRAVITY ",
+            host=" 127.0.0.1:6767 ",
+            home="/tmp/paseo/",
+        )
+        self.assertEqual(base, same_norm)
+        self.assertTrue(base.startswith("paseo-launch-better-paseo-antigravity-"))
+        self.assertTrue(base.endswith(".lock"))
+        self.assertNotIn("/", base)
+        self.assertNotIn("\\", base)
+        self.assertNotIn("..", base)
+
+        # Different provider / host / home produce distinct filenames
+        self.assertNotEqual(
+            base,
+            provider_launch_lock_filename("codex", host="127.0.0.1:6767", home="/tmp/paseo"),
+        )
+        self.assertNotEqual(
+            base,
+            provider_launch_lock_filename("better-paseo-antigravity", host="10.0.0.5:6767", home="/tmp/paseo"),
+        )
+        self.assertNotEqual(
+            base,
+            provider_launch_lock_filename("better-paseo-antigravity", host="127.0.0.1:6767", home="/tmp/other"),
+        )
+
+        # Traversal / special characters are sanitized and never collide across different raw names
+        evil_a = provider_launch_lock_filename("../../etc/passwd")
+        evil_b = provider_launch_lock_filename("..:..:etc:passwd")
+        self.assertNotIn("/", evil_a)
+        self.assertNotIn("..", evil_a)
+        self.assertNotEqual(evil_a, evil_b)
+
+        # Blank provider raises ValueError
+        with self.assertRaises(ValueError):
+            provider_launch_lock_filename("   ")
+
+    def test_normalize_launch_retry_params_validates_inputs(self) -> None:
+        self.assertEqual(normalize_launch_retry_params(2, (2.0, 5.0)), (2, (2.0, 5.0)))
+        self.assertEqual(normalize_launch_retry_params(0, []), (0, ()))
+        self.assertEqual(normalize_launch_retry_params(1, [0, 3]), (1, (0.0, 3.0)))
+
+        bad_retry_cases: list[Any] = [-1, True, False, 1.5, "2"]
+        for bad_retries in bad_retry_cases:
+            with self.subTest(bad_retries=bad_retries), self.assertRaises(ValueError):
+                normalize_launch_retry_params(bad_retries, (2.0,))
+        bad_delay_cases: list[Any] = [
+            "2.0",
+            b"2",
+            2.0,
+            (-0.1,),
+            (float("nan"),),
+            (float("inf"),),
+            (True,),
+            ("1",),
+        ]
+        for bad_delays in bad_delay_cases:
+            with self.subTest(bad_delays=bad_delays), self.assertRaises(ValueError):
+                normalize_launch_retry_params(1, bad_delays)
+
+
+class TestPaseoLaunchHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+        self.lock_dir = self.tmp_path / "locks"
+
+    @staticmethod
+    def _make_spec(provider: str = "better-paseo-antigravity") -> AgentLaunchSpec:
+        return AgentLaunchSpec(
+            cwd="/tmp/worktree-harden",
+            prompt="implement task",
+            title="harden-test",
+            provider=provider,
+        )
+
+    @staticmethod
+    def _transient_err(message: str = "Failed to create agent: ACP session does not expose model configuration") -> str:
+        return json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": message}})
+
+    def _assert_lock_free(self, lock_path: Path) -> None:
+        self.assertTrue(lock_path.exists(), f"Expected lock file to exist at {lock_path}")
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def test_constructor_validation_rejects_invalid_lock_retry_and_sleep_args(self) -> None:
+        from factory.runner import paseo as paseo_mod
+
+        self.assertEqual(paseo_mod.DEFAULT_LAUNCH_MAX_RETRIES, 2)
+        self.assertEqual(paseo_mod.DEFAULT_LAUNCH_RETRY_DELAYS, (2.0, 5.0))
+        self.assertEqual(paseo_mod.LAUNCH_LOCK_DIR_ENV, "FACTORY_PASEO_LOCK_DIR")
+
+        # Valid str and Path launch_lock_dir accepted
+        r_str = PaseoRunner(launch_lock_dir=str(self.lock_dir))
+        self.assertEqual(r_str.launch_lock_dir, self.lock_dir)
+        r_path = PaseoRunner(launch_lock_dir=self.lock_dir)
+        self.assertEqual(r_path.launch_lock_dir, self.lock_dir)
+
+        bad_kwargs: list[dict[str, Any]] = [
+            {"launch_max_retries": -1},
+            {"launch_max_retries": True},
+            {"launch_max_retries": False},
+            {"launch_retry_delays": (-1.0,)},
+            {"launch_retry_delays": (float("nan"),)},
+            {"launch_retry_delays": "2"},
+            {"launch_lock_enabled": 1},
+            {"launch_lock_enabled": "true"},
+            {"launch_lock_enabled": None},
+            {"launch_lock_dir": ""},
+            {"launch_lock_dir": "   "},
+            {"launch_lock_dir": 123},
+            {"sleep_fn": None},
+            {"sleep_fn": "sleep"},
+            {"sleep_fn": 42},
+        ]
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                PaseoRunner(**kwargs)
+
+    def test_launch_retries_transient_agent_create_failed_on_stderr_and_stdout(self) -> None:
+        spec = self._make_spec()
+
+        # 1. Fails once on stderr, succeeds on attempt 2
+        sleeps_1: list[float] = []
+        runner_1 = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps_1.append)
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            side_effect=[
+                _completed(returncode=1, stderr=self._transient_err()),
+                _completed(stdout=json.dumps({"id": "agt-retry-1"})),
+            ],
+        ) as mock_run:
+            agent_id = runner_1.launch(spec)
+        self.assertEqual(agent_id, "agt-retry-1")
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(sleeps_1, [2.0])
+
+        # 2. Fails twice (attempt 1 stderr, attempt 2 stdout), succeeds on attempt 3
+        sleeps_2: list[float] = []
+        runner_2 = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps_2.append)
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            side_effect=[
+                _completed(returncode=1, stderr=self._transient_err("transient stderr 1")),
+                _completed(returncode=1, stdout=self._transient_err("transient stdout 2")),
+                _completed(stdout=json.dumps({"id": "agt-retry-2"})),
+            ],
+        ) as mock_run:
+            agent_id = runner_2.launch(spec)
+        self.assertEqual(agent_id, "agt-retry-2")
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual(sleeps_2, [2.0, 5.0])
+
+    def test_launch_exhausts_retries_and_reports_attempt_count_and_last_error(self) -> None:
+        spec = self._make_spec()
+        sleeps: list[float] = []
+        runner = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps.append)
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=[
+                    _completed(returncode=1, stderr=self._transient_err("first transient")),
+                    _completed(returncode=1, stderr=self._transient_err("second transient")),
+                    _completed(returncode=1, stderr=self._transient_err("third and final transient")),
+                ],
+            ) as mock_run,
+            self.assertRaises(RunnerError) as ctx,
+        ):
+            runner.launch(spec)
+        self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertIn("after 3 attempts", str(ctx.exception))
+        self.assertIn("third and final transient", str(ctx.exception))
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual(sleeps, [2.0, 5.0])
+
+    def test_launch_max_retries_zero_disables_retry_and_preserves_legacy_message(self) -> None:
+        spec = self._make_spec()
+        sleeps: list[float] = []
+        runner = PaseoRunner(
+            launch_lock_dir=self.lock_dir,
+            launch_max_retries=0,
+            sleep_fn=sleeps.append,
+        )
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                return_value=_completed(returncode=1, stderr=self._transient_err()),
+            ) as mock_run,
+            self.assertRaises(RunnerError) as ctx,
+        ):
+            runner.launch(spec)
+        self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(str(ctx.exception).startswith("paseo run failed (rc=1):"))
+        self.assertNotIn("after 1 attempts", str(ctx.exception))
+
+    def test_launch_non_retryable_failures_fail_fast_with_zero_retries(self) -> None:
+        spec = self._make_spec()
+        cases: list[tuple[str, Any]] = [
+            ("timeout", subprocess.TimeoutExpired(cmd=["paseo", "run"], timeout=60)),
+            ("file_not_found", FileNotFoundError("paseo")),
+            ("os_error", OSError("boom")),
+            ("econnrefused", _completed(returncode=1, stderr="ECONNREFUSED 127.0.0.1:6767")),
+            (
+                "non_agent_create_code",
+                _completed(
+                    returncode=1,
+                    stderr=json.dumps({"error": {"code": "DAEMON_UNREACHABLE", "message": "down"}}),
+                ),
+            ),
+            (
+                "perm_unknown_model",
+                _completed(
+                    returncode=1,
+                    stderr=json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": "unknown model foo"}}),
+                ),
+            ),
+            (
+                "perm_invalid_provider",
+                _completed(
+                    returncode=1,
+                    stderr=json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": "invalid provider bar"}}),
+                ),
+            ),
+            (
+                "perm_permission_denied",
+                _completed(
+                    returncode=1,
+                    stderr=json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": "permission denied"}}),
+                ),
+            ),
+            (
+                "perm_cwd_missing",
+                _completed(
+                    returncode=1,
+                    stderr=json.dumps({"error": {"code": "AGENT_CREATE_FAILED", "message": "cwd does not exist"}}),
+                ),
+            ),
+            ("malformed_json", _completed(returncode=0, stdout="{broken-json")),
+            ("missing_agent_id", _completed(returncode=0, stdout=json.dumps({"ok": True}))),
+        ]
+        for label, outcome in cases:
+            with self.subTest(case=label):
+                sleeps: list[float] = []
+                runner = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps.append)
+                patch_kwargs = (
+                    {"side_effect": outcome}
+                    if isinstance(outcome, BaseException)
+                    else {"return_value": outcome}
+                )
+                with (
+                    patch("factory.runner.paseo.subprocess.run", **patch_kwargs) as mock_run,
+                    self.assertRaises(RunnerError) as ctx,
+                ):
+                    runner.launch(spec)
+                self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+                self.assertEqual(mock_run.call_count, 1)
+                self.assertEqual(sleeps, [])
+
+    def test_launch_mixed_transient_then_non_retryable_stops_immediately_and_empty_delays(self) -> None:
+        spec = self._make_spec()
+
+        # 1. Transient on attempt 1, ECONNREFUSED on attempt 2 -> fail fast after 2 attempts
+        sleeps_1: list[float] = []
+        runner_1 = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps_1.append)
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=[
+                    _completed(returncode=1, stderr=self._transient_err()),
+                    _completed(returncode=1, stderr="ECONNREFUSED 127.0.0.1:6767"),
+                    _completed(stdout=json.dumps({"id": "should-not-run"})),
+                ],
+            ) as mock_run,
+            self.assertRaises(RunnerError) as ctx_1,
+        ):
+            runner_1.launch(spec)
+        self.assertEqual(ctx_1.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertIn("after 2 attempts", str(ctx_1.exception))
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(sleeps_1, [2.0])
+
+        # 2. Transient on attempt 1, TimeoutExpired on attempt 2 -> fail fast after 2 calls
+        sleeps_2: list[float] = []
+        runner_2 = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=sleeps_2.append)
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=[
+                    _completed(returncode=1, stderr=self._transient_err()),
+                    subprocess.TimeoutExpired(cmd=["paseo", "run"], timeout=60),
+                    _completed(stdout=json.dumps({"id": "should-not-run"})),
+                ],
+            ) as mock_run,
+            self.assertRaises(RunnerError) as ctx_2,
+        ):
+            runner_2.launch(spec)
+        self.assertEqual(ctx_2.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(sleeps_2, [2.0])
+
+        # 3. Empty launch_retry_delays=() with launch_max_retries=2 sleeps 0.0 without IndexError
+        sleeps_3: list[float] = []
+        runner_3 = PaseoRunner(
+            launch_lock_dir=self.lock_dir,
+            launch_max_retries=2,
+            launch_retry_delays=(),
+            sleep_fn=sleeps_3.append,
+        )
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            side_effect=[
+                _completed(returncode=1, stderr=self._transient_err()),
+                _completed(stdout=json.dumps({"id": "agt-zero-delay"})),
+            ],
+        ) as mock_run:
+            agent_id = runner_3.launch(spec)
+        self.assertEqual(agent_id, "agt-zero-delay")
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(sleeps_3, [0.0])
+
+    def test_launch_serializes_same_provider_and_allows_different_providers_concurrently(self) -> None:
+        # 1. Same provider serializes (max_active == 1)
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        counter = 0
+
+        def fake_serial_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal active, max_active, counter
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+                counter += 1
+                cid = counter
+            time.sleep(0.08)
+            with state_lock:
+                active -= 1
+            return _completed(stdout=json.dumps({"id": f"agt-serial-{cid}"}), args=cmd)
+
+        results: list[str] = []
+        errors: list[BaseException] = []
+
+        def worker_same() -> None:
+            try:
+                r = PaseoRunner(launch_lock_dir=self.lock_dir)
+                results.append(r.launch(self._make_spec("better-paseo-antigravity")))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_serial_run):
+            t1 = threading.Thread(target=worker_same)
+            t2 = threading.Thread(target=worker_same)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(max_active, 1)
+        self.assertEqual(len(set(results)), 2)
+
+        # 2. Different providers run concurrently (pass Barrier(2))
+        barrier_diff = threading.Barrier(2, timeout=2.0)
+        diff_active = 0
+        diff_max_active = 0
+
+        def fake_concurrent_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal diff_active, diff_max_active
+            with state_lock:
+                diff_active += 1
+                diff_max_active = max(diff_max_active, diff_active)
+            barrier_diff.wait()
+            with state_lock:
+                diff_active -= 1
+            prov = cmd[cmd.index("--provider") + 1]
+            return _completed(stdout=json.dumps({"id": f"agt-{prov}"}), args=cmd)
+
+        diff_results: list[str] = []
+        diff_errors: list[BaseException] = []
+
+        def worker_prov(provider: str) -> None:
+            try:
+                r = PaseoRunner(launch_lock_dir=self.lock_dir)
+                diff_results.append(r.launch(self._make_spec(provider)))
+            except BaseException as exc:  # pragma: no cover
+                diff_errors.append(exc)
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_concurrent_run):
+            t1 = threading.Thread(target=worker_prov, args=("better-paseo-antigravity",))
+            t2 = threading.Thread(target=worker_prov, args=("codex",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(diff_errors, [])
+        self.assertEqual(diff_max_active, 2)
+        self.assertEqual(set(diff_results), {"agt-better-paseo-antigravity", "agt-codex"})
+
+        # 3. launch_lock_enabled=False allows same provider concurrently
+        barrier_nolock = threading.Barrier(2, timeout=2.0)
+        nolock_errors: list[BaseException] = []
+
+        def fake_nolock_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            barrier_nolock.wait()
+            return _completed(stdout=json.dumps({"id": "agt-nolock"}), args=cmd)
+
+        def worker_nolock() -> None:
+            try:
+                r = PaseoRunner(launch_lock_dir=self.lock_dir, launch_lock_enabled=False)
+                r.launch(self._make_spec("better-paseo-antigravity"))
+            except BaseException as exc:  # pragma: no cover
+                nolock_errors.append(exc)
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_nolock_run):
+            t1 = threading.Thread(target=worker_nolock)
+            t2 = threading.Thread(target=worker_nolock)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(nolock_errors, [])
+
+    def test_launch_releases_lock_before_backoff_sleep_and_on_exception(self) -> None:
+        spec = self._make_spec("better-paseo-antigravity")
+        expected_lock = self.lock_dir / provider_launch_lock_filename("better-paseo-antigravity")
+
+        # 1. Lock is NOT held during sleep_fn backoff
+        probed_during_sleep: list[bool] = []
+
+        def probe_sleep(_delay: float) -> None:
+            self._assert_lock_free(expected_lock)
+            probed_during_sleep.append(True)
+
+        runner = PaseoRunner(launch_lock_dir=self.lock_dir, sleep_fn=probe_sleep)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=[
+                    _completed(returncode=1, stderr=self._transient_err()),
+                    _completed(stdout=json.dumps({"id": "agt-after-sleep"})),
+                ],
+            ),
+        ):
+            # Clear PASEO_HOST/PASEO_HOME so expected_lock matches exact target
+            os.environ.pop("PASEO_HOST", None)
+            os.environ.pop("PASEO_HOME", None)
+            self.assertEqual(runner.launch(spec), "agt-after-sleep")
+        self.assertEqual(probed_during_sleep, [True])
+        self._assert_lock_free(expected_lock)
+
+        # 2. Lock is released after TimeoutExpired
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["paseo", "run"], timeout=60),
+            ),
+            self.assertRaises(RunnerError),
+        ):
+            os.environ.pop("PASEO_HOST", None)
+            os.environ.pop("PASEO_HOME", None)
+            runner.launch(spec)
+        self._assert_lock_free(expected_lock)
+
+        # 3. Lock is released after non-retryable rc=1 error
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                return_value=_completed(returncode=1, stderr="ECONNREFUSED"),
+            ),
+            self.assertRaises(RunnerError),
+        ):
+            os.environ.pop("PASEO_HOST", None)
+            os.environ.pop("PASEO_HOME", None)
+            runner.launch(spec)
+        self._assert_lock_free(expected_lock)
+
+    def test_launch_lock_dir_precedence_and_env_host_home_isolation(self) -> None:
+        explicit_dir = self.tmp_path / "explicit"
+        env_dir = self.tmp_path / "from-env"
+        fake_home = self.tmp_path / "fake-home"
+
+        # 1. Precedence: explicit > FACTORY_PASEO_LOCK_DIR > ~/.config/software-factory/locks
+        with (
+            patch.dict(os.environ, {"FACTORY_PASEO_LOCK_DIR": str(env_dir)}),
+            patch("factory.runner.paseo.Path.home", return_value=fake_home),
+        ):
+            self.assertEqual(PaseoRunner(launch_lock_dir=explicit_dir)._resolve_launch_lock_dir(), explicit_dir)
+            self.assertEqual(PaseoRunner()._resolve_launch_lock_dir(), env_dir)
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("factory.runner.paseo.Path.home", return_value=fake_home),
+        ):
+            os.environ.pop("FACTORY_PASEO_LOCK_DIR", None)
+            self.assertEqual(
+                PaseoRunner()._resolve_launch_lock_dir(),
+                fake_home / ".config" / "software-factory" / "locks",
+            )
+
+        # 2. PASEO_HOST env var distinguishes target from explicit different host (concurrent barrier)
+        barrier_host = threading.Barrier(2, timeout=2.0)
+        host_errors: list[BaseException] = []
+
+        def fake_host_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            barrier_host.wait()
+            return _completed(stdout=json.dumps({"id": "agt-host"}), args=cmd)
+
+        with (
+            patch.dict(os.environ, {"PASEO_HOST": "10.0.0.1:6767"}),
+            patch("factory.runner.paseo.subprocess.run", side_effect=fake_host_run),
+        ):
+            os.environ.pop("PASEO_HOME", None)
+
+            def run_with(host: str | None) -> None:
+                try:
+                    PaseoRunner(host=host, launch_lock_dir=self.lock_dir).launch(self._make_spec("codex"))
+                except BaseException as exc:  # pragma: no cover
+                    host_errors.append(exc)
+
+            t1 = threading.Thread(target=run_with, args=(None,))
+            t2 = threading.Thread(target=run_with, args=("10.0.0.2:6767",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(host_errors, [])
+
+        # 3. PASEO_HOME env var distinguishes target from explicit different home (concurrent barrier)
+        barrier_home = threading.Barrier(2, timeout=2.0)
+        home_errors: list[BaseException] = []
+
+        def fake_home_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            barrier_home.wait()
+            return _completed(stdout=json.dumps({"id": "agt-home"}), args=cmd)
+
+        with (
+            patch.dict(os.environ, {"PASEO_HOME": "/tmp/paseo-home-a"}),
+            patch("factory.runner.paseo.subprocess.run", side_effect=fake_home_run),
+        ):
+            os.environ.pop("PASEO_HOST", None)
+
+            def run_home(home: str | None) -> None:
+                try:
+                    PaseoRunner(home=home, launch_lock_dir=self.lock_dir).launch(self._make_spec("codex"))
+                except BaseException as exc:  # pragma: no cover
+                    home_errors.append(exc)
+
+            t1 = threading.Thread(target=run_home, args=(None,))
+            t2 = threading.Thread(target=run_home, args=("/tmp/paseo-home-b",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(home_errors, [])
+
+        # 4. home="/tmp/paseo" vs home="/tmp/paseo/" serialize (max_active == 1)
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        norm_errors: list[BaseException] = []
+
+        def fake_norm_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.08)
+            with state_lock:
+                active -= 1
+            return _completed(stdout=json.dumps({"id": "agt-norm"}), args=cmd)
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_norm_run):
+            def run_norm(home: str) -> None:
+                try:
+                    PaseoRunner(home=home, launch_lock_dir=self.lock_dir).launch(self._make_spec("codex"))
+                except BaseException as exc:  # pragma: no cover
+                    norm_errors.append(exc)
+
+            t1 = threading.Thread(target=run_norm, args=("/tmp/paseo",))
+            t2 = threading.Thread(target=run_norm, args=("/tmp/paseo/",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(norm_errors, [])
+        self.assertEqual(max_active, 1)
+
+    def test_launch_invalid_spec_skips_lock_and_lock_oserror_fails_fast(self) -> None:
+        # 1. Invalid spec raises INVALID_LAUNCH_SPEC before creating lock_dir
+        missing_lock_dir = self.tmp_path / "never-created-locks"
+        runner = PaseoRunner(launch_lock_dir=missing_lock_dir)
+        bad_spec = AgentLaunchSpec(cwd="/tmp/wt", prompt="hi", title="t", provider="   ")
+        with self.assertRaises(RunnerError) as ctx_invalid:
+            runner.launch(bad_spec)
+        self.assertEqual(ctx_invalid.exception.code, "INVALID_LAUNCH_SPEC")
+        self.assertFalse(missing_lock_dir.exists())
+
+        # 2. launch_lock_dir pointing to an existing regular file fails fast with RUNNER_UNAVAILABLE
+        blocker_file = self.tmp_path / "not-a-dir"
+        blocker_file.write_text("file", encoding="utf-8")
+        sleeps: list[float] = []
+        runner_err = PaseoRunner(launch_lock_dir=blocker_file, sleep_fn=sleeps.append)
+        with (
+            patch("factory.runner.paseo.subprocess.run") as mock_run,
+            self.assertRaises(RunnerError) as ctx_os,
+        ):
+            runner_err.launch(self._make_spec())
+        self.assertEqual(ctx_os.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertEqual(mock_run.call_count, 0)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":
