@@ -1127,43 +1127,92 @@ class TestFactoryCLIE2E(unittest.TestCase):
             repo_dir = _init_git_repo(tmp_path / "caller-repo")
             clean_env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
 
-            # 1. init with PASEO_AGENT_ID="agt-env-1" -> captured in JSON, state.json, and status --run
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+            # 1. init with PASEO_AGENT_ID="  agt-env-1  " -> trimmed origin_agent_id & default caller_agent_id
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "  agt-env-1  "}, clear=True):
                 rc, out, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Env capture"])
             self.assertEqual(rc, 0, out)
+            self.assertEqual(out.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out.get("caller_agent_id"), "agt-env-1")
             run_dir = Path(str(out["run_dir"]))
             store = RunStore(run_dir)
-            self.assertEqual(store.load_state().caller_agent_id, "agt-env-1")
+            st_init = store.load_state()
+            self.assertEqual(st_init.origin_agent_id, "agt-env-1")
+            self.assertEqual(st_init.caller_agent_id, "agt-env-1")
 
             rc_st, out_st, _ = _invoke_cli(["status", "--run", str(run_dir)])
             self.assertEqual(rc_st, 0, out_st)
+            self.assertEqual(out_st.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out_st.get("caller_agent_id"), "agt-env-1")
 
             # 2. init with whitespace PASEO_AGENT_ID="   " -> treated as unset (None)
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
                 rc_ws, out_ws, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Whitespace env"])
             self.assertEqual(rc_ws, 0, out_ws)
+            self.assertIsNone(out_ws.get("origin_agent_id"))
             self.assertIsNone(out_ws.get("caller_agent_id"))
-            self.assertIsNone(RunStore(Path(str(out_ws["run_dir"]))).load_state().caller_agent_id)
+            ws_state = RunStore(Path(str(out_ws["run_dir"]))).load_state()
+            self.assertIsNone(ws_state.origin_agent_id)
+            self.assertIsNone(ws_state.caller_agent_id)
 
-            # 3. init with PASEO_AGENT_ID + --notify-agent agt-explicit -> explicit wins
+            # 2b. init with unset/blank PASEO_AGENT_ID + --notify-agent -> origin_agent_id stays None
+            for label, env_map in (
+                ("unset", clean_env),
+                ("blank", {**clean_env, "PASEO_AGENT_ID": "   "}),
+            ):
+                with mock.patch.dict(os.environ, env_map, clear=True):
+                    rc_un, out_un, _ = _invoke_cli(
+                        [
+                            "init",
+                            "--repo",
+                            str(repo_dir),
+                            "--title",
+                            f"Notify without origin {label}",
+                            "--notify-agent",
+                            "agt-notify-only",
+                        ]
+                    )
+                self.assertEqual(rc_un, 0, out_un)
+                self.assertIsNone(out_un.get("origin_agent_id"))
+                self.assertEqual(out_un.get("caller_agent_id"), "agt-notify-only")
+                un_state = RunStore(Path(str(out_un["run_dir"]))).load_state()
+                self.assertIsNone(un_state.origin_agent_id)
+                self.assertEqual(un_state.caller_agent_id, "agt-notify-only")
+
+            # 3. init with PASEO_AGENT_ID + --notify-agent agt-explicit -> only caller_agent_id changes
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
                 rc_exp, out_exp, _ = _invoke_cli(
                     ["init", "--repo", str(repo_dir), "--title", "Explicit agent", "--notify-agent", "agt-explicit"]
                 )
             self.assertEqual(rc_exp, 0, out_exp)
+            self.assertEqual(out_exp.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out_exp.get("caller_agent_id"), "agt-explicit")
-            self.assertEqual(RunStore(Path(str(out_exp["run_dir"]))).load_state().caller_agent_id, "agt-explicit")
+            exp_state = RunStore(Path(str(out_exp["run_dir"]))).load_state()
+            self.assertEqual(exp_state.origin_agent_id, "agt-env-1")
+            self.assertEqual(exp_state.caller_agent_id, "agt-explicit")
 
-            # 4. init with PASEO_AGENT_ID + --no-notify-agent -> disabled (None)
+            # 4. init with PASEO_AGENT_ID + --no-notify-agent -> caller_agent_id None, origin_agent_id intact
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
                 rc_no, out_no, _ = _invoke_cli(
                     ["init", "--repo", str(repo_dir), "--title", "No notify", "--no-notify-agent"]
                 )
             self.assertEqual(rc_no, 0, out_no)
+            self.assertEqual(out_no.get("origin_agent_id"), "agt-env-1")
             self.assertIsNone(out_no.get("caller_agent_id"))
-            self.assertIsNone(RunStore(Path(str(out_no["run_dir"]))).load_state().caller_agent_id)
+            no_state = RunStore(Path(str(out_no["run_dir"]))).load_state()
+            self.assertEqual(no_state.origin_agent_id, "agt-env-1")
+            self.assertIsNone(no_state.caller_agent_id)
+
+            # 4b. status --run on legacy state.json lacking origin_agent_id -> origin_agent_id is None
+            legacy_dir = Path(str(out_exp["run_dir"]))
+            legacy_state_path = legacy_dir / "state.json"
+            legacy_raw = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+            legacy_raw.pop("origin_agent_id", None)
+            legacy_state_path.write_text(json.dumps(legacy_raw, indent=2), encoding="utf-8")
+            rc_leg, out_leg, _ = _invoke_cli(["status", "--run", str(legacy_dir)])
+            self.assertEqual(rc_leg, 0, out_leg)
+            self.assertIn("origin_agent_id", out_leg)
+            self.assertIsNone(out_leg["origin_agent_id"])
+            self.assertEqual(out_leg.get("caller_agent_id"), "agt-explicit")
 
             # 5. init with blank --notify-agent "   " -> rc=2 INVALID_ARGUMENTS, no run dir created
             blank_repo = _init_git_repo(tmp_path / "blank-arg-repo")
@@ -1195,7 +1244,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(out_mx.get("error_code"), "INVALID_ARGUMENTS")
             self.assertFalse((blank_repo / ".factory").exists())
 
-            # Helper to pause run_dir in WAITING_HUMAN while preserving caller_agent_id
+            # Helper to pause run_dir in WAITING_HUMAN while preserving caller_agent_id & origin_agent_id
             def _pause_run() -> None:
                 st = store.load_state()
                 st.state = State.WAITING_HUMAN
@@ -1206,49 +1255,71 @@ class TestFactoryCLIE2E(unittest.TestCase):
                 )
                 store.save_state(st)
 
-            # 7a. resume with PASEO_AGENT_ID="agt-env-2" -> refreshes caller_agent_id
+            # 7a. resume with another PASEO_AGENT_ID="agt-env-2" -> preserves caller_agent_id & origin_agent_id
             _pause_run()
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-2"}, clear=True):
                 rc_r1, out_r1, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go"])
             self.assertEqual(rc_r1, 0, out_r1)
-            self.assertEqual(out_r1.get("caller_agent_id"), "agt-env-2")
-            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+            self.assertEqual(out_r1.get("origin_agent_id"), "agt-env-1")
+            self.assertEqual(out_r1.get("caller_agent_id"), "agt-env-1")
+            st_r1 = store.load_state()
+            self.assertEqual(st_r1.origin_agent_id, "agt-env-1")
+            self.assertEqual(st_r1.caller_agent_id, "agt-env-1")
 
-            # 7b. resume with PASEO_AGENT_ID unset -> preserves "agt-env-2"
+            # 7b. resume with PASEO_AGENT_ID unset -> preserves "agt-env-1"
             _pause_run()
             with mock.patch.dict(os.environ, clean_env, clear=True):
                 rc_r2, out_r2, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go unset"])
             self.assertEqual(rc_r2, 0, out_r2)
-            self.assertEqual(out_r2.get("caller_agent_id"), "agt-env-2")
-            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+            self.assertEqual(out_r2.get("origin_agent_id"), "agt-env-1")
+            self.assertEqual(out_r2.get("caller_agent_id"), "agt-env-1")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-1")
 
-            # 7c. resume with whitespace PASEO_AGENT_ID="   " -> preserves "agt-env-2"
+            # 7c. resume with whitespace PASEO_AGENT_ID="   " -> preserves "agt-env-1"
             _pause_run()
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
                 rc_r2b, out_r2b, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go ws"])
             self.assertEqual(rc_r2b, 0, out_r2b)
-            self.assertEqual(out_r2b.get("caller_agent_id"), "agt-env-2")
-            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+            self.assertEqual(out_r2b.get("origin_agent_id"), "agt-env-1")
+            self.assertEqual(out_r2b.get("caller_agent_id"), "agt-env-1")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-1")
 
-            # 7d. resume with --notify-agent agt-manual -> overwrites to "agt-manual"
+            # 7d. resume with --notify-agent agt-manual -> overwrites caller_agent_id only, origin unchanged
             _pause_run()
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
                 rc_r3, out_r3, _ = _invoke_cli(
                     ["resume", "--run", str(run_dir), "--note", "manual", "--notify-agent", "agt-manual"]
                 )
             self.assertEqual(rc_r3, 0, out_r3)
+            self.assertEqual(out_r3.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out_r3.get("caller_agent_id"), "agt-manual")
-            self.assertEqual(store.load_state().caller_agent_id, "agt-manual")
+            st_r3 = store.load_state()
+            self.assertEqual(st_r3.origin_agent_id, "agt-env-1")
+            self.assertEqual(st_r3.caller_agent_id, "agt-manual")
 
-            # 7e. resume with --no-notify-agent (even when PASEO_AGENT_ID="agt-env-3") -> clears to None
+            # 7e. resume with --no-notify-agent (even when PASEO_AGENT_ID="agt-env-3") -> clears caller only
             _pause_run()
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
                 rc_r4, out_r4, _ = _invoke_cli(
                     ["resume", "--run", str(run_dir), "--note", "clear", "--no-notify-agent"]
                 )
             self.assertEqual(rc_r4, 0, out_r4)
+            self.assertEqual(out_r4.get("origin_agent_id"), "agt-env-1")
             self.assertIsNone(out_r4.get("caller_agent_id"))
-            self.assertIsNone(store.load_state().caller_agent_id)
+            st_r4 = store.load_state()
+            self.assertEqual(st_r4.origin_agent_id, "agt-env-1")
+            self.assertIsNone(st_r4.caller_agent_id)
+
+            # 7e-2. resume when caller_agent_id is None (disabled) from another PASEO_AGENT_ID -> stays None
+            _pause_run()
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-4"}, clear=True):
+                rc_r4b, out_r4b, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "stay disabled"])
+            self.assertEqual(rc_r4b, 0, out_r4b)
+            self.assertEqual(out_r4b.get("origin_agent_id"), "agt-env-1")
+            self.assertIsNone(out_r4b.get("caller_agent_id"))
+            st_r4b = store.load_state()
+            self.assertEqual(st_r4b.origin_agent_id, "agt-env-1")
+            self.assertIsNone(st_r4b.caller_agent_id)
 
             # 7f. resume with --notify-agent "   " -> rc=2 INVALID_ARGUMENTS without modifying state.json
             st_before = store.load_state()

@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ from factory.runner import (
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_helpers import (
+    build_paseo_launch_env,
     extract_paseo_error_info,
     is_retryable_launch_failure,
     normalize_launch_retry_params,
@@ -1029,6 +1031,47 @@ class TestPaseoLaunchHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             provider_launch_lock_filename("   ")
 
+    def test_build_paseo_launch_env_isolates_origin_and_never_mutates_base_env(self) -> None:
+        base_env: dict[str, str] = {
+            "PATH": "/usr/bin:/bin",
+            "PASEO_HOST": "127.0.0.1:6767",
+            "PASEO_HOME": "/tmp/paseo-home",
+            "PASEO_AGENT_ID": "agt-dispatcher",
+            "PASEO_WORKSPACE_ID": "ws-dispatcher",
+            "UNRELATED_VAR": "keep-value",
+        }
+        snapshot = dict(base_env)
+
+        # 1. Bound origin (with surrounding whitespace) overrides PASEO_AGENT_ID & strips PASEO_WORKSPACE_ID
+        bound_env = build_paseo_launch_env(base_env, "  agt-origin-1  ")
+        self.assertIsNot(bound_env, base_env)
+        self.assertEqual(bound_env["PASEO_AGENT_ID"], "agt-origin-1")
+        self.assertNotIn("PASEO_WORKSPACE_ID", bound_env)
+        self.assertEqual(bound_env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(bound_env["PASEO_HOST"], "127.0.0.1:6767")
+        self.assertEqual(bound_env["PASEO_HOME"], "/tmp/paseo-home")
+        self.assertEqual(bound_env["UNRELATED_VAR"], "keep-value")
+        self.assertEqual(base_env, snapshot)
+
+        # 2. Unbound origin (None and whitespace-only) strips both PASEO_AGENT_ID and PASEO_WORKSPACE_ID
+        for unbound in (None, "", "   \t\n  "):
+            with self.subTest(unbound=unbound):
+                unbound_env = build_paseo_launch_env(base_env, unbound)
+                self.assertNotIn("PASEO_AGENT_ID", unbound_env)
+                self.assertNotIn("PASEO_WORKSPACE_ID", unbound_env)
+                self.assertEqual(unbound_env["PATH"], "/usr/bin:/bin")
+                self.assertEqual(unbound_env["PASEO_HOST"], "127.0.0.1:6767")
+                self.assertEqual(unbound_env["PASEO_HOME"], "/tmp/paseo-home")
+                self.assertEqual(unbound_env["UNRELATED_VAR"], "keep-value")
+                self.assertEqual(base_env, snapshot)
+
+        # 3. Read-only MappingProxyType without PASEO_* keys works cleanly
+        ro_env = MappingProxyType({"PATH": "/usr/local/bin", "PASEO_HOST": "10.0.0.5:6767"})
+        ro_bound = build_paseo_launch_env(ro_env, "agt-ro")
+        self.assertEqual(ro_bound, {"PATH": "/usr/local/bin", "PASEO_HOST": "10.0.0.5:6767", "PASEO_AGENT_ID": "agt-ro"})
+        ro_unbound = build_paseo_launch_env(ro_env, None)
+        self.assertEqual(ro_unbound, {"PATH": "/usr/local/bin", "PASEO_HOST": "10.0.0.5:6767"})
+
     def test_normalize_launch_retry_params_validates_inputs(self) -> None:
         self.assertEqual(normalize_launch_retry_params(2, (2.0, 5.0)), (2, (2.0, 5.0)))
         self.assertEqual(normalize_launch_retry_params(0, []), (0, ()))
@@ -1611,6 +1654,204 @@ class TestPaseoLaunchHardening(unittest.TestCase):
         self.assertEqual(ctx_os.exception.code, "RUNNER_UNAVAILABLE")
         self.assertEqual(mock_run.call_count, 0)
         self.assertEqual(sleeps, [])
+
+    def _write_fake_paseo_script(self, script_name: str = "paseo") -> tuple[Path, Path, Path]:
+        """Write a fake executable `paseo` Python CLI that records child os.environ per attempt."""
+        bin_path = self.tmp_path / script_name
+        env_log_path = self.tmp_path / f"{script_name}_envs.jsonl"
+        plan_path = self.tmp_path / f"{script_name}_plan.json"
+        bin_path.write_text(
+            f"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+env_log = Path({str(env_log_path)!r})
+plan_file = Path({str(plan_path)!r})
+with env_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(dict(os.environ)) + "\\n")
+
+plan = json.loads(plan_file.read_text(encoding="utf-8"))
+attempts = plan.get("attempts", [{{"returncode": 0, "stdout": json.dumps({{"id": "agt-fake-1"}})}}])
+idx_file = Path({str(self.tmp_path / f"{script_name}_idx")!r})
+idx = int(idx_file.read_text(encoding="utf-8")) if idx_file.exists() else 0
+idx_file.write_text(str(idx + 1), encoding="utf-8")
+step = attempts[min(idx, len(attempts) - 1)]
+if step.get("stdout"):
+    sys.stdout.write(step["stdout"])
+if step.get("stderr"):
+    sys.stderr.write(step["stderr"])
+sys.exit(int(step.get("returncode", 0)))
+""",
+            encoding="utf-8",
+        )
+        bin_path.chmod(0o755)
+        return bin_path, env_log_path, plan_path
+
+    def test_launch_real_subprocess_isolates_bound_and_unbound_origin_env(self) -> None:
+        # a) Bound spec.origin_agent_id overrides dispatcher PASEO_AGENT_ID and strips PASEO_WORKSPACE_ID
+        bin_bound, env_log_bound, plan_bound = self._write_fake_paseo_script("paseo_bound")
+        plan_bound.write_text(
+            json.dumps({"attempts": [{"returncode": 0, "stdout": json.dumps({"id": "agt-child-bound"})}]}),
+            encoding="utf-8",
+        )
+        runner_bound = PaseoRunner(binary=str(bin_bound), launch_lock_dir=self.lock_dir)
+        spec_bound = AgentLaunchSpec(
+            cwd=str(self.tmp_path),
+            prompt="implement task",
+            title="bound-env-test",
+            provider="codex",
+            origin_agent_id="  agt-origin-bound  ",
+        )
+        dispatcher_env = {
+            "PASEO_AGENT_ID": "agt-dispatcher-parent",
+            "PASEO_WORKSPACE_ID": "ws-dispatcher-parent",
+            "PASEO_HOST": "127.0.0.1:6767",
+            "PASEO_HOME": "/tmp/paseo-home-custom",
+            "FACTORY_TEST_KEEP": "yes-keep",
+        }
+        with patch.dict(os.environ, dispatcher_env, clear=False):
+            agent_id = runner_bound.launch(spec_bound)
+            self.assertEqual(os.environ.get("PASEO_AGENT_ID"), "agt-dispatcher-parent")
+            self.assertEqual(os.environ.get("PASEO_WORKSPACE_ID"), "ws-dispatcher-parent")
+        self.assertEqual(agent_id, "agt-child-bound")
+
+        recorded_bound = [json.loads(line) for line in env_log_bound.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(recorded_bound), 1)
+        child_env = recorded_bound[0]
+        self.assertEqual(child_env.get("PASEO_AGENT_ID"), "agt-origin-bound")
+        self.assertNotIn("PASEO_WORKSPACE_ID", child_env)
+        self.assertEqual(child_env.get("PASEO_HOST"), "127.0.0.1:6767")
+        self.assertEqual(child_env.get("PASEO_HOME"), "/tmp/paseo-home-custom")
+        self.assertEqual(child_env.get("FACTORY_TEST_KEEP"), "yes-keep")
+
+        # b) Unbound spec.origin_agent_id (None and whitespace) strips both PASEO_AGENT_ID and PASEO_WORKSPACE_ID
+        for idx, origin_val in enumerate((None, "   \t  ")):
+            with self.subTest(origin_agent_id=origin_val):
+                bin_unb, env_log_unb, plan_unb = self._write_fake_paseo_script(f"paseo_unbound_{idx}")
+                plan_unb.write_text(
+                    json.dumps({"attempts": [{"returncode": 0, "stdout": json.dumps({"id": f"agt-unbound-{idx}"})}]}),
+                    encoding="utf-8",
+                )
+                runner_unb = PaseoRunner(binary=str(bin_unb), launch_lock_dir=self.lock_dir)
+                spec_unb = AgentLaunchSpec(
+                    cwd=str(self.tmp_path),
+                    prompt="implement task",
+                    title="unbound-env-test",
+                    provider="codex",
+                    origin_agent_id=origin_val,
+                )
+                with patch.dict(os.environ, dispatcher_env, clear=False):
+                    uid = runner_unb.launch(spec_unb)
+                    self.assertEqual(os.environ.get("PASEO_AGENT_ID"), "agt-dispatcher-parent")
+                    self.assertEqual(os.environ.get("PASEO_WORKSPACE_ID"), "ws-dispatcher-parent")
+                self.assertEqual(uid, f"agt-unbound-{idx}")
+                recorded_unb = [json.loads(line) for line in env_log_unb.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(recorded_unb), 1)
+                self.assertNotIn("PASEO_AGENT_ID", recorded_unb[0])
+                self.assertNotIn("PASEO_WORKSPACE_ID", recorded_unb[0])
+                self.assertEqual(recorded_unb[0].get("PASEO_HOST"), "127.0.0.1:6767")
+                self.assertEqual(recorded_unb[0].get("PASEO_HOME"), "/tmp/paseo-home-custom")
+
+    def test_launch_real_subprocess_retry_and_unresolvable_origin_never_leak_dispatcher_env(self) -> None:
+        dispatcher_env = {
+            "PASEO_AGENT_ID": "agt-dispatcher-parent",
+            "PASEO_WORKSPACE_ID": "ws-dispatcher-parent",
+            "PASEO_HOST": "127.0.0.1:6767",
+            "PASEO_HOME": "/tmp/paseo-home-retry",
+        }
+
+        # c) Transient AGENT_CREATE_FAILED retry sends identical isolated env on every attempt
+        bin_retry, env_log_retry, plan_retry = self._write_fake_paseo_script("paseo_retry")
+        plan_retry.write_text(
+            json.dumps(
+                {
+                    "attempts": [
+                        {"returncode": 1, "stderr": self._transient_err("transient ACP failure")},
+                        {"returncode": 0, "stdout": json.dumps({"id": "agt-retry-ok"})},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sleeps: list[float] = []
+        runner_retry = PaseoRunner(
+            binary=str(bin_retry),
+            launch_lock_dir=self.lock_dir,
+            sleep_fn=sleeps.append,
+        )
+        spec_retry = AgentLaunchSpec(
+            cwd=str(self.tmp_path),
+            prompt="implement task",
+            title="retry-env-test",
+            provider="better-paseo-antigravity",
+            origin_agent_id="agt-origin-retry",
+        )
+        with patch.dict(os.environ, dispatcher_env, clear=False):
+            retried_id = runner_retry.launch(spec_retry)
+            self.assertEqual(os.environ.get("PASEO_AGENT_ID"), "agt-dispatcher-parent")
+            self.assertEqual(os.environ.get("PASEO_WORKSPACE_ID"), "ws-dispatcher-parent")
+        self.assertEqual(retried_id, "agt-retry-ok")
+        self.assertEqual(sleeps, [2.0])
+
+        recorded_retry = [json.loads(line) for line in env_log_retry.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(recorded_retry), 2)
+        for attempt_env in recorded_retry:
+            self.assertEqual(attempt_env.get("PASEO_AGENT_ID"), "agt-origin-retry")
+            self.assertNotIn("PASEO_WORKSPACE_ID", attempt_env)
+            self.assertEqual(attempt_env.get("PASEO_HOST"), "127.0.0.1:6767")
+            self.assertEqual(attempt_env.get("PASEO_HOME"), "/tmp/paseo-home-retry")
+        self.assertEqual(recorded_retry[0], recorded_retry[1])
+
+        # d) Unresolvable origin error fails cleanly with RunnerError and never falls back to dispatcher env
+        bin_fail, env_log_fail, plan_fail = self._write_fake_paseo_script("paseo_unresolvable")
+        plan_fail.write_text(
+            json.dumps(
+                {
+                    "attempts": [
+                        {
+                            "returncode": 1,
+                            "stderr": json.dumps(
+                                {
+                                    "error": {
+                                        "code": "ORIGIN_AGENT_NOT_FOUND",
+                                        "message": "Origin agent agt-missing could not be resolved",
+                                    }
+                                }
+                            ),
+                        },
+                        {"returncode": 0, "stdout": json.dumps({"id": "agt-should-never-fallback"})},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sleeps_fail: list[float] = []
+        runner_fail = PaseoRunner(
+            binary=str(bin_fail),
+            launch_lock_dir=self.lock_dir,
+            sleep_fn=sleeps_fail.append,
+        )
+        spec_fail = AgentLaunchSpec(
+            cwd=str(self.tmp_path),
+            prompt="implement task",
+            title="unresolvable-origin-test",
+            provider="codex",
+            origin_agent_id="agt-missing",
+        )
+        with (
+            patch.dict(os.environ, dispatcher_env, clear=False),
+            self.assertRaises(RunnerError) as ctx_fail,
+        ):
+            runner_fail.launch(spec_fail)
+        self.assertEqual(ctx_fail.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertIn("ORIGIN_AGENT_NOT_FOUND", str(ctx_fail.exception))
+        self.assertEqual(sleeps_fail, [])
+        recorded_fail = [json.loads(line) for line in env_log_fail.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(recorded_fail), 1)
+        self.assertEqual(recorded_fail[0].get("PASEO_AGENT_ID"), "agt-missing")
+        self.assertNotIn("PASEO_WORKSPACE_ID", recorded_fail[0])
 
 
 if __name__ == "__main__":

@@ -168,18 +168,19 @@ def _safe_on_worker_exit(store: RunStore, final_state: models.RunState, repo_cfg
         return {"auto_pull": None, "dispatched": []}
 
 
-def _resolve_caller_agent_id(args: argparse.Namespace, *, existing: str | None = None) -> str | None:
+def _resolve_caller_agent_id(args: argparse.Namespace, *, default: str | None = None) -> str | None:
     if getattr(args, "no_notify_agent", False):
         return None
     if (raw_notify := getattr(args, "notify_agent", None)) is not None:
         if not (cleaned := raw_notify.strip()):
             raise _CliError("INVALID_ARGUMENTS", "--notify-agent must be a non-empty agent ID", exit_code=2)
         return cleaned
-    return os.environ.get("PASEO_AGENT_ID", "").strip() or existing
+    return default
 
 
 def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
-    caller_agent_id = _resolve_caller_agent_id(args)
+    origin_agent_id = os.environ.get("PASEO_AGENT_ID", "").strip() or None
+    caller_agent_id = _resolve_caller_agent_id(args, default=origin_agent_id)
     cfg_path, raw = _resolve_config_path(args.config), {}
     if args.intake:
         intake_file = Path(args.intake).expanduser().resolve()
@@ -222,7 +223,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         overrides=models.IntakeOverrides.from_dict(raw["overrides"]) if isinstance(raw.get("overrides"), dict) else models.IntakeOverrides(),
     )
     intake.validate()
-    state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch, caller_agent_id=caller_agent_id, depends_on=list(merged_deps)))
+    state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch, caller_agent_id=caller_agent_id, origin_agent_id=origin_agent_id, depends_on=list(merged_deps)))
     if pre_frozen:
         state = machine.freeze_design(state, intake, frozen_at=design_ref.frozen_at or now, frozen_by=design_ref.frozen_by or "policy", design_text=design_text)
     wt_to_exclude: Path | None = None
@@ -248,7 +249,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         store.save_state(state)
     if merged_deps:
         queue_relay.register_and_validate_dependencies(run_id, repo_name, run_dir, raw_deps, after_refs, config_path=cfg_path, register_entry=True)
-    out: dict[str, Any] = {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "caller_agent_id": state.caller_agent_id}
+    out: dict[str, Any] = {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "origin_agent_id": state.origin_agent_id, "caller_agent_id": state.caller_agent_id}
     if merged_deps:
         out["depends_on"] = merged_deps
     return out
@@ -377,11 +378,11 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
                 raise _CliError("NO_RATCHET_VIOLATION", "No ratchet modification detected in worktree")
             allow_ratchet_fp = hit.fingerprint
         resumed = machine.apply_resume(paused_state, repo_cfg, decision_note=args.note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify)
-        resumed.caller_agent_id = _resolve_caller_agent_id(args, existing=resumed.caller_agent_id)
+        resumed.caller_agent_id = _resolve_caller_agent_id(args, default=resumed.caller_agent_id)
         resumed.updated_at = queue_relay_helpers.utc_now_iso()
         if not args.detach:
             store.save_state(resumed)
-    result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "caller_agent_id": resumed.caller_agent_id}
+    result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "origin_agent_id": resumed.origin_agent_id, "caller_agent_id": resumed.caller_agent_id}
     if args.detach:
         result.update(queue_relay.handle_resume_dispatch(paused_state, resumed, store.run_dir, config_path=cfg_path))
     return result

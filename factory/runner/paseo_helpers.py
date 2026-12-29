@@ -420,3 +420,17 @@ def normalize_launch_retry_params(
             raise ValueError("launch_retry_delays entries must be non-negative finite numbers")
         delays.append(float(delay))
     return launch_max_retries, tuple(delays)
+
+
+def build_paseo_launch_env(
+    base_env: Mapping[str, str],
+    origin_agent_id: str | None,
+) -> dict[str, str]:
+    """Build an isolated subprocess env for `paseo run` with origin agent binding."""
+    env = dict(base_env)
+    env.pop("PASEO_WORKSPACE_ID", None)
+    if isinstance(origin_agent_id, str) and (cleaned := origin_agent_id.strip()):
+        env["PASEO_AGENT_ID"] = cleaned
+    else:
+        env.pop("PASEO_AGENT_ID", None)
+    return env

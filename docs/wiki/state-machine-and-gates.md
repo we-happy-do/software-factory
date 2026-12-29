@@ -78,6 +78,11 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、V
   - `ESCALATED`（`BUDGET_EXHAUSTED` 与 `NO_PROGRESS` 区分及 `--extra-rounds`）：`BUDGET_EXHAUSTED` 表示对应正交预算耗尽，未传 `--extra-rounds` 时内核默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；`NO_PROGRESS` 表示工作区树无实质改动、`no_actionable_changes` 或同一 `head_sha` 连续两轮产出相同阻塞指纹。`--extra-rounds N` 仅应在核对 `<run_dir>/escalation-report.md` 与证据日志确认存在真实收敛进展并获用户明确授权后使用；`NO_PROGRESS` 严禁盲目加轮次，需先查因、提供 `--note`/`--decision-file` 指导或线下修复，必要时 `abort` 拆分。
   - `ESCALATED`（棘轮拦截）：需在用户明确批准后显式传 `--allow-ratchet-once`，由内核计算当前变更指纹并授予单次豁免。
   - `MERGE_CONFLICT` 手工恢复与 `--reverify` 路由：**`resume --reverify` 复验本身不会代为解决冲突**。标准恢复清单为：① 只读核对 `<run_dir>/escalation-report.md`、冲突日志（如 `*-rebase-conflict.log`）、目标基线分支（`origin/<base_branch>`）与远端 HEAD；② 由人工在目标 worktree 完成冲突解决、清理冲突标记并确认代码与提交状态符合预期；③ 执行 `resume --run <run_dir> --reverify --detach`。`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）：已有 PR（`pr_number` 非空）路由至 `REVERIFYING`（其中 `MERGING` / `MERGE_CONFLICT` 恢复后置 `reverify_origin=MERGING_REBASE`，执行追加提交、全量 `verify` 印章、门禁、`--force-with-lease` 推送并重入 `REVIEWING`）；开 PR 前（`pr_number` 为空）路由至 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）。
+- **会话归属（`origin_agent_id`）与通知目标（`caller_agent_id`）分离及 `resume` 保持语义**：
+  - `RunState.origin_agent_id` 由 `factory.cli init` 独立捕获去首尾空白的 `PASEO_AGENT_ID`（空/纯空白为 `None`），跨越 `run`、排队、暂停、`resume`、重试与崩溃接力全程持久化且不可变，并在 `init`、`status --run` 与 `resume` 返回 JSON 中暴露。
+  - `RunState.caller_agent_id` 专用于异步回调与长阶段心跳目标：`init` 默认将其设为 `origin_agent_id`；`--notify-agent` / `--no-notify-agent` 仅影响 `caller_agent_id`，绝不修改 `origin_agent_id`。
+  - `resume` 默认**原样保留**既有 `caller_agent_id`（包括曾通过 `--no-notify-agent` 禁用的 `None` 状态），不会从恢复操作发起会话的 `PASEO_AGENT_ID` 自动刷新；传入 `--notify-agent <id>` 或 `--no-notify-agent` 仅修改/禁用后续通知与心跳，绝不改变 `origin_agent_id`（可在 `status --run` 与 `resume` 输出中核验 `origin_agent_id` 与 `caller_agent_id`）。
+  - **向后兼容**：旧版缺失 `origin_agent_id` 字段的 `state.json` 加载为 `None`（绝不从 `caller_agent_id` 推断回填），使后续阶段启动保持未绑定状态并剥离派发进程的 `PASEO_AGENT_ID` 与 `PASEO_WORKSPACE_ID`。
 
 ## 6. 交付/熔断报告与 Paseo 异步回调通知
 
@@ -85,7 +90,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 - **检视额度明细与可观测性**：`factory.cli status --run` 同步输出结构化 `review_budget` 拆解（`base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining`、`pending_compensation`）；`delivery-report.md` 与 `escalation-report.md` 均包含 `## 检视额度明细` 章节及冲突补偿触发原因与新旧 HEAD SHA 追踪记录（含跳过原因），便于审计每次额度变化。
 
-- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
+- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当通知/心跳目标 `state.caller_agent_id`（与阶段归属字段 `state.origin_agent_id` 相互独立）非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
 - **长阶段只读心跳（`HEARTBEAT`）机制**：仅包围 `factory/engine.py` 中新派与续接运行中阶段 Agent 的 `runner.wait`（覆盖 `IMPLEMENTING`、`REVIEWING` 等全部 LLM 阶段）。必须满一个 `heartbeat_interval_sec` 间隔才发出首次心跳（短阶段不发），按单调时钟计算本次等待耗时并在消息中标明口径（`本次等待耗时（单调时钟）`），崩溃续接重新计时且不补发错过节拍；单次等待期间最多只有一个发送在途，若发送耗时较长则跳过已经错过的时间点；`runner.wait` 退出或抛错时立即取消后续调度且不阻塞在途发送。心跳仅使用只读状态快照发送，**不改变原等待超时、停止、预算或状态流转，不写 `RunState`，也不发送桌面心跳**。
 - **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保固定头部（含 `run_dir`、节点回调的 `state`/`report_path` 或心跳的 `Stage`/`Round`/单调时钟耗时）以及末尾只读操作护栏完整保留。其中节点回调要求仅只读阅读报告向用户汇报并等待决策，而 `[factory-notify] HEARTBEAT` 仅表示后台仍在等待阶段完成、**不推断 Agent 正在取得进展，无需查阅报告或人工决策，亦不承诺移动端保活**；两者均严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码。
 - **容错与失败日志**：回调（含 `HEARTBEAT`）过程中 `send_message` 抛出 `RunnerError` 或 `OSError`（或心跳调度内部捕获异常）时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。

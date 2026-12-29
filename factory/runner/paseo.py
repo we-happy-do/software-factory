@@ -33,6 +33,7 @@ from factory.runner.paseo_helpers import (
     _format_logs_output as _format_logs_output,
 )
 from factory.runner.paseo_helpers import (
+    build_paseo_launch_env,
     collect_runner_config_targets,
     evaluate_daemon_status_payload,
     is_retryable_launch_failure,
@@ -245,11 +246,13 @@ class PaseoRunner:
         subargs.extend(["--", spec.prompt])
 
         cmd = [self.binary, *subargs]
+        launch_env = build_paseo_launch_env(os.environ, spec.origin_agent_id)
         for attempt in range(1, self.launch_max_retries + 2):
             with self._provider_launch_lock(spec.provider):
                 try:
                     proc = subprocess.run(
                         cmd,
+                        env=launch_env,
                         capture_output=True,
                         text=True,
                         check=False,
