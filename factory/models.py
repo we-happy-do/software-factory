@@ -337,6 +337,7 @@ class RunState(SerializableModel):
     ui_scope: dict[str, Any] | None = None
     ui_checkpoint: dict[str, Any] | None = None
     ui_scope_baseline: dict[str, Any] | None = None
+    pending_ui_pr_number: int | None = None
 
 
 @dataclass

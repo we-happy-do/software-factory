@@ -352,4 +352,52 @@ class TestUIFlow(unittest.TestCase):
         paused = handle_verifying(self.ctx, self.state)
         out = handle_verifying(self.ctx, machine.apply_resume(paused, self.cfg))
         self.assertEqual(out.state, State.WAITING_HUMAN)
-        self.assertIn("closed", self.runner.launches[0][1].prompt)
+        ref = self.store.prompts_dir / "verifying_audit-scope-r1-input.json"
+        self.assertIn(str(ref), self.runner.launches[0][1].prompt)
+        self.assertEqual(self.store.read_json_strict(ref)["ui_scope_baseline"], fixture.scope())
+
+    def test_invalid_repair_preserves_decision_for_retry(self):
+        self.state.ui_scope = None
+        paused = handle_verifying(self.ctx, self.state)
+        self.runner.handler = lambda *_: dict(status="passed", ui_scope={})
+        invalid = handle_verifying(self.ctx, machine.apply_resume(paused, self.cfg, decision_note="include panel"))
+        self.assertEqual(invalid.pending_human_decision, "include panel")
+        self.runner.handler = lambda *_: dict(status="needs_human", needs_human_reason="scope?")
+        out = handle_verifying(self.ctx, machine.apply_resume(invalid, self.cfg))
+        self.assertIn("include panel", self.runner.launches[-1][1].prompt)
+        self.assertIsNone(out.pending_human_decision)
+
+    def test_return_to_development_clears_repair(self):
+        self.state.ui_checkpoint = dict(phase="scope_audit", cycle=2, published=True)
+        dev = machine.on_verifying_step_done(self.state, substep=self.state.verify_substep,
+                                             passed=False, repo_cfg=self.cfg, tree_fp="failed")
+        self.assertNotEqual(dev.ui_checkpoint.get("phase"), "scope_audit")
+        self.assertEqual(dev.ui_checkpoint["cycle"], 2)
+        self.assertTrue(dev.ui_checkpoint["published"])
+
+    def test_normal_audit_ignores_closed_repair(self):
+        self.state.ui_checkpoint = dict(phase="scope_audit", closed=True)
+        self.state.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+        self.runner.handler = lambda *_: dict(status="passed", ui_scope=fixture.scope())
+        out = handle_verifying(self.ctx, self.state)
+        self.assertEqual(out.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
+        self.assertIn("verifying_audit-r1.json", self.runner.launches[0][1].prompt)
+
+    def test_large_scope_is_readable_in_both_audits(self):
+        from dataclasses import replace
+        self.state.ui_scope_baseline = fixture.scope()
+        self.state.ui_scope_baseline["items"][0]["expected"] = "完整" * 15000
+        self.state.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+        self.runner.handler = lambda *_: dict(status="needs_human", needs_human_reason="scope?")
+        handle_verifying(self.ctx, replace(self.state))
+        self.state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
+        self.state.ui_scope = None
+        paused = handle_verifying(self.ctx, self.state)
+        handle_verifying(self.ctx, machine.apply_resume(paused, self.cfg))
+        self.assertEqual(len(self.runner.launches), 2)
+        for _, spec in self.runner.launches:
+            refs = [p for p in self.store.prompts_dir.glob("*.json") if str(p) in spec.prompt]
+            self.assertEqual(len(refs), 1)
+            data = self.store.read_json_strict(refs[0])
+            self.assertEqual(data["ui_scope_baseline"], self.state.ui_scope_baseline)
+            self.assertLessEqual(len(spec.prompt.encode()), self.cfg.budgets.brief_max_bytes)

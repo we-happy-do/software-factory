@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory.context_pack import render_stage_brief, stage_config_key
+from factory.context_pack import is_scope_audit, render_stage_brief, stage_config_key
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
@@ -24,7 +24,7 @@ from factory.engine_concurrency import (
     record_queued_wait,
     resolve_engine_phase_locks,
 )
-from factory.engine_helpers import check_pr_before_review
+from factory.engine_helpers import check_pr_before_review, write_scope_input
 from factory.engine_stages import (
     StageContext,
     handle_ci_waiting,
@@ -144,7 +144,7 @@ class FactoryEngine:
         """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
         stage_key = stage_config_key(stage, substep)
         stem = f"{stage_key}-r{round_num}"
-        scope_audit = stage_key == "verifying_audit" and (state.ui_checkpoint or {}).get("phase") == "scope_audit"
+        scope_audit = is_scope_audit(state, substep)
         if scope_audit:
             stem = f"{stage_key}-scope-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
@@ -184,8 +184,9 @@ class FactoryEngine:
                     stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
                     result_path=str(effective_result_path), failure_summary=failure_summary,
                     human_decision=human_decision, ui_review_ref=ui_review_ref,
+                    scope_ref=write_scope_input(self.store, state, stem, scope_audit) if stage_key == "verifying_audit" else None,
                 )
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 return escalate(state, "INVALID_STAGE_INPUT", str(exc), [ui_review_ref] if ui_review_ref else [])
             brief_path.parent.mkdir(parents=True, exist_ok=True)
             brief_path.write_text(brief_text, encoding="utf-8")

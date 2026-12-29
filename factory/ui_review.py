@@ -54,6 +54,8 @@ def _check_image(image: Doc, file: Doc) -> str:
         return verdict
     if verdict == "defect" and image["relevant"] and not (matches and quality):
         return verdict
+    if verdict == "exclude" and not image["relevant"]:
+        return verdict
     if verdict in ("gap", "exclude") and quality:
         return verdict
     raise ValueError(f"{key} 结论矛盾或无法判断")

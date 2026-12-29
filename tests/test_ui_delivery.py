@@ -129,7 +129,7 @@ class TestDelivery(unittest.TestCase):
     def test_multiple_old_sections(self):
         from factory.ui_delivery import replace_ui_section
         old = "<!-- factory-ui:start -->\nold\n<!-- factory-ui:end -->"
-        self.assertEqual(replace_ui_section(old + "notes" + old, ""), "notes")
+        self.assertEqual(replace_ui_section(old + "\nnotes\n" + old, ""), "\nnotes\n")
 
     def test_no_ui_does_not_query_pr_twice(self):
         self.ctx.intake.ui_touched = False
@@ -215,3 +215,51 @@ class TestDelivery(unittest.TestCase):
             out = handle_reverifying(self.ctx, self.state)
         self.assertEqual(out.state, State.ESCALATED)
         self.assertEqual(self.ctx.scm.pr_create_calls, 0)
+
+    def test_retry_pins_original_before_edit(self):
+        from factory import machine
+        from factory.scm.base import SCMError
+        with patch("factory.git_ops.push_branch"):
+            opened = handle_pr_opening(self.ctx, self.state)
+            pr = self.ctx.scm.prs[opened.pr_number]
+            pr.body = "manual"
+            with patch.object(self.ctx.scm, "create_or_update_pr", side_effect=SCMError("offline")):
+                paused = handle_pr_opening(self.ctx, self.state)
+            self.assertEqual(paused.state, State.ESCALATED)
+            self.assertEqual(machine.apply_resume(paused, self.cfg, reverify=True).state, State.VERIFYING)
+            pr.state = "CLOSED"
+            retry = self.store.load_state()
+            self.assertEqual(handle_pr_opening(self.ctx, retry).state, State.ESCALATED)
+            self.ctx.scm.prs[999] = replace(pr, state="OPEN", number=999)
+            self.assertEqual(handle_pr_opening(self.ctx, machine.apply_resume(paused, self.cfg)).state, State.ESCALATED)
+            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
+
+    def test_local_only_retry_preserves_notes_and_checks_version(self):
+        self.cfg.ui_evidence.embed_in_pr_body = False
+        with patch("factory.git_ops.push_branch"):
+            opened = handle_pr_opening(self.ctx, self.state)
+            pr = self.ctx.scm.prs[opened.pr_number]
+            pr.body = "manual"
+            self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.REVIEWING)
+            self.assertEqual(self.ctx.scm.prs[pr.number].body, "manual")
+            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
+            with patch.object(self.ctx.scm, "find_open_pr", return_value=replace(pr, head_sha="other")):
+                self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.ESCALATED)
+
+    def test_marker_quote_and_unpaired_markers(self):
+        from factory.ui_delivery import replace_ui_section
+        start, end = "<!-- factory-ui:start -->", "<!-- factory-ui:end -->"
+        notes = f"引用 `{start}`\nmanual\n"
+        self.assertEqual(replace_ui_section(notes + f"{start}\r\nold\r\n{end}", "new"), notes + "new")
+        with patch("factory.git_ops.push_branch"):
+            opened = handle_pr_opening(self.ctx, self.state)
+            pr = self.ctx.scm.prs[opened.pr_number]
+            for bad in [start, end, end+"\n"+start, f"{start}\n{start}\n{end}"]:
+                pr.body = bad
+                self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.ESCALATED)
+            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
+
+    def test_changed_merge_base_blocks_upload(self):
+        with patch("factory.git_ops.change_scope", return_value=("b"*40, [])):
+            self.assertIn("--reverify", self.reject_before_push().escalation.reason)
+        self.assertFalse(self.ctx.scm.gist_uploads)

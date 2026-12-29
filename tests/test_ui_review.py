@@ -1,3 +1,4 @@
+import json
 import unittest
 from copy import deepcopy
 
@@ -67,6 +68,16 @@ class TestReview(unittest.TestCase):
         review["defects"] = ["标题被截"]
         self.assertEqual(self.evaluate(review)["outcome"], "defect")
 
+    def test_unreadable_irrelevant_image_needs_retake(self):
+        review = dict(self.complete, status="failed")
+        review["items"][0]["covered"] = False
+        slot = review["items"][0]["slots"].pop(0)
+        review["images"][0].update(relevant=False, readable=False, verdict="exclude", reason="错页")
+        result = self.evaluate(review)
+        self.assertEqual(result["outcome"], "gap")
+        self.assertEqual(result["gaps"], [dict(slot, reason="错页")])
+        self.assertEqual(result["approved"], self.batch["files"][1:])
+
     def test_duplicate_image_cannot_prove_another_viewport(self):
         sha = self.batch["files"][0]["sha256"]
         self.batch["files"][1]["sha256"] = self.complete["images"][1]["sha256"] = sha
@@ -131,6 +142,9 @@ class TestVisualPrompt(unittest.TestCase):
                           result_path="artifacts/result.json", ui_review_ref="ui/a0/review-input.json",
                           human_decision="保留状态")
             brief = render_stage_brief(**kwargs)
+            schema = json.loads(brief.split("```json")[-1].split("```")[0])
+            self.assertEqual(set(schema["images"][0]["verdict"].split(" | ")), {"pass", "gap", "defect", "exclude"})
+            self.assertIn("needs_human", schema["status"])
             self.assertLessEqual(len(brief.encode()), 4000)
             for marker in ["保留状态", "ui/a0/review-input.json", "artifacts/result.json", "只读", "batch_sha256",
                            "verification-before-completion", "typography_ok", "exclusive_group", "数据"]:

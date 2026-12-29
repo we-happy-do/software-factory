@@ -187,15 +187,16 @@ def _repair_scope(ctx: StageContext, state: RunState, cp: Doc) -> RunState | Non
     check_cycle_identity(state, cp)
     if git_ops.change_scope(wt, branch)[0] != base_sha:
         raise ValueError("清单补审基点已变化，请 --reverify")
-    state.pending_human_decision = None
     if raw.get("status") == "needs_human":
         reason = raw.get("needs_human_reason")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("清单补审缺少人工决定原因")
+        state.pending_human_decision = None
         return _route(ctx, state, {"defects": []}, raw, str(path))
     if raw.get("status") != "passed":
         raise ValueError("清单补审未通过，请 resume 重试")
     state.ui_scope = require_scope(raw.get("ui_scope"), ctx.intake.acceptance_criteria, state.ui_scope_baseline)
+    state.pending_human_decision = None
     cp.update(phase="verified")
     state.active_agent = None
     ctx.save_state(state)

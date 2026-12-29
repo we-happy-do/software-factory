@@ -62,6 +62,17 @@ def _pr_payload(
 
 
 class TestGitHubAdapter(unittest.TestCase):
+    def test_evidence_edit_does_not_write_title(self):
+        adapter = GitHubAdapter()
+        current = _pr_payload(title="manual")
+        with patch("factory.scm.github.subprocess.run", side_effect=[
+            _completed(json.dumps([_pr_payload()])), _completed(json.dumps([current])),
+            _completed(), _completed(json.dumps(dict(current, body="new"))),
+        ]) as run:
+            original = adapter.find_open_pr(Path("/tmp"), "factory/demo")
+            adapter.create_or_update_pr(Path("/tmp"), "main", "factory/demo", "auto", "new", expected_pr=original)
+        self.assertEqual(run.call_args_list[2].args[0][1:], ["pr", "edit", "42", "--body", "new"])
+
     def test_guarded_update_never_creates_or_retargets(self):
         adapter = GitHubAdapter()
         original = PRSnapshot(number=42, url="url", state="OPEN", head_sha="a"*40,

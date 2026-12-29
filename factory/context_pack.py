@@ -262,7 +262,7 @@ def _result_schema_for_stage(stage: State, substep: VerifySubstep | None) -> dic
             "images": [{"scene_id": "<场景>", "viewport_id": "<视口>", "sha256": "<图片摘要>",
                         "facts": "<可见事实>", "relevant": True, "region_ok": True, "state_ok": True,
                         "layout_ok": True, "typography_ok": True, "unclipped": True, "style_ok": True,
-                        "readable": True, "verdict": "pass | gap | defect | exclude | uncertain", "reason": "<理由>"}],
+                        "readable": True, "verdict": "pass | gap | defect | exclude", "reason": "<理由>"}],
             "items": [{"id": "<必验项>", "covered": True,
                        "slots": [{"scene_id": "<场景>", "viewport_id": "<视口>"}], "reason": "<理由>"}],
             "additions": [{"id": "<新增项>", "source": "<来源>", "expected": "<可见结果>", "exclusive_group": None}],
@@ -316,6 +316,13 @@ def _format_commands_block(repo_cfg: RepoConfig) -> str:
     return "\n".join(lines) if lines else "- （未配置显式命令，请遵循目标仓 AGENTS.md）"
 
 
+def is_scope_audit(state: RunState, substep: VerifySubstep | None) -> bool:
+    cp = state.ui_checkpoint or {}
+    return bool(substep == VerifySubstep.AUDIT_AND_WIKI and cp.get("phase") == "scope_audit"
+                and not cp.get("closed") and cp.get("stage") == state.state.value
+                and cp.get("required") and cp.get("scope_base") and cp.get("head_sha"))
+
+
 def render_stage_brief(
     *,
     stage: State,
@@ -327,6 +334,7 @@ def render_stage_brief(
     failure_summary: str | None = None,
     human_decision: str | None = None,
     ui_review_ref: str | None = None,
+    scope_ref: str | None = None,
 ) -> str:
     """Render a deterministic, byte-capped stage brief embedding Superpowers/CSR contracts."""
     max_bytes = repo_cfg.budgets.brief_max_bytes
@@ -346,7 +354,7 @@ def render_stage_brief(
         f"- **Design Spec**: `{intake.design.spec_path}`",
     ]
     cp = state.ui_checkpoint or {}
-    repairing = substep == VerifySubstep.AUDIT_AND_WIKI and cp.get("phase") == "scope_audit"
+    repairing = is_scope_audit(state, substep)
     if state.pr_number is not None:
         head = cp.get("head_sha") if stage == State.REVERIFYING and substep else state.head_sha
         header_lines.append(
@@ -385,6 +393,8 @@ def render_stage_brief(
             "每个可见结果独立一项，互斥状态标记同一非空 exclusive_group，其余填 null。"
             "非视觉条款须说明具体理由，同义项沿用 ID，新增差异只追加。",
         ])
+        if scope_ref:
+            contract_lines.append(f"- 只读加载完整清单 `{scope_ref}`，保留 ui_scope_baseline 中的 ID 和原文，参考上轮 ui_scope。")
         schema["ui_scope"] = {
             "items": [{"id": "<ID>", "source": "<来源>", "expected": "<可见结果>", "exclusive_group": None}],
             "non_visual": [{"source": "<来源>", "reason": "<原因>"}],
@@ -423,14 +433,6 @@ def render_stage_brief(
             _format_commands_block(repo_cfg),
         ]
     )
-    if repairing and state.ui_scope_baseline:
-        task_body += "\n必须保留的 ui_scope 基准：" + json.dumps(state.ui_scope_baseline, ensure_ascii=False)
-    elif audit_ui and not repairing and (state.ui_scope or state.ui_scope_baseline):
-        if state.ui_scope_baseline and state.ui_scope_baseline != state.ui_scope:
-            task_body += "\n必须保留的 ui_scope 基准：" + json.dumps(state.ui_scope_baseline, ensure_ascii=False)
-        if state.ui_scope:
-            task_body += "\n上轮 ui_scope 候选：" + json.dumps(state.ui_scope, ensure_ascii=False)
-
     # Variable sections ordered by priority when trimming to brief_max_bytes:
     # human_decision (highest) -> task context -> failure_summary (truncated first if huge).
     variable_sections: list[tuple[str, str]] = []
@@ -453,6 +455,8 @@ def render_stage_brief(
     # Budget-aware deterministic packing: always protect fixed_prefix + fixed_suffix.
     fixed_overhead = len((fixed_prefix + "\n\n" + fixed_suffix + "\n").encode("utf-8"))
     if fixed_overhead >= max_bytes:
+        if scope_ref:
+            raise ValueError("清单审查必需内容超过 brief_max_bytes")
         return _truncate_utf8(full_rendered, max_bytes)
 
     remaining = max_bytes - fixed_overhead

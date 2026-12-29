@@ -153,8 +153,10 @@ class TestUIStore(unittest.TestCase):
         os.mkfifo(root / "pipe.png")
         (root / "fake.png").write_bytes(fixture.png())
         (root / "alias.png").hardlink_to(root / "fake.png")
-        for name in ["../good.png", "/tmp/other.png", "link/good.png", "file.png", "pipe.png",
-                     "fake.png", "alias.png", "./good.png", "link//good.png", "link\\good.png"]:
+        for name in ["../good.png", "/tmp/other.png", "./good.png", "link//good.png", "link\\good.png"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                read_png(root, name)
+        for name in ["link/good.png", "file.png", "pipe.png", "fake.png", "alias.png"]:
             with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
                 read_png(root, name)
         (root / "run/good.png").write_bytes(fixture.png())

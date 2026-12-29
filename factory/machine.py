@@ -55,7 +55,7 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
     nxt = copy.deepcopy(state)
     nxt.state, nxt.active_agent, nxt.phase_wait = dst, None, None
     if nxt.ui_checkpoint and dst in {State.LOCAL_FIXING, State.CI_FIXING, State.IMPLEMENTING}:
-        nxt.ui_checkpoint["closed"] = True
+        nxt.ui_checkpoint.update(closed=True, phase="closed")
     if not keep_pending_compensation:
         rb.clear_pending_conflict_compensation(nxt)
     return _record(nxt, state.state, dst, event, **extra)
@@ -266,12 +266,12 @@ def on_verifying_step_done(
 def on_pr_opened(
     state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None,
 ) -> RunState:
-    """Transition PR_OPENING -> REVIEWING."""
     _require_state(state, State.PR_OPENING, "on_pr_opened")
     if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
         raise ValueError("pr_number (>0), pr_url, and head_sha are required")
     nxt = _transition(state, State.REVIEWING, "pr_opened", pr_number=pr_number)
     nxt.pr_number, nxt.pr_url, nxt.head_sha = pr_number, pr_url.strip(), head_sha.strip()
+    nxt.pending_ui_pr_number = None
     if ui_evidence_gist_id is not None:
         nxt.ui_evidence_gist_id = ui_evidence_gist_id
     return nxt

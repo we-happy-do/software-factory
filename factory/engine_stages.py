@@ -163,8 +163,9 @@ def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, titl
     wt = wt_path(state)
     head = (state.ui_checkpoint or {}).get("head_sha") or git_ops.current_head_sha(wt)
     existing = ctx.scm.find_open_pr(wt, branch)
-    if (state.state == State.REVERIFYING or state.pr_number is not None) and (
-        existing is None or existing.number != state.pr_number
+    expected = state.pr_number or state.pending_ui_pr_number
+    if (state.state == State.REVERIFYING or expected is not None) and (
+        existing is None or existing.number != expected
     ):
         raise SCMError("无法定位原 PR", code="PR_QUERY_FAILED")
 
@@ -175,6 +176,13 @@ def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, titl
 
     if existing:
         check(existing)
+        if existing.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
+            raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
+        if state.state == State.PR_OPENING and expected is None:
+            state.pending_ui_pr_number = existing.number
+            ctx.save_state(state)
+        if not needs_ui_update(state, section):
+            return existing
         body = replace_ui_section(existing.body, section)
         if state.state == State.REVERIFYING and body == existing.body:
             return existing
@@ -199,7 +207,7 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
         return machine.escalate(state, "GIT_PUSH_FAILED", str(exc), [])
     title = state.commit_message or machine.validate_commit_message(None, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        if needs_ui_update(state, section):
+        if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
             pr = _publish_ui(ctx, state, base, branch, title, section)
         else:
             pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))

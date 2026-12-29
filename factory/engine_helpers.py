@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from factory import git_ops, machine
+from factory import git_ops, machine, ui_store
 from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
 from factory.engine_concurrency import (
     hold_operation,
@@ -57,6 +57,16 @@ class StageContext:
     dispatch_agent: Callable[..., tuple[Any, Path] | RunState]
     save_state: Callable[[RunState], None]
     phase_locks: PhaseLockManager | None = None
+
+
+def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bool) -> str | None:
+    candidate = None if repairing else state.ui_scope
+    if not (state.ui_scope_baseline or candidate):
+        return None
+    name = f"{stem}-input.json"
+    ui_store.write_json(store.run_dir, f"prompts/{name}",
+                        dict(ui_scope_baseline=state.ui_scope_baseline, ui_scope=candidate))
+    return str((store.prompts_dir / name).absolute())
 
 
 def stage_attempt_num(state: RunState, stage: State) -> int:

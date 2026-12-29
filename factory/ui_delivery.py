@@ -25,8 +25,9 @@ from factory.ui_review import evaluate
 
 _START = "<!-- factory-ui:start -->"
 _END = "<!-- factory-ui:end -->"
+_MARKER = re.compile(rf"^(?:{re.escape(_START)}|{re.escape(_END)})(?=\r?$)", re.M)
 _SECTION = re.compile(
-    re.escape(_START) + ".*?" + re.escape(_END) + "|"
+    rf"^{re.escape(_START)}(?=\r?$).*?^{re.escape(_END)}(?=\r?$)|"
     r'^## UI 视觉验证证据\r?\n(?:\r?\n### `[^\r\n]+`\r?\n<img src="[^"\r\n]+" alt="[^"\r\n]+" />(?:\r?\n|$))+',
     re.M | re.S,
 )
@@ -36,6 +37,9 @@ _RAW = re.compile(r"https://gist\.githubusercontent\.com/([A-Za-z0-9-]+)/([^/]+)
 
 def replace_ui_section(body: str, section: str) -> str:
     """Preserve text around generated blocks, including manual notes after old images."""
+    markers = _MARKER.findall(body)
+    if markers != [_START, _END] * (len(markers) // 2):
+        raise SCMError("UI 证据段标记未配对，请检查 PR 正文", code="PR_UPDATE_FAILED")
     if first := _SECTION.search(body):
         separator = "\n" if section and first[0].endswith("\n") else ""
         return body[:first.start()] + section + separator + _SECTION.sub("", body[first.end():])
@@ -47,6 +51,8 @@ def _approved(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc:
     doc = ui_store.read_json(root, base + "/approved.json")
     if cp["phase"] != "approved" or digest(doc) != cp["approved_sha256"]:
         raise ValueError("缺少当轮批准或清单已变化")
+    if doc["base_sha"] != git_ops.change_scope(wt_path(state), base_branch_for(state, ctx.repo_cfg))[0]:
+        raise ValueError("UI 批准后合并基点已变化")
     batch, review = doc["batch"], doc["review"]
     scope = require_scope(state.ui_scope, ctx.intake.acceptance_criteria, state.ui_scope_baseline)
     for key in ("schema_version", "run_id", "head_sha", "cycle", "attempt", "batch_sha256"):

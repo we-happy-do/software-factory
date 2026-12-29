@@ -228,7 +228,8 @@ class GitHubAdapter:
                     f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}",
                     code="PR_BASE_MISMATCH",
                 )
-            proc = self._run_gh(["pr", "edit", str(existing.number), "--title", title, "--body", body], cwd=repo_root)
+            title_args = [] if expected_pr is not None else ["--title", title]
+            proc = self._run_gh(["pr", "edit", str(existing.number), *title_args, "--body", body], cwd=repo_root)
             self._require_ok(proc, action="pr edit", code="PR_UPDATE_FAILED")
             return self.get_pr_status(repo_root, existing.number)
 
