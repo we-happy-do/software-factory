@@ -73,6 +73,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 ```
 
 可选参数（按需附加，勿盲目启用）：
+- `--after`：声明跨仓前置依赖（可重复传入 `<run_id>` 或 `<run_dir>`，前置全部 `MERGED` 后才自动解锁启动；拒绝自依赖、环依赖与未知依赖）。
 - `--ui-touched`：显式标记本次需求涉及 UI 变更，强制触发截图采集与视觉巡检。
 - `--use-existing-worktree`：复用外部已存在的干净特性分支 worktree（合入或中止时不会删除该目录）。
 - `--intake`：直接导入外部生成的 `IntakeSpec v1` JSON 文件。
@@ -98,14 +99,24 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
   --detach
 ```
 
-3. 解析 `run --detach` 返回的紧凑 JSON，向用户汇报以下 4 项信息后**立即结束本轮、释放前台会话**（绝不轮询或阻塞等待后台执行）：
+3. 解析 `run --detach` 返回的紧凑 JSON，向用户汇报以下信息后**立即结束本轮、释放前台会话**（绝不轮询或阻塞等待后台执行）：
    - `run_id` 与 `<run_dir>`
-   - 后台进程 `pid`
-   - 后台日志路径 `log_path`（`<run_dir>/logs/worker.log`）
-   - Paseo UI 实时观察标签：**`factory_run=<run_id>`**
-4. **内置轻量监督与崩溃自愈**：`run --detach` 会先拉起零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
+   - 若直接启动（`queued: false`）：后台进程 `pid`、日志路径 `log_path`（`<run_dir>/logs/worker.log`）与 Paseo UI 实时观察标签 **`factory_run=<run_id>`**
+   - 若进入队列等待（`queued: true`）：`state: "QUEUED"`、`blocking_reason` 与 `blocking_runs`（前置完成或空槽释放后自动零守护进程接力启动）
+
+4. 如需一次批量投递多个已冻结任务或补充 `--after` 依赖，可重复传 `--run` 或使用 `queue enqueue`：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
+  --run <run_dir_1> \
+  --run <run_dir_2> \
+  --after <upstream_run_id> \
+  --detach
+```
+
+5. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
    - 若引擎循环内发生未捕获异常，引擎自身落盘 `<run_dir>/logs/runtime-error.log` 并自动熔断为 `ESCALATED`（`RUNTIME_ERROR`）；
-   - 若后台 worker 因 OOM、`SIGKILL` 或其他异常猝死且任务仍处于活跃态，监督进程立即将其确定性熔断为 `ESCALATED`（`WORKER_CRASHED`）；
+   - 若后台 worker 因 OOM、`SIGKILL` 或其他异常猝死且任务仍处于活跃态，监督进程立即将其确定性熔断为 `ESCALATED`（`WORKER_CRASHED`）并触发队列接力释放并发槽；
    - 上述两种场景均会自动落盘 `<run_dir>/escalation-report.md` 并触发桌面通知与 `[factory-notify]` 回调。
 
 ---
@@ -148,7 +159,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
 
 ### 3. 中止运行与现场清理（`abort`）
 
-需要取消正在运行或暂停的任务时，执行 `abort`（优先向监督进程发终止信号并协同停止后台 worker，避免误报 `WORKER_CRASHED`，同时停止活跃 Agent、清理 `supervisor.pid`/`worker.pid` 与工厂自建 worktree）：
+需要取消正在运行或暂停的任务时，执行 `abort`（优先向监督进程发终止信号并协同停止后台 worker，避免误报 `WORKER_CRASHED`，同时停止活跃 Agent、清理 `supervisor.pid`/`worker.pid` 与工厂自建 worktree，并接力拉起其他无依赖的就绪任务）：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
@@ -158,7 +169,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
 
 ### 4. 死进程巡检与宿主机定时守护（`watchdog`）
 
-当宿主机重启或监督进程本身异常失活时，可运行零 LLM、确定性的 `watchdog` 巡检已注册仓库（探测 `worker.lock` 与存活监督进程，加锁二次核验防 TOCTOU 竞态），将失联活跃任务幂等熔断为 `ESCALATED`（`WORKER_DEAD`）并落盘报告、推送告警；重复执行不会重复告警，未启动的 `DESIGN_FROZEN`、挂起态与终态任务均自动跳过：
+当宿主机重启或监督进程本身异常失活时，可运行零 LLM、确定性的 `watchdog` 巡检已注册仓库（探测 `worker.lock` 与存活监督进程，加锁二次核验防 TOCTOU 竞态），将失联活跃任务幂等熔断为 `ESCALATED`（`WORKER_DEAD`）并落盘报告、推送告警；重复执行不会重复告警，未启动的 `DESIGN_FROZEN`/`QUEUED`、挂起态与终态任务均自动跳过：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
@@ -194,7 +205,18 @@ OnUnitActiveSec=5min
 WantedBy=timers.target
 ```
 
-### 5. 收到 `[factory-notify]` 异步回调时的前台纪律
+### 5. 跨仓 DAG 队列巡检与接力管理（`queue`）
+
+查看全局或单仓并发占用、排队任务、直接/根因阻塞源（`paused_or_failed_blockers`），或批量入队与手动触发接力调度：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status --repo <repo_name>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue enqueue --run <run_dir_1> --run <run_dir_2>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
+```
+
+### 6. 收到 `[factory-notify]` 异步回调时的前台纪律
 
 当后台引擎在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（或按配置启用的 `PR_OPENED`）节点向本会话推送 `[factory-notify]` 异步消息时，前台代理必须严格遵守以下只读汇报纪律：
 

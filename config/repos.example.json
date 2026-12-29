@@ -52,6 +52,12 @@
       "ci_timeout_sec": 900,
       "brief_max_bytes": 12000
     },
+    "queue": {
+      "max_concurrent_runs": 2,
+      "weight": 1,
+      "concurrency_group": null,
+      "auto_pull_on_merge": true
+    },
     "redlines": {
       "ratchet_paths": ["tests/arch/ratchet-baseline.json"],
       "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
@@ -64,6 +70,10 @@
   "repos": {
     "traceboard": {
       "root": "~/code/traceboard",
+      "queue": {
+        "concurrency_group": "heavy-web",
+        "weight": 1
+      },
       "workspace_setup": [
         ["bash", "-lc", "fnm exec --using=24 -- npm ci --prefer-offline"]
       ],
@@ -84,6 +94,10 @@
     },
     "winwin": {
       "root": "~/code/winwin",
+      "queue": {
+        "concurrency_group": "heavy-web",
+        "weight": 1
+      },
       "workspace_setup": [
         ["bash", "-lc", "npm ci --prefer-offline"]
       ],

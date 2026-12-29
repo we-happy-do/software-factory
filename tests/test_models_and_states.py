@@ -23,6 +23,7 @@ from factory.models import (
     IntakeSource,
     IntakeSpec,
     PRSnapshot,
+    QueueConfig,
     RepoConfig,
     RunnerConfig,
     RunState,
@@ -30,6 +31,19 @@ from factory.models import (
     TargetRepoRef,
     UIEvidenceConfig,
     UploadedAsset,
+)
+from factory.queue_models import (
+    DependencyBlocker,
+    DispatchPlan,
+    PausedOrFailedBlockerView,
+    QueueItemView,
+    QueueRegistryEntry,
+    QueueRunSnapshot,
+    QueueStatusSnapshot,
+    QueueValidationError,
+)
+from factory.queue_models import (
+    QueueConfig as ReExportedQueueConfig,
 )
 from factory.runner.base import AgentRunner, RunnerError
 from factory.scm.base import SCMAdapter, SCMError
@@ -124,10 +138,11 @@ class _DummySCM:
 
 class TestStatesAndTransitions(unittest.TestCase):
     def test_state_counts_and_terminal_states(self) -> None:
-        self.assertEqual(len(State), 19)
-        self.assertEqual(len(ACTIVE_STATES), 15)
+        self.assertEqual(len(State), 20)
+        self.assertEqual(len(ACTIVE_STATES), 16)
         self.assertEqual(len(PAUSED_STATES), 2)
         self.assertEqual(len(TERMINAL_STATES), 2)
+        self.assertIn(State.QUEUED, ACTIVE_STATES)
         self.assertEqual(ACTIVE_STATES | PAUSED_STATES | TERMINAL_STATES, set(State))
         self.assertEqual(set(ALLOWED_TRANSITIONS.keys()), set(State))
         self.assertEqual(ALLOWED_TRANSITIONS[State.MERGED], frozenset())
@@ -151,6 +166,13 @@ class TestStatesAndTransitions(unittest.TestCase):
             (State.ABORTED, State.INTAKE),
             (State.PLANNING, State.PR_OPENING),
             (State.CI_WAITING, State.REVIEWING),
+            (State.INTAKE, State.QUEUED),
+            (State.DESIGNING, State.QUEUED),
+            (State.QUEUED, State.DESIGN_FROZEN),
+            (State.QUEUED, State.INTAKE),
+            (State.QUEUED, State.DESIGNING),
+            (State.QUEUED, State.QUEUED),
+            (State.MERGED, State.QUEUED),
         ]
         for src, dst in illegal_pairs:
             with self.subTest(src=src, dst=dst):
@@ -163,7 +185,13 @@ class TestStatesAndTransitions(unittest.TestCase):
         legal_pairs = [
             (State.INTAKE, State.DESIGNING),
             (State.DESIGNING, State.DESIGN_FROZEN),
+            (State.DESIGN_FROZEN, State.QUEUED),
             (State.DESIGN_FROZEN, State.WORKSPACE_READY),
+            (State.QUEUED, State.WORKSPACE_READY),
+            (State.QUEUED, State.REVIEWING),
+            (State.QUEUED, State.ABORTED),
+            (State.WAITING_HUMAN, State.QUEUED),
+            (State.ESCALATED, State.QUEUED),
             (State.WORKSPACE_READY, State.PLANNING),
             (State.PLANNING, State.IMPLEMENTING),
             (State.IMPLEMENTING, State.VERIFYING),
@@ -255,6 +283,27 @@ class TestModelsAndProtocols(unittest.TestCase):
         with self.assertRaises(ValueError):
             IntakeSpec.from_dict(bad_tier)
 
+    def test_intake_spec_depends_on_validation(self) -> None:
+        spec = self._sample_intake()
+        spec.depends_on = ["20261228-090000-upstream-a", "20261228-091000-upstream-b"]
+        spec.validate()
+        restored = IntakeSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+        self.assertEqual(restored.depends_on, spec.depends_on)
+
+        # Self-dependency must be rejected
+        self_dep = spec.to_dict()
+        self_dep["depends_on"] = [spec.run_id]
+        with self.assertRaises(ValueError):
+            IntakeSpec.from_dict(self_dep)
+
+        # Blank / whitespace-only dependency must be rejected
+        for bad_dep in ("", "   ", "\t\n"):
+            with self.subTest(bad_dep=bad_dep):
+                blank_dep = spec.to_dict()
+                blank_dep["depends_on"] = [bad_dep]
+                with self.assertRaises(ValueError):
+                    IntakeSpec.from_dict(blank_dep)
+
     def test_run_state_roundtrip(self) -> None:
         run_state = RunState(
             run_id="20261228-093500-add-filter-preset",
@@ -319,6 +368,145 @@ class TestModelsAndProtocols(unittest.TestCase):
         self.assertIsNotNone(restored.escalation)
         assert restored.escalation is not None
         self.assertIsInstance(restored.escalation.paused_from_state, State)
+
+    def test_run_state_queue_fields_and_backward_compatibility(self) -> None:
+        queued_state = RunState(
+            run_id="20261229-010000-child",
+            repo_name="traceboard",
+            state=State.QUEUED,
+            depends_on=["20261229-005000-parent"],
+            queued_at="2026-12-29T01:05:00+08:00",
+            queue_block_reason="dependency 20261229-005000-parent not merged",
+            resume_target_state=State.REVIEWING,
+        )
+        restored = RunState.from_dict(json.loads(json.dumps(queued_state.to_dict())))
+        self.assertEqual(restored, queued_state)
+        self.assertEqual(restored.state, State.QUEUED)
+        self.assertEqual(restored.depends_on, ["20261229-005000-parent"])
+        self.assertEqual(restored.queued_at, "2026-12-29T01:05:00+08:00")
+        self.assertEqual(restored.queue_block_reason, "dependency 20261229-005000-parent not merged")
+        self.assertIs(restored.resume_target_state, State.REVIEWING)
+
+        # Backward compatibility: older state.json omitting queue fields
+        legacy_payload = {
+            "run_id": "20261228-090000-legacy",
+            "repo_name": "traceboard",
+            "state": "IMPLEMENTING",
+        }
+        legacy = RunState.from_dict(legacy_payload)
+        self.assertEqual(legacy.depends_on, [])
+        self.assertIsNone(legacy.queued_at)
+        self.assertIsNone(legacy.queue_block_reason)
+        self.assertIsNone(legacy.resume_target_state)
+
+    def test_queue_models_roundtrip_and_validation_error(self) -> None:
+        self.assertIs(ReExportedQueueConfig, QueueConfig)
+
+        err = QueueValidationError("cycle detected", code="CYCLIC_DEPENDENCY")
+        self.assertIsInstance(err, ValueError)
+        self.assertEqual(err.code, "CYCLIC_DEPENDENCY")
+        self.assertIn("cycle detected", str(err))
+
+        blocker = DependencyBlocker(
+            run_id="r0",
+            repo="code-swarm-review",
+            state="ESCALATED",
+            code="BUDGET_EXHAUSTED",
+            reason="review_rounds reached limit",
+            via_run_id="r1",
+        )
+        item = QueueItemView(
+            run_id="r2",
+            repo="traceboard",
+            state="QUEUED",
+            depends_on=["r1"],
+            weight=2,
+            concurrency_group="frontend",
+            eligible=False,
+            blocking_reason="blocked by r0",
+            blocking_runs=["r1"],
+            root_blockers=[blocker],
+            queued_at="2026-12-29T01:10:00+08:00",
+            run_dir="/tmp/traceboard/.factory/runs/r2",
+        )
+        paused_blocker = PausedOrFailedBlockerView(
+            run_id="r0",
+            repo="code-swarm-review",
+            state="ESCALATED",
+            code="BUDGET_EXHAUSTED",
+            reason="review_rounds reached limit",
+            affected_runs=["r1", "r2"],
+        )
+        status = QueueStatusSnapshot(
+            max_concurrent_runs=3,
+            used_weight=1,
+            running_count=1,
+            queued_count=1,
+            blocked_count=1,
+            running=[{"run_id": "r-active", "repo": "winwin", "state": "IMPLEMENTING", "weight": 1}],
+            queued=[item],
+            paused_or_failed_blockers=[paused_blocker],
+        )
+        queue_models = [
+            QueueConfig(
+                max_concurrent_runs=4,
+                weight=2,
+                concurrency_group="web",
+                auto_pull_on_merge=False,
+                state_dir="/tmp/factory-queue",
+            ),
+            QueueRegistryEntry(
+                run_id="r2",
+                repo_name="traceboard",
+                run_dir="/tmp/traceboard/.factory/runs/r2",
+                registered_at="2026-12-29T01:00:00+08:00",
+                dispatched_pid=12345,
+                dispatched_at="2026-12-29T01:01:00+08:00",
+            ),
+            QueueRunSnapshot(
+                run_id="r2",
+                repo_name="traceboard",
+                run_dir="/tmp/traceboard/.factory/runs/r2",
+                state=State.QUEUED,
+                depends_on=["r1"],
+                created_at="2026-12-29T01:00:00+08:00",
+                updated_at="2026-12-29T01:05:00+08:00",
+                queued_at="2026-12-29T01:05:00+08:00",
+                queue_block_reason="waiting on r1",
+                resume_target_state=State.WORKSPACE_READY,
+                weight=2,
+                concurrency_group="web",
+                is_locked=False,
+                dispatched_pid=None,
+                escalation_code=None,
+                escalation_reason=None,
+                corrupt_error=None,
+            ),
+            blocker,
+            item,
+            paused_blocker,
+            status,
+            DispatchPlan(
+                dispatch_run_ids=["r3"],
+                blocked_reasons={"r2": "blocked by r0"},
+                status=status,
+            ),
+        ]
+        for model in queue_models:
+            with self.subTest(cls=type(model).__name__):
+                encoded = json.loads(json.dumps(model.to_dict()))
+                self.assertEqual(type(model).from_dict(encoded), model)
+
+        # RepoConfig carries QueueConfig with defaults and custom overrides
+        default_cfg = RepoConfig(name="winwin", root="~/code/winwin")
+        self.assertEqual(default_cfg.queue, QueueConfig())
+        custom_cfg = RepoConfig(
+            name="traceboard",
+            root="~/code/traceboard",
+            queue=QueueConfig(max_concurrent_runs=3, weight=2, concurrency_group="web"),
+        )
+        restored_cfg = RepoConfig.from_dict(json.loads(json.dumps(custom_cfg.to_dict())))
+        self.assertEqual(restored_cfg, custom_cfg)
 
     def test_auxiliary_models_roundtrip(self) -> None:
         models = [

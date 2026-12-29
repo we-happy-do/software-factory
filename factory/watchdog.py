@@ -26,7 +26,7 @@ SUPERVISOR_PID_FILE = "supervisor.pid"
 WORKER_PID_FILE = "worker.pid"
 PRE_EXECUTION_STATES: frozenset[State] = frozenset({State.INTAKE, State.DESIGNING})
 WATCHDOG_EXECUTION_STATES: frozenset[State] = (
-    ACTIVE_STATES - PRE_EXECUTION_STATES - frozenset({State.DESIGN_FROZEN})
+    ACTIVE_STATES - PRE_EXECUTION_STATES - frozenset({State.DESIGN_FROZEN, State.QUEUED})
 )
 
 _DETACH_BOOT = (
@@ -158,7 +158,7 @@ def _is_eligible_for_escalation(
 ) -> bool:
     if state.state in WATCHDOG_EXECUTION_STATES:
         return True
-    if state.state == State.DESIGN_FROZEN:
+    if state.state in {State.DESIGN_FROZEN, State.QUEUED}:
         if not require_pid_for_design_frozen:
             return True
         return (store.run_dir / WORKER_PID_FILE).is_file() or (store.run_dir / SUPERVISOR_PID_FILE).is_file()
@@ -233,13 +233,12 @@ def escalate_dead_worker(
             escalated = machine.escalate(state, code, reason, evidence_paths, suggested_actions=actions)
             escalated.updated_at = _utc_now_iso()
             store.save_state(escalated)
+            _unlink_pid_if_matches(store.run_dir / WORKER_PID_FILE)
+            _unlink_pid_if_matches(store.run_dir / SUPERVISOR_PID_FILE)
 
             repo_cfg = _load_run_repo_config_best_effort(intake, config_path)
             runner = runner_factory(repo_cfg) if runner_factory is not None else _build_notify_runner(repo_cfg)
             finalize_run_reports_and_notify(store, repo_cfg, intake, escalated, runner)
-
-            _unlink_pid_if_matches(store.run_dir / WORKER_PID_FILE)
-            _unlink_pid_if_matches(store.run_dir / SUPERVISOR_PID_FILE)
             return escalated
     except RunLockError:
         return None

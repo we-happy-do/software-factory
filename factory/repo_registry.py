@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from factory.models import VALID_MERGE_METHODS, VALID_PASEO_NOTIFY_EVENTS, RepoConfig
+from factory.models import VALID_MERGE_METHODS, VALID_PASEO_NOTIFY_EVENTS, QueueConfig, RepoConfig
 
 DEFAULT_EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "repos.example.json"
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "software-factory" / "repos.json"
@@ -238,18 +238,75 @@ def list_registered_repo_names(
     return sorted((example_raw.get("repos") or {}).keys())
 
 
-def load_repo_config(
-    repo_name_or_root: str | Path,
+def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(raw_queue, Mapping):
+        raise ConfigError(f"Invalid queue config for {label!r}: 'queue' must be a JSON object")
+    for int_field in ("max_concurrent_runs", "weight"):
+        if int_field in raw_queue:
+            val = raw_queue[int_field]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ConfigError(
+                    f"Invalid queue.{int_field} for {label!r}: expected int >= 1, got {val!r}"
+                )
+    if "concurrency_group" in raw_queue and raw_queue["concurrency_group"] is not None:
+        val = raw_queue["concurrency_group"]
+        if not isinstance(val, str):
+            raise ConfigError(
+                f"Invalid queue.concurrency_group for {label!r}: expected string or null, got {type(val).__name__}"
+            )
+    if "auto_pull_on_merge" in raw_queue and not isinstance(raw_queue["auto_pull_on_merge"], bool):
+        val = raw_queue["auto_pull_on_merge"]
+        raise ConfigError(
+            f"Invalid queue.auto_pull_on_merge for {label!r}: expected bool, got {val!r}"
+        )
+    if "state_dir" in raw_queue and raw_queue["state_dir"] is not None:
+        val = raw_queue["state_dir"]
+        if not isinstance(val, str):
+            raise ConfigError(
+                f"Invalid queue.state_dir for {label!r}: expected string or null, got {type(val).__name__}"
+            )
+    return raw_queue
+
+
+def _validate_queue_config(qcfg: QueueConfig, label: str) -> None:
+    if (
+        isinstance(qcfg.max_concurrent_runs, bool)
+        or not isinstance(qcfg.max_concurrent_runs, int)
+        or qcfg.max_concurrent_runs < 1
+    ):
+        raise ConfigError(
+            f"Invalid queue.max_concurrent_runs for {label!r}: expected int >= 1, got {qcfg.max_concurrent_runs!r}"
+        )
+    if (
+        isinstance(qcfg.weight, bool)
+        or not isinstance(qcfg.weight, int)
+        or qcfg.weight < 1
+    ):
+        raise ConfigError(
+            f"Invalid queue.weight for {label!r}: expected int >= 1, got {qcfg.weight!r}"
+        )
+    if qcfg.concurrency_group is not None:
+        if not isinstance(qcfg.concurrency_group, str) or not qcfg.concurrency_group.strip():
+            raise ConfigError(
+                f"Invalid queue.concurrency_group for {label!r}: must be a non-empty string or null"
+            )
+        qcfg.concurrency_group = qcfg.concurrency_group.strip()
+    if not isinstance(qcfg.auto_pull_on_merge, bool):
+        raise ConfigError(
+            f"Invalid queue.auto_pull_on_merge for {label!r}: expected bool, got {qcfg.auto_pull_on_merge!r}"
+        )
+    if qcfg.state_dir is not None:
+        if not isinstance(qcfg.state_dir, str) or not qcfg.state_dir.strip():
+            raise ConfigError(
+                f"Invalid queue.state_dir for {label!r}: must be a non-empty string or null"
+            )
+        qcfg.state_dir = str(Path(qcfg.state_dir.strip()).expanduser())
+
+
+def _load_merged_layers(
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
-) -> RepoConfig:
-    """Load and validate a RepoConfig via 3-layer deep merge.
-
-    Precedence (lowest -> highest):
-    1. `config/repos.example.json` (or `example_config_path`)
-    2. `~/.config/software-factory/repos.json` (or `user_config_path`)
-    3. `<target_repo>/.factory/repo.json`
-    """
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
     user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
 
@@ -277,7 +334,15 @@ def load_repo_config(
             else:
                 merged_repos[repo_name] = normalized_entry
 
-    repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
+    return merged_defaults, merged_repos
+
+
+def _build_repo_config(
+    repo_name: str,
+    repo_entry: dict[str, Any],
+    repo_root: Path,
+    merged_defaults: dict[str, Any],
+) -> RepoConfig:
     merged = _deep_merge(merged_defaults, repo_entry)
 
     repo_override_path = repo_root / ".factory" / "repo.json"
@@ -289,6 +354,8 @@ def load_repo_config(
     merged["root"] = str(Path(str(merged.get("root") or repo_root)).expanduser().resolve())
     if isinstance(merged.get("csr_home"), str) and merged["csr_home"].strip():
         merged["csr_home"] = str(Path(merged["csr_home"]).expanduser())
+    if "queue" in merged:
+        _validate_raw_queue_mapping(merged["queue"], merged["name"])
 
     try:
         cfg = RepoConfig.from_dict(merged)
@@ -304,5 +371,58 @@ def load_repo_config(
         if ev not in VALID_PASEO_NOTIFY_EVENTS:
             raise ConfigError(f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}")
 
+    _validate_queue_config(cfg.queue, cfg.name)
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
+
+
+def load_repo_config(
+    repo_name_or_root: str | Path,
+    user_config_path: Path | None = None,
+    example_config_path: Path | None = None,
+) -> RepoConfig:
+    """Load and validate a RepoConfig via 3-layer deep merge.
+
+    Precedence (lowest -> highest):
+    1. `config/repos.example.json` (or `example_config_path`)
+    2. `~/.config/software-factory/repos.json` (or `user_config_path`)
+    3. `<target_repo>/.factory/repo.json`
+    """
+    merged_defaults, merged_repos = _load_merged_layers(
+        user_config_path=user_config_path,
+        example_config_path=example_config_path,
+    )
+    repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
+    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults)
+
+
+def load_all_repo_configs(
+    user_config_path: Path | None = None,
+    example_config_path: Path | None = None,
+) -> tuple[QueueConfig, dict[str, RepoConfig]]:
+    """Load and validate merged defaults.queue and all registered RepoConfigs."""
+    merged_defaults, merged_repos = _load_merged_layers(
+        user_config_path=user_config_path,
+        example_config_path=example_config_path,
+    )
+
+    if "queue" in merged_defaults:
+        raw_defaults_queue = _validate_raw_queue_mapping(merged_defaults["queue"], "defaults")
+        try:
+            defaults_queue = QueueConfig.from_dict(raw_defaults_queue)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ConfigError(f"Invalid defaults.queue: {exc}") from exc
+    else:
+        defaults_queue = QueueConfig()
+    _validate_queue_config(defaults_queue, "defaults")
+
+    repo_configs: dict[str, RepoConfig] = {}
+    for repo_name in list_registered_repo_names(
+        user_config_path=user_config_path,
+        example_config_path=example_config_path,
+    ):
+        resolved_name, repo_entry, repo_root = _resolve_repo_entry(repo_name, merged_repos)
+        repo_configs[resolved_name] = _build_repo_config(
+            resolved_name, repo_entry, repo_root, merged_defaults
+        )
+    return defaults_queue, repo_configs

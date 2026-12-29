@@ -7,7 +7,8 @@
 `software-factory` 将“前台对话冻结设计”与“后台确定性多阶段交付”彻底解耦：
 
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
-- **后台顶层编排**：按 15 个活跃态 + 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
+- **后台顶层编排**：按 16 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
+- **跨仓 DAG 队列与零守护进程接力**：支持 `--after <run_id>` 声明跨仓前置依赖、全局并发权重配额（`max_concurrent_runs`）、同仓强制单并发互斥、并发组互斥（如 `heavy-web`）、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
 - **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
 核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
@@ -40,10 +41,16 @@ python3 scripts/install_hooks.py
 PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
 
-# 初始化、冻结设计并脱离前台后台运行
+# 初始化、冻结设计并脱离前台后台运行（支持 --after 声明跨仓前置依赖与多 --run 批量入队）
 PYTHONPATH=~/code/software-factory python3 -m factory.cli init --repo <repo> --title "<title>" --design-file <design.md>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <run_dir> --frozen-by human
 PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <run_dir> --detach
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <run_dir_1> --run <run_dir_2> --after <upstream_run_id> --detach
+
+# 跨仓 DAG 队列巡检、批量入队与手动接力调度
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue enqueue --run <run_dir_1> --run <run_dir_2>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 
 # 巡检进度、暂停恢复、中止与死进程巡检
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>

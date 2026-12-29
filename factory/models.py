@@ -188,6 +188,7 @@ class IntakeSpec(SerializableModel):
     risk_tier: str = "tier_a"
     ui_touched: bool = False
     acceptance_criteria: list[str] = field(default_factory=list)
+    depends_on: list[str] = field(default_factory=list)
     overrides: IntakeOverrides = field(default_factory=IntakeOverrides)
 
     def validate(self) -> None:
@@ -210,14 +211,15 @@ class IntakeSpec(SerializableModel):
             and self.overrides.merge_method not in VALID_MERGE_METHODS
         ):
             raise ValueError(f"Unsupported merge_method: {self.overrides.merge_method!r}")
-        if (
-            self.overrides.csr_auto_resolve is not None
-            and not isinstance(self.overrides.csr_auto_resolve, bool)
-        ):
+        if self.overrides.csr_auto_resolve is not None and not isinstance(self.overrides.csr_auto_resolve, bool):
             raise ValueError(
-                "IntakeSpec.overrides.csr_auto_resolve must be a bool or None, "
-                f"got {self.overrides.csr_auto_resolve!r}"
+                f"IntakeSpec.overrides.csr_auto_resolve must be a bool or None, got {self.overrides.csr_auto_resolve!r}"
             )
+        for dep in self.depends_on:
+            if not isinstance(dep, str) or not dep.strip():
+                raise ValueError("IntakeSpec.depends_on entries must be non-empty strings")
+            if dep.strip() == self.run_id.strip():
+                raise ValueError(f"IntakeSpec.depends_on cannot reference self ({self.run_id!r})")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IntakeSpec:
@@ -267,20 +269,12 @@ class RunnerConfig(SerializableModel):
         for stage_name, override in self.stage_overrides.items():
             _require_non_empty_str(stage_name, "RunnerConfig.stage_overrides key")
             if not isinstance(override, dict):
-                raise ValueError(
-                    f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, "
-                    f"got {type(override).__name__}"
-                )
+                raise ValueError(f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}")
             for key in ("provider", "model", "thinking", "mode"):
                 if key in override and override[key] is not None:
-                    _require_non_empty_str(
-                        override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}"
-                    )
+                    _require_non_empty_str(override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}")
             if "timeout_sec" in override and override["timeout_sec"] is not None:
-                _require_positive_int(
-                    override["timeout_sec"],
-                    f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec",
-                )
+                _require_positive_int(override["timeout_sec"], f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunnerConfig:
@@ -295,6 +289,15 @@ class UIEvidenceConfig(SerializableModel):
     output_dir: str = "test-results/evidence"
     embed_in_pr_body: bool = True
     upload_strategy: str = "gist_git"
+
+
+@dataclass
+class QueueConfig(SerializableModel):
+    max_concurrent_runs: int = 2
+    weight: int = 1
+    concurrency_group: str | None = None
+    auto_pull_on_merge: bool = True
+    state_dir: str | None = None
 
 
 @dataclass
@@ -313,6 +316,7 @@ class RepoConfig(SerializableModel):
     csr_home: str = "~/code/code-swarm-review"
     csr_auto_resolve: bool = True
     budgets: BudgetsConfig = field(default_factory=BudgetsConfig)
+    queue: QueueConfig = field(default_factory=QueueConfig)
     ratchet_paths: list[str] = field(default_factory=lambda: ["tests/arch/ratchet-baseline.json"])
     forbidden_path_globs: list[str] = field(
         default_factory=lambda: [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
@@ -386,6 +390,10 @@ class RunState(SerializableModel):
     extra_budgets: BudgetLedger = field(default_factory=BudgetLedger)
     active_agent: ActiveAgentRef | None = None
     escalation: EscalationInfo | None = None
+    depends_on: list[str] = field(default_factory=list)
+    queued_at: str | None = None
+    queue_block_reason: str | None = None
+    resume_target_state: State | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
 
 

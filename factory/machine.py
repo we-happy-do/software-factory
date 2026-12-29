@@ -145,14 +145,18 @@ def on_workspace_ready(
     state: RunState, *, worktree_path: str, branch: str, created_worktree_by_factory: bool = True,
     base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None,
 ) -> RunState:
-    """Transition DESIGN_FROZEN -> WORKSPACE_READY once worktree and setup succeed."""
-    _require_state(state, State.DESIGN_FROZEN, "on_workspace_ready")
+    """Transition DESIGN_FROZEN or QUEUED (non-resume) -> WORKSPACE_READY once setup succeeds."""
+    if state.state not in {State.DESIGN_FROZEN, State.QUEUED}:
+        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "on_workspace_ready requires DESIGN_FROZEN or QUEUED")
+    if state.state == State.QUEUED and state.resume_target_state is not None:
+        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "queued resume must use activate_queued_resume")
     if intake is not None and not intake.design.frozen:
         raise ValueError("Cannot advance to WORKSPACE_READY while intake.design.frozen is False")
     if not worktree_path.strip() or not branch.strip():
         raise ValueError("worktree_path and branch must be non-empty")
     nxt = _transition(state, State.WORKSPACE_READY, "workspace_ready", branch=branch.strip())
     nxt.worktree_path, nxt.branch, nxt.created_worktree_by_factory = worktree_path.strip(), branch.strip(), created_worktree_by_factory
+    nxt.queued_at = nxt.queue_block_reason = None
     if base_branch and base_branch.strip():
         nxt.base_branch = base_branch.strip()
     if initial_tree_fp is not None:
@@ -416,7 +420,7 @@ def on_aborted(state: RunState, *, reason: str = "Aborted by user") -> RunState:
     return _transition(state, State.ABORTED, "aborted", reason=reason)
 
 
-def _infer_budget_key(state: RunState, escalation: EscalationInfo) -> str | None:
+def _infer_budget_key(state: RunState, escalation: EscalationInfo, target: State | None = None) -> str | None:
     first_tok = escalation.reason.split(None, 1)[0] if escalation.reason.strip() else ""
     if first_tok in _BUDGET_KEYS:
         return first_tok
@@ -424,9 +428,10 @@ def _infer_budget_key(state: RunState, escalation: EscalationInfo) -> str | None
         State.VERIFYING: "dev_fix_rounds", State.REVIEWING: "review_rounds",
         State.CI_WAITING: "ci_fix_rounds", State.MERGING: "rebase_rounds",
     }
-    if escalation.paused_from_state in mapping:
-        return mapping[escalation.paused_from_state]
-    return ("ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds") if escalation.paused_from_state == State.REVERIFYING else None
+    src = target if (escalation.paused_from_state == State.QUEUED and target is not None) else escalation.paused_from_state
+    if src in mapping:
+        return mapping[src]
+    return ("ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds") if src == State.REVERIFYING else None
 
 
 def apply_resume(
@@ -458,15 +463,19 @@ def apply_resume(
         target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
     else:
         target = esc.paused_from_state if esc else State.REVERIFYING
+        if target == State.QUEUED and state.resume_target_state is not None:
+            target = state.resume_target_state
     granted_key, granted_rounds = None, 0
     if state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":
-            granted_key, granted_rounds = _infer_budget_key(state, esc), (extra_rounds if extra_rounds > 0 else 1)
+            granted_key, granted_rounds = _infer_budget_key(state, esc, target=target), (extra_rounds if extra_rounds > 0 else 1)
         elif extra_rounds > 0:
-            granted_key, granted_rounds = _infer_budget_key(state, esc), extra_rounds
+            granted_key, granted_rounds = _infer_budget_key(state, esc, target=target), extra_rounds
 
     nxt = _transition(state, target, "resume", extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
     nxt.escalation = None
+    if target != State.QUEUED:
+        nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = None
     if allow_ratchet_fp is not None:
         if not allow_ratchet_fp.strip():
             raise ValueError("allow_ratchet_fp must be non-empty when provided")

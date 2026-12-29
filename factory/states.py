@@ -6,12 +6,13 @@ from enum import Enum
 
 
 class State(str, Enum):
-    """All 19 canonical lifecycle states (15 active + 2 paused + 2 terminal)."""
+    """All 20 canonical lifecycle states (16 active + 2 paused + 2 terminal)."""
 
-    # 15 active states
+    # 16 active states
     INTAKE = "INTAKE"
     DESIGNING = "DESIGNING"
     DESIGN_FROZEN = "DESIGN_FROZEN"
+    QUEUED = "QUEUED"
     WORKSPACE_READY = "WORKSPACE_READY"
     PLANNING = "PLANNING"
     IMPLEMENTING = "IMPLEMENTING"
@@ -56,6 +57,7 @@ ACTIVE_STATES: frozenset[State] = frozenset(
         State.INTAKE,
         State.DESIGNING,
         State.DESIGN_FROZEN,
+        State.QUEUED,
         State.WORKSPACE_READY,
         State.PLANNING,
         State.IMPLEMENTING,
@@ -81,7 +83,11 @@ _RESUMABLE_TARGETS: frozenset[State] = ACTIVE_STATES | frozenset({State.ABORTED}
 ALLOWED_TRANSITIONS: dict[State, frozenset[State]] = {
     State.INTAKE: frozenset({State.DESIGNING}) | _CONTROL_TARGETS,
     State.DESIGNING: frozenset({State.DESIGN_FROZEN}) | _CONTROL_TARGETS,
-    State.DESIGN_FROZEN: frozenset({State.WORKSPACE_READY}) | _CONTROL_TARGETS,
+    State.DESIGN_FROZEN: frozenset({State.QUEUED, State.WORKSPACE_READY}) | _CONTROL_TARGETS,
+    State.QUEUED: (
+        ACTIVE_STATES - {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED}
+    )
+    | _CONTROL_TARGETS,
     State.WORKSPACE_READY: frozenset({State.PLANNING}) | _CONTROL_TARGETS,
     State.PLANNING: frozenset({State.IMPLEMENTING}) | _CONTROL_TARGETS,
     State.IMPLEMENTING: frozenset({State.VERIFYING}) | _CONTROL_TARGETS,
