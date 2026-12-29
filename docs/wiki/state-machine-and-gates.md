@@ -22,15 +22,17 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYI
 为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
 
 1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
-2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交），最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后在运行全量 `verify` 前，确定性执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
 3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
 4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
-进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 可选 `core.cli resolve-comments` → `REVIEWING`）。其失败路径由 `ReverifyOrigin` 精确分流：
+进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
 
 - `RESOLVING` 触发的本地验证失败 → 转入 `LOCAL_FIXING`（携带失败日志尾部，走 `systematic-debugging` 本地修完再回 `REVERIFYING`，避免重入 CSR 分诊）；
 - `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；
 - `MERGING_REBASE` 触发的复检失败 → 直接熔断 `ESCALATED (POST_REBASE_VERIFY_FAILED)`。
+
+**`REVIEWING` 派发前只读 PR 状态/冲突守卫**：在 `REVIEWING` 拉起全新 CSR 审查 Agent 之前（崩溃恢复重连匹配 `active_agent` 时跳过），内核调用只读 `scm.get_pr_status`（`check_pr_before_review`）：若 PR 为 `CONFLICTING`/`DIRTY`，零派发 CSR、不扣减 `review_rounds` 并立即熔断 `ESCALATED (MERGE_CONFLICT)`；若 PR 非 `OPEN` 熔断 `REVIEW_GATE_PR_NOT_OPEN`；若 `SCMError` 则按 `exc.code` fail-closed 熔断；`CLEAN`/`BEHIND`/`UNKNOWN` 直接放行进入审查，不强制 rebase。
 
 ## 3. 五路正交预算与精确 `NO_PROGRESS` 熔断
 
@@ -65,7 +67,7 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYI
 - **单运行排他锁与崩溃恢复**：后台引擎持有 `<run_dir>/worker.lock` 的非阻塞 `fcntl.flock`；若进程被 `SIGKILL`，内核自动释放文件锁，重跑 `run` 不会死锁。`state.json` 截断或损坏时抛出 `StoreCorruptionError` fail-closed，绝不覆盖历史。
 - **精确 `resume` 路由（`machine.apply_resume`）**：
   - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`。
-  - `ESCALATED`：预算耗尽默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；棘轮拦截需显式 `--allow-ratchet-once` 计算当前变更指纹并授予单次豁免；线下已手修时传 `--reverify` 直接跳入 `REVERIFYING`。
+  - `ESCALATED`：预算耗尽默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；棘轮拦截需显式 `--allow-ratchet-once` 计算当前变更指纹并授予单次豁免；线下已手修时传 `--reverify` 按双路径路由恢复：未开 PR 阶段（如 `VERIFYING`）的 `MERGE_CONFLICT` 路由至 `VERIFYING(COMMIT_AND_VERIFY)`，已开 PR 阶段（来自 `REVIEWING` 或 `MERGING`）的 `MERGE_CONFLICT` 路由至 `REVERIFYING(MERGING_REBASE)`。
 
 ## 6. 交付/熔断报告与 Paseo 异步回调通知
 

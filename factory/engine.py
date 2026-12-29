@@ -16,6 +16,7 @@ from factory.csr_bridge import (
     evaluate_csr_review,
     parse_csr_resolve_result,
 )
+from factory.engine_helpers import check_pr_before_review
 from factory.engine_stages import (
     StageContext,
     handle_ci_waiting,
@@ -268,6 +269,18 @@ class FactoryEngine:
 
     def _handle_reviewing(self, intake: IntakeSpec, state: RunState) -> RunState:
         wt = Path(state.worktree_path or self.repo_cfg.root)
+        round_num = stage_attempt_num(state, State.REVIEWING)
+        active = state.active_agent
+        reusing_active = (
+            active is not None
+            and active.state == State.REVIEWING
+            and active.substep is None
+            and active.round_num == round_num
+        )
+        if not reusing_active and state.pr_number is not None:
+            guard_esc = check_pr_before_review(self.scm, wt, state)
+            if guard_esc is not None:
+                return guard_esc
 
         def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path]:
             final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
@@ -288,7 +301,7 @@ class FactoryEngine:
             return outcome, final_p
 
         res = self._dispatch_stage_agent(
-            intake, state, State.REVIEWING, None, stage_attempt_num(state, State.REVIEWING),
+            intake, state, State.REVIEWING, None, round_num,
             human_decision=state.pending_human_decision,
             validator=_validate_review, validation_error_code="CSR_VERIFICATION_FAILED",
         )
