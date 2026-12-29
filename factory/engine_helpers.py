@@ -26,7 +26,7 @@ from factory.store import RunStore
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
 _CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
 _HTTP_CRED_URL_RE = re.compile(r"^https?://[^/\s@]+@", re.IGNORECASE)
-_REMOTE_HELPER_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+._-]*)::(.*)$")
+_REMOTE_HELPER_PREFIX_RE = re.compile(r"([a-zA-Z0-9+._-]+)::\s*")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
 _PR_SHA_SYNC_MAX_ATTEMPTS = 4
@@ -147,12 +147,16 @@ def _redact_url_credentials(text: str) -> str:
 
 def _has_embedded_http_credentials(url: str) -> bool:
     candidate = url.strip()
-    helper: str | None = None
-    if match := _REMOTE_HELPER_PREFIX_RE.match(candidate):
-        helper = match.group(1).lower()
-        candidate = match.group(2).strip()
-    if helper in {"http", "https"} and not _URL_SCHEME_RE.match(candidate):
-        candidate = f"{helper}:{candidate}" if candidate.startswith("//") else f"{helper}://{candidate}"
+    # A shorthand like https::user::token@host is ambiguous: user:: looks
+    # like another helper. Keep the HTTP context across all nested prefixes.
+    http_helper = False
+    offset = 0
+    while match := _REMOTE_HELPER_PREFIX_RE.match(candidate, offset):
+        http_helper |= match.group(1).lower() in {"http", "https"}
+        offset = match.end()
+    candidate = candidate[offset:]
+    if http_helper and not _URL_SCHEME_RE.match(candidate):
+        candidate = "https:" + candidate if candidate.startswith("//") else "https://" + candidate
     try:
         parsed = urlsplit(candidate)
     except ValueError:

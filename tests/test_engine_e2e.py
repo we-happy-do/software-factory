@@ -2724,6 +2724,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 "https:::s3cr3t-token@127.0.0.1:1/repo.git",
                 "https::https://user::s3cr3t-token@127.0.0.1:1/repo.git",
                 "custom-helper::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "custom-helper::https::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "custom-helper::wrapper::HTTP:://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "custom-helper::https::user::s3cr3t-token@127.0.0.1:1/repo.git",
+                "https::wrapper::https://user::s3cr3t-token@127.0.0.1:1/repo.git",
             ):
                 with self.subTest(cred_url=cred_url):
                     _git(wt, "remote", "set-url", "--push", "origin", cred_url)
@@ -2747,6 +2751,14 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertFalse(
                 engine_helpers._has_embedded_http_credentials("ssh://git@github.com/org/repo.git")
             )
+
+            for safe_url in (
+                "custom-helper::https::https://[::1]/org/@team/repo.git",
+                "custom-helper::https::example.com/repo.git?owner=@team",
+                "custom-helper::ssh://git@github.com/org/repo.git",
+            ):
+                with self.subTest(safe_url=safe_url):
+                    self.assertFalse(engine_helpers._has_embedded_http_credentials(safe_url))
 
             # T-002 (F-009): secondary insteadOf rewrite mismatch must fail closed without leaking URLs or probing
             _git(wt, "config", "--unset-all", "remote.origin.pushurl")
