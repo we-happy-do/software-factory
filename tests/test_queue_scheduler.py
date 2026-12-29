@@ -517,6 +517,46 @@ class TestQueueScheduler(unittest.TestCase):
         self.assertEqual(plan.blocked_reasons["Q-SAME-REPO"], "REPO_BUSY")
         self.assertEqual(plan.blocked_reasons["Q-OVER-LIMIT"], "CONCURRENCY_LIMIT")
 
+    def test_apply_resume_and_park_preserve_queued_resume_target_state(self) -> None:
+        from factory import machine
+        from factory.models import EscalationInfo, RepoConfig, RunState
+        from factory.queue_scheduler import park_resumed_in_queue
+
+        paused = RunState(
+            run_id="Q-CRASH",
+            repo_name="repo-a",
+            state=State.ESCALATED,
+            queued_at="2026-12-29T01:00:00Z",
+            queue_block_reason="REPO_BUSY",
+            resume_target_state=State.IMPLEMENTING,
+            escalation=EscalationInfo(
+                code="WORKER_CRASHED",
+                reason="worker crashed before activate",
+                paused_from_state=State.QUEUED,
+            ),
+        )
+        resumed = machine.apply_resume(paused, RepoConfig(name="repo-a", root="/tmp/repo-a"))
+        self.assertEqual(resumed.state, State.IMPLEMENTING)
+        self.assertIsNone(resumed.resume_target_state)
+        self.assertIsNone(resumed.queued_at)
+        self.assertIsNone(resumed.queue_block_reason)
+
+        # Defense-in-depth: even if park_resumed_in_queue receives a QUEUED state with resume_target_state, preserve it
+        synthetic_queued = RunState(
+            run_id="Q-CRASH",
+            repo_name="repo-a",
+            state=State.QUEUED,
+            resume_target_state=State.VERIFYING,
+        )
+        parked = park_resumed_in_queue(
+            paused,
+            synthetic_queued,
+            queued_at="2026-12-29T01:05:00Z",
+            block_reason="REPO_BUSY",
+        )
+        self.assertEqual(parked.state, State.QUEUED)
+        self.assertEqual(parked.resume_target_state, State.VERIFYING)
+
 
 if __name__ == "__main__":
     unittest.main()

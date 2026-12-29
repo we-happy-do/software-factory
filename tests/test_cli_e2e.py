@@ -694,7 +694,10 @@ class TestFactoryCLIE2E(unittest.TestCase):
 
             # 1. run --detach while worker.lock is held fails with RUN_ALREADY_LOCKED
             with (
-                mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(tmp_path / "queue")}),
+                mock.patch.dict(
+                    os.environ,
+                    {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
+                ),
                 store.acquire_lock(),
             ):
                 rc_locked, out_locked, _ = _invoke_cli(["run", "--run", str(run_dir), "--detach"])

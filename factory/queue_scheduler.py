@@ -168,9 +168,12 @@ def park_resumed_in_queue(
             "park_resumed_in_queue requires paused_state in WAITING_HUMAN or ESCALATED",
         )
     assert_transition(paused_state.state, State.QUEUED)
-    target_state: State | None = (
-        None if resumed_state.state in {State.QUEUED, State.DESIGN_FROZEN} else resumed_state.state
-    )
+    if resumed_state.state == State.QUEUED:
+        target_state: State | None = resumed_state.resume_target_state
+    elif resumed_state.state == State.DESIGN_FROZEN:
+        target_state = None
+    else:
+        target_state = resumed_state.state
     if target_state is not None:
         assert_transition(State.QUEUED, target_state)
 

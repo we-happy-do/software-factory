@@ -417,7 +417,10 @@ def load_all_repo_configs(
     _validate_queue_config(defaults_queue, "defaults")
 
     repo_configs: dict[str, RepoConfig] = {}
-    for repo_name in merged_repos:
+    for repo_name in list_registered_repo_names(
+        user_config_path=user_config_path,
+        example_config_path=example_config_path,
+    ):
         resolved_name, repo_entry, repo_root = _resolve_repo_entry(repo_name, merged_repos)
         repo_configs[resolved_name] = _build_repo_config(
             resolved_name, repo_entry, repo_root, merged_defaults

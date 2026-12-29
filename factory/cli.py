@@ -31,7 +31,7 @@ from factory.engine import FactoryEngine
 from factory.queue_models import QueueValidationError
 from factory.runner import AgentRunner, RunnerError, create_runner
 from factory.scm import SCMAdapter, SCMError, create_scm_adapter
-from factory.states import InvalidTransitionError, State
+from factory.states import ACTIVE_STATES, InvalidTransitionError, State
 from factory.store import RunLockError, RunStore, StoreCorruptionError, ensure_factory_excluded
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -300,7 +300,9 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         raise _CliError("BATCH_REQUIRES_DETACH", "Multiple --run arguments require --detach (or use 'queue enqueue')")
     store = RunStore(run_dirs[0])
     if after_refs:
-        queue_relay.attach_dependencies_locked(store, after_refs, config_path=cfg_path, require_satisfied=True)
+        if (pre := store.load_state()).state in {State.INTAKE, State.DESIGNING}:
+            raise _CliError("DESIGN_NOT_FROZEN", f"Cannot run in state {pre.state.value}; run freeze first")
+        queue_relay.attach_dependencies_locked(store, after_refs, config_path=cfg_path, expected_states=set(ACTIVE_STATES - {State.INTAKE, State.DESIGNING}), require_satisfied=True)
         intake, state = store.load_intake(), store.load_state()
     else:
         intake, state = store.load_intake(), store.load_state()

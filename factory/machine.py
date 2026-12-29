@@ -462,6 +462,8 @@ def apply_resume(
         target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
     else:
         target = esc.paused_from_state if esc else State.REVERIFYING
+        if target == State.QUEUED and state.resume_target_state is not None:
+            target = state.resume_target_state
     granted_key, granted_rounds = None, 0
     if state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":
@@ -471,6 +473,8 @@ def apply_resume(
 
     nxt = _transition(state, target, "resume", extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
     nxt.escalation = None
+    if target != State.QUEUED:
+        nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = None
     if allow_ratchet_fp is not None:
         if not allow_ratchet_fp.strip():
             raise ValueError("allow_ratchet_fp must be non-empty when provided")

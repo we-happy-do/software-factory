@@ -1371,6 +1371,45 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             self.assertTrue(fail_log_text.strip())
             self.assertIn("fast-forward", fail_log_text.lower())
 
+    def test_load_all_repo_configs_isolates_to_user_config_repos(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-reg-isolate-") as tmp:
+            tmp_path = Path(tmp)
+            only_repo = tmp_path / "only-repo"
+            only_repo.mkdir()
+            example_cfg = tmp_path / "example.json"
+            example_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"max_concurrent_runs": 2}},
+                        "repos": {
+                            "bad-example": {
+                                "root": str(tmp_path / "bad-example"),
+                                "merge_method": "invalid-method",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            user_cfg = tmp_path / "user.json"
+            user_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"max_concurrent_runs": 3}},
+                        "repos": {"only-repo": {"root": str(only_repo), "base_branch": "main"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            defaults_q, repos = load_all_repo_configs(
+                user_config_path=user_cfg,
+                example_config_path=example_cfg,
+            )
+            self.assertEqual(defaults_q.max_concurrent_runs, 3)
+            self.assertEqual(sorted(repos.keys()), ["only-repo"])
+
 
 if __name__ == "__main__":
     unittest.main()

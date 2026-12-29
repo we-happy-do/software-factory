@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from factory import queue_scheduler as _qs
+from factory import queue_store as _qst
 from factory import watchdog
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
 from factory.queue_models import (
@@ -18,24 +21,10 @@ from factory.queue_models import (
     QueueRunSnapshot,
     QueueValidationError,
 )
-from factory.queue_scheduler import (
-    build_queue_status,
-    enqueue_run,
-    evaluate_queue_and_plan,
-    merge_depends_on,
-    park_resumed_in_queue,
-    trace_dependency_blockers,
-    validate_dag_dependencies,
-)
-from factory.queue_store import (
-    QueueStore,
-    fast_forward_main_repo,
-    probe_worker_lock,
-    resolve_queue_dir,
-)
+from factory.queue_store import QueueStore, resolve_queue_dir
 from factory.repo_registry import ConfigError, load_all_repo_configs, load_repo_config
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
-from factory.store import RunStore, StoreCorruptionError
+from factory.store import RunLockError, RunStore, StoreCorruptionError
 
 __all__ = [
     "assert_foreground_dependencies_satisfied", "attach_dependencies_locked", "enqueue_and_dispatch",
@@ -44,9 +33,16 @@ __all__ = [
 ]
 
 def _is_run_actively_locked(store: RunStore) -> bool:
-    return probe_worker_lock(store.lock_path)[0] or (
-        watchdog.live_factory_pid_from_file(store.run_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=store.run_dir) is not None
-    )
+    return _qst.probe_worker_lock(store.lock_path)[0] or watchdog.live_factory_pid_from_file(store.run_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=store.run_dir) is not None
+
+
+@contextlib.contextmanager
+def _acquire_worker_lock(store: RunStore) -> Iterator[None]:
+    try:
+        with store.acquire_lock():
+            yield
+    except RunLockError as exc:
+        raise QueueValidationError(str(exc), code="RUN_ALREADY_LOCKED") from exc
 
 
 def _assert_unique_run_id(
@@ -79,17 +75,10 @@ def _is_stub_mode() -> bool:
 
 def _load_queue_context(config_path: Path | None) -> tuple[QueueConfig, dict[str, RepoConfig], QueueStore]:
     defaults_queue, repo_configs = load_all_repo_configs(user_config_path=config_path)
-    if _is_stub_mode():
-        if config_path is None:
-            repo_configs = {}
-            if not os.environ.get("FACTORY_QUEUE_DIR", "").strip() and not defaults_queue.state_dir:
-                stub_dir = Path(tempfile.gettempdir()) / f"software-factory-stub-queue-{os.getuid()}"
-                return defaults_queue, repo_configs, QueueStore(stub_dir)
-        else:
-            raw_cfg = RunStore.read_json_strict(config_path)
-            raw_repos = raw_cfg.get("repos")
-            if isinstance(raw_repos, dict):
-                repo_configs = {k: v for k, v in repo_configs.items() if k in raw_repos}
+    if _is_stub_mode() and config_path is None:
+        repo_configs = {}
+        if not os.environ.get("FACTORY_QUEUE_DIR", "").strip() and not defaults_queue.state_dir:
+            return defaults_queue, repo_configs, QueueStore(Path(tempfile.gettempdir()) / f"software-factory-stub-queue-{os.getuid()}")
     return defaults_queue, repo_configs, QueueStore(resolve_queue_dir(defaults_queue, config_path))
 
 
@@ -188,12 +177,12 @@ def register_and_validate_dependencies(
     _, repo_configs, qstore = _load_queue_context(config_path)
     with qstore.acquire_scheduler_lock():
         resolved_after, pending_after = _resolve_after_refs(after_refs)
-        merged_deps = merge_depends_on(existing_deps, resolved_after)
+        merged_deps = _qs.merge_depends_on(existing_deps, resolved_after)
         snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
         by_id = {s.run_id: s for s in snapshots}
         _merge_pending_after(pending_after, by_id, ambiguous_ids)
         _assert_unique_run_id(run_id, run_dir, by_id, ambiguous_ids)
-        validated = validate_dag_dependencies(run_id, merged_deps, by_id, ambiguous_ids) if merged_deps else []
+        validated = _qs.validate_dag_dependencies(run_id, merged_deps, by_id, ambiguous_ids) if merged_deps else []
         if register_entry:
             _persist_pending_after(qstore, pending_after)
             _upsert_registry_preserving_dispatch(qstore, run_id=run_id, repo_name=repo_name, run_dir=run_dir)
@@ -206,7 +195,10 @@ def _dispatch_locked(
 ) -> tuple[list[dict[str, Any]], DispatchPlan]:
     """Evaluate queue and spawn eligible workers while holding `scheduler.lock`."""
     snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
-    plan = evaluate_queue_and_plan(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids)
+    for snap in snapshots:
+        if not snap.is_locked and snap.dispatched_pid is None and _is_run_actively_locked(RunStore(Path(snap.run_dir))):
+            snap.is_locked = True
+    plan = _qs.evaluate_queue_and_plan(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids)
     by_id = {snap.run_id: snap for snap in snapshots if snap.run_id not in ambiguous_ids}
     dispatched: list[dict[str, Any]] = []
     for run_id in dict.fromkeys(plan.dispatch_run_ids):
@@ -239,9 +231,9 @@ def _validate_enqueue_target(
     existing_snap = runs_by_id.get(state.run_id)
     if existing_snap is not None and existing_snap.dispatched_pid is not None:
         raise QueueValidationError(f"Run already dispatched with live worker pid={existing_snap.dispatched_pid}", code="RUN_ALREADY_LOCKED")
-    merged_deps = merge_depends_on(state.depends_on, resolved_after)
+    merged_deps = _qs.merge_depends_on(state.depends_on, resolved_after)
     if merged_deps:
-        validate_dag_dependencies(state.run_id, merged_deps, runs_by_id, ambiguous_ids)
+        _qs.validate_dag_dependencies(state.run_id, merged_deps, runs_by_id, ambiguous_ids)
     is_queueable = state.state in {State.DESIGN_FROZEN, State.QUEUED}
     rw, rg = _resolve_run_resources(state.repo_name, state.run_id, run_dir, repo_configs, runs_by_id, config_path, intake)
     runs_by_id[state.run_id] = QueueRunSnapshot(
@@ -270,12 +262,12 @@ def enqueue_and_dispatch(
         prepared = [_validate_enqueue_target(d, resolved_after, runs_by_id, ambiguous_ids, repo_configs, config_path) for d in resolved_dirs]
         direct_recovery = [item for item in prepared if not item.is_queueable]
         if direct_recovery:
-            cur_plan = evaluate_queue_and_plan(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids)
+            cur_plan = _qs.evaluate_queue_and_plan(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids)
             used_w = cur_plan.status.used_weight
             busy_repos = {r["repo"] for r in cur_plan.status.running}
             busy_groups = {r["concurrency_group"] for r in cur_plan.status.running if r.get("concurrency_group")}
             for item in direct_recovery:
-                if item.merged_deps and trace_dependency_blockers(item.merged_deps, runs_by_id, self_run_id=item.state.run_id, ambiguous_ids=ambiguous_ids)[0] is not None:
+                if item.merged_deps and _qs.trace_dependency_blockers(item.merged_deps, runs_by_id, self_run_id=item.state.run_id, ambiguous_ids=ambiguous_ids)[0] is not None:
                     raise QueueValidationError(f"upstream dependencies not MERGED for {item.state.run_id}", code="DEPENDENCY_NOT_SATISFIED")
                 rw, rg = _resolve_run_resources(item.state.repo_name, item.state.run_id, item.store.run_dir, repo_configs, runs_by_id, config_path, item.intake)
                 if item.state.repo_name in busy_repos:
@@ -291,20 +283,26 @@ def enqueue_and_dispatch(
 
         _persist_pending_after(qstore, pending_after)
         now = _utc_now_iso()
-        for item in prepared:
-            if item.is_queueable:
-                queued_state = enqueue_run(item.state, queued_at=now, depends_on=item.merged_deps)
-                if item.intake.depends_on != queued_state.depends_on:
-                    item.intake.depends_on = list(queued_state.depends_on)
-                    item.store.save_intake(item.intake)
-                item.store.save_state(queued_state)
-                item.state = queued_state
-            else:
-                if item.merged_deps != item.state.depends_on:
+        with contextlib.ExitStack() as lock_stack:
+            for item in sorted(prepared, key=lambda it: it.state.run_id):
+                lock_stack.enter_context(_acquire_worker_lock(item.store))
+                cur_state = item.store.load_state()
+                if cur_state.state != item.state.state or cur_state.updated_at != item.state.updated_at:
+                    raise QueueValidationError(f"Run state changed concurrently during enqueue: {cur_state.state.value}", code="CONCURRENT_STATE_CHANGE")
+                item.intake, item.state = item.store.load_intake(), cur_state
+            for item in prepared:
+                if item.is_queueable:
+                    queued_state = _qs.enqueue_run(item.state, queued_at=now, depends_on=item.merged_deps)
+                    if item.intake.depends_on != queued_state.depends_on:
+                        item.intake.depends_on = list(queued_state.depends_on)
+                        item.store.save_intake(item.intake)
+                    item.store.save_state(queued_state)
+                    item.state = queued_state
+                elif item.merged_deps != item.state.depends_on:
                     item.state.depends_on = item.intake.depends_on = list(item.merged_deps)
                     item.store.save_intake(item.intake)
                     item.store.save_state(item.state)
-            _upsert_registry_preserving_dispatch(qstore, run_id=item.state.run_id, repo_name=item.state.repo_name, run_dir=item.store.run_dir)
+                _upsert_registry_preserving_dispatch(qstore, run_id=item.state.run_id, repo_name=item.state.repo_name, run_dir=item.store.run_dir)
 
         dispatched: list[dict[str, Any]] = []
         for item in direct_recovery:
@@ -321,8 +319,12 @@ def enqueue_and_dispatch(
             if item.is_queueable and rid not in dispatched_by_id and rid in plan.blocked_reasons:
                 reason = plan.blocked_reasons[rid]
                 if item.state.queue_block_reason != reason:
-                    item.state.queue_block_reason, item.state.updated_at = reason, _utc_now_iso()
-                    item.store.save_state(item.state)
+                    with contextlib.suppress(RunLockError, StoreCorruptionError, OSError), item.store.acquire_lock():
+                        cur_st = item.store.load_state()
+                        if cur_st.state == State.QUEUED and cur_st.updated_at == item.state.updated_at:
+                            cur_st.queue_block_reason, cur_st.updated_at = reason, _utc_now_iso()
+                            item.store.save_state(cur_st)
+                            item.state = cur_st
 
         queued_by_id = {q.run_id: q for q in plan.status.queued}
         if single_mode and len(prepared) == 1:
@@ -361,13 +363,13 @@ def handle_resume_dispatch(paused_state: RunState, resumed_state: RunState, run_
         if self_snap is not None and (self_snap.is_locked or self_snap.dispatched_pid is not None):
             raise QueueValidationError(f"Run already dispatched or locked: {resumed_state.run_id}", code="RUN_ALREADY_LOCKED")
         other_snaps = [s for s in snapshots if s.run_id != resumed_state.run_id]
-        current_plan = evaluate_queue_and_plan(other_snaps, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids)
+        current_plan = _qs.evaluate_queue_and_plan(other_snaps, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids)
         used_weight = current_plan.status.used_weight
         busy_repos = {r["repo"] for r in current_plan.status.running}
         busy_groups = {r["concurrency_group"] for r in current_plan.status.running if r.get("concurrency_group")}
         repo_weight, repo_group = _resolve_run_resources(resumed_state.repo_name, resumed_state.run_id, resolved_dir, repo_configs, by_id, config_path)
 
-        block_reason, _, _ = trace_dependency_blockers(resumed_state.depends_on, by_id, self_run_id=resumed_state.run_id, ambiguous_ids=ambiguous_ids)
+        block_reason, _, _ = _qs.trace_dependency_blockers(resumed_state.depends_on, by_id, self_run_id=resumed_state.run_id, ambiguous_ids=ambiguous_ids)
         if block_reason is None and resumed_state.repo_name in busy_repos:
             block_reason = "REPO_BUSY"
         elif block_reason is None and repo_group and repo_group in busy_groups:
@@ -376,17 +378,34 @@ def handle_resume_dispatch(paused_state: RunState, resumed_state: RunState, run_
             block_reason = "CONCURRENCY_LIMIT"
 
         now = _utc_now_iso()
+
+        def _commit_resumed(next_st: RunState) -> None:
+            with _acquire_worker_lock(store):
+                cur = store.load_state()
+                if cur.state != paused_state.state or cur.updated_at != paused_state.updated_at:
+                    raise QueueValidationError(f"Run state changed concurrently during resume: {cur.state.value}", code="CONCURRENT_STATE_CHANGE")
+                store.save_state(next_st)
+
         if block_reason is None:
-            resumed_state.queued_at = resumed_state.queue_block_reason = resumed_state.resume_target_state = None
+            resumed_state.queued_at = resumed_state.queue_block_reason = None
+            if resumed_state.state != State.QUEUED:
+                resumed_state.resume_target_state = None
             resumed_state.updated_at = now
-            store.save_state(resumed_state)
+            _commit_resumed(resumed_state)
             _upsert_registry_preserving_dispatch(qstore, run_id=resumed_state.run_id, repo_name=resumed_state.repo_name, run_dir=resolved_dir)
-            pid, log_path = spawn_detached_worker(resolved_dir, config_path)
+            try:
+                pid, log_path = spawn_detached_worker(resolved_dir, config_path)
+            except Exception:
+                with contextlib.suppress(RunLockError, StoreCorruptionError, OSError), store.acquire_lock():
+                    cur = store.load_state()
+                    if cur.state == resumed_state.state and cur.updated_at == now:
+                        store.save_state(paused_state)
+                raise
             qstore.mark_dispatched(resumed_state.run_id, pid, _utc_now_iso())
             return {"ok": True, "run_id": resumed_state.run_id, "state": resumed_state.state.value, "queued": False, "pid": pid, "log_path": str(log_path)}
 
-        queued_state = park_resumed_in_queue(paused_state, resumed_state, queued_at=now, block_reason=block_reason)
-        store.save_state(queued_state)
+        queued_state = _qs.park_resumed_in_queue(paused_state, resumed_state, queued_at=now, block_reason=block_reason)
+        _commit_resumed(queued_state)
         _upsert_registry_preserving_dispatch(qstore, run_id=queued_state.run_id, repo_name=queued_state.repo_name, run_dir=resolved_dir)
         return {"ok": True, "run_id": queued_state.run_id, "state": State.QUEUED.value, "queued": True, "resume_target_state": queued_state.resume_target_state.value if queued_state.resume_target_state else None, "blocking_reason": block_reason}
 
@@ -395,7 +414,7 @@ def on_worker_exit(run_dir: Path, final_state: RunState, repo_cfg: RepoConfig, *
     """Post-exit auto-pull + zero-daemon relay dispatch; call AFTER releasing `worker.lock`."""
     auto_pull: dict[str, Any] | None = None
     if final_state.state == State.MERGED and repo_cfg.queue.auto_pull_on_merge:
-        ok, detail = fast_forward_main_repo(Path(repo_cfg.root), repo_cfg.base_branch, log_path=Path(run_dir) / "logs" / "post-merge-pull.log")
+        ok, detail = _qst.fast_forward_main_repo(Path(repo_cfg.root), repo_cfg.base_branch, log_path=Path(run_dir) / "logs" / "post-merge-pull.log")
         auto_pull = {"ok": ok, "detail": detail}
 
     defaults_queue, repo_configs, qstore = _load_queue_context(config_path)
@@ -425,31 +444,32 @@ def attach_dependencies_locked(
     with qstore.acquire_scheduler_lock():
         if _is_run_actively_locked(store):
             raise QueueValidationError(f"Run lock already held: {store.lock_path}", code="RUN_ALREADY_LOCKED")
-        intake, state = store.load_intake(), store.load_state()
-        if expected_states is not None and state.state not in expected_states:
-            raise QueueValidationError(f"Cannot update dependencies in state {state.state.value}", code="INVALID_STATE")
-        resolved_after, pending_after = _resolve_after_refs(after_refs)
-        merged = merge_depends_on(state.depends_on, resolved_after)
-        snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
-        by_id = {snap.run_id: snap for snap in snapshots}
-        _merge_pending_after(pending_after, by_id, ambiguous_ids)
-        _assert_unique_run_id(state.run_id, store.run_dir, by_id, ambiguous_ids)
-        self_snap = by_id.get(state.run_id)
-        if self_snap is not None and (self_snap.is_locked or self_snap.dispatched_pid is not None):
-            raise QueueValidationError(f"Run already dispatched or locked: {state.run_id}", code="RUN_ALREADY_LOCKED")
-        if merged:
-            merged = validate_dag_dependencies(state.run_id, merged, by_id, ambiguous_ids)
-        if require_satisfied and merged:
-            unsatisfied = [d for d in merged if d not in by_id or by_id[d].corrupt_error is not None or by_id[d].state != State.MERGED]
-            if unsatisfied:
-                raise QueueValidationError(f"upstream dependencies not MERGED: {', '.join(unsatisfied)}", code="DEPENDENCY_NOT_SATISFIED")
-        if merged != state.depends_on or merged != intake.depends_on:
-            state.depends_on, intake.depends_on, state.updated_at = list(merged), list(merged), _utc_now_iso()
-            store.save_intake(intake)
-            store.save_state(state)
-        _persist_pending_after(qstore, pending_after)
-        _upsert_registry_preserving_dispatch(qstore, run_id=state.run_id, repo_name=state.repo_name, run_dir=store.run_dir)
-        return merged
+        with _acquire_worker_lock(store):
+            intake, state = store.load_intake(), store.load_state()
+            if expected_states is not None and state.state not in expected_states:
+                raise QueueValidationError(f"Cannot update dependencies in state {state.state.value}", code="INVALID_STATE")
+            resolved_after, pending_after = _resolve_after_refs(after_refs)
+            merged = _qs.merge_depends_on(state.depends_on, resolved_after)
+            snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
+            by_id = {snap.run_id: snap for snap in snapshots}
+            _merge_pending_after(pending_after, by_id, ambiguous_ids)
+            _assert_unique_run_id(state.run_id, store.run_dir, by_id, ambiguous_ids)
+            self_snap = by_id.get(state.run_id)
+            if self_snap is not None and self_snap.dispatched_pid is not None:
+                raise QueueValidationError(f"Run already dispatched or locked: {state.run_id}", code="RUN_ALREADY_LOCKED")
+            if merged:
+                merged = _qs.validate_dag_dependencies(state.run_id, merged, by_id, ambiguous_ids)
+            if require_satisfied and merged:
+                unsatisfied = [d for d in merged if d not in by_id or by_id[d].corrupt_error is not None or by_id[d].state != State.MERGED]
+                if unsatisfied:
+                    raise QueueValidationError(f"upstream dependencies not MERGED: {', '.join(unsatisfied)}", code="DEPENDENCY_NOT_SATISFIED")
+            if merged != state.depends_on or merged != intake.depends_on:
+                state.depends_on, intake.depends_on, state.updated_at = list(merged), list(merged), _utc_now_iso()
+                store.save_intake(intake)
+                store.save_state(state)
+            _persist_pending_after(qstore, pending_after)
+            _upsert_registry_preserving_dispatch(qstore, run_id=state.run_id, repo_name=state.repo_name, run_dir=store.run_dir)
+            return merged
 
 
 def get_queue_status(*, repo_filter: str | None = None, config_path: Path | None = None) -> dict[str, Any]:
@@ -457,7 +477,7 @@ def get_queue_status(*, repo_filter: str | None = None, config_path: Path | None
     defaults_queue, repo_configs, qstore = _load_queue_context(config_path)
     with qstore.acquire_scheduler_lock():
         snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
-        status = build_queue_status(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, repo_filter=repo_filter, ambiguous_ids=ambiguous_ids)
+        status = _qs.build_queue_status(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, repo_filter=repo_filter, ambiguous_ids=ambiguous_ids)
         return {"ok": True, **status.to_dict()}
 
 
