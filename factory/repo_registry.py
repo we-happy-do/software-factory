@@ -213,6 +213,31 @@ def _resolve_repo_entry(
     raise ConfigError(f"Unknown repository or non-existent directory: {repo_name_or_root!r}")
 
 
+def list_registered_repo_names(
+    user_config_path: Path | None = None,
+    example_config_path: Path | None = None,
+) -> list[str]:
+    """Return sorted repository names from user config, falling back to example config."""
+    example_path = (
+        Path(example_config_path)
+        if example_config_path is not None
+        else DEFAULT_EXAMPLE_CONFIG_PATH
+    )
+    user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
+
+    example_raw = _read_json_config(example_path, required=True)
+    _validate_registry_envelope(example_raw, example_path)
+
+    user_raw = _read_json_config(user_path, required=False)
+    _validate_registry_envelope(user_raw, user_path)
+
+    user_repos = user_raw.get("repos")
+    if user_repos is not None and (user_config_path is not None or bool(user_repos)):
+        return sorted(user_repos.keys())
+
+    return sorted((example_raw.get("repos") or {}).keys())
+
+
 def load_repo_config(
     repo_name_or_root: str | Path,
     user_config_path: Path | None = None,

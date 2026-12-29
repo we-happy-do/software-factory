@@ -45,11 +45,12 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init --repo <repo> --t
 PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <run_dir> --frozen-by human
 PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <run_dir> --detach
 
-# 巡检进度、暂停恢复与中止
+# 巡检进度、暂停恢复、中止与死进程巡检
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --note "<instruction>" --detach
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<reason>"
+PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
 ```
 
 ## 开发与验证命令

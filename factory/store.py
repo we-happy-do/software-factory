@@ -29,6 +29,47 @@ class RunLockError(RuntimeError):
     """Raised when an exclusive run lock is already held by another process."""
 
 
+def parse_pid_text(raw: str, *, exclude_self: bool = True) -> int | None:
+    """Parse a positive PID from lockfile text (e.g. `pid=12345\\n`)."""
+    cleaned = raw.strip().removeprefix("pid=").strip()
+    try:
+        pid = int(cleaned)
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    if exclude_self and pid == os.getpid():
+        return None
+    return pid
+
+
+def probe_lock(lock_path: Path) -> tuple[bool, int | None]:
+    """Non-blocking probe of a kernel flock file; returns `(is_locked, owner_pid)`."""
+    target = Path(lock_path)
+    if not target.is_file():
+        return False, None
+    try:
+        fd = os.open(target, os.O_RDWR)
+    except OSError:
+        return False, None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                try:
+                    raw = os.read(fd, 128).decode("utf-8", errors="replace")
+                except OSError:
+                    raw = ""
+                return True, parse_pid_text(raw, exclude_self=True)
+            return False, None
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, None
+    finally:
+        os.close(fd)
+
+
 def _write_text_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -272,5 +313,9 @@ class RunStore:
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+
+    def probe_lock(self) -> tuple[bool, int | None]:
+        """Non-blocking probe of `<run_dir>/worker.lock`."""
+        return probe_lock(self.lock_path)
 
     ensure_factory_excluded = staticmethod(ensure_factory_excluded)

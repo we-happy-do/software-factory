@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
-import fcntl
 import json
 import os
 import re
@@ -14,29 +12,26 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from factory import cmd_runner, doctor, git_ops, machine, models, repo_registry
+from factory import cmd_runner, doctor, git_ops, machine, models, repo_registry, watchdog
 from factory.cli_stubs import StubRunner, StubSCM
 from factory.engine import FactoryEngine
 from factory.runner import AgentRunner, RunnerError, create_runner
 from factory.scm import SCMAdapter, SCMError, create_scm_adapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, InvalidTransitionError, State
-from factory.store import RunLockError, RunStore, StoreCorruptionError, ensure_factory_excluded
+from factory.store import (
+    RunLockError,
+    RunStore,
+    StoreCorruptionError,
+    ensure_factory_excluded,
+    probe_lock,
+)
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _DEFAULT_SYNC_SKILLS_SCRIPT = "~/code/home_repo/scripts/sync-repo-skills.sh"
-_DETACH_BOOT = (
-    "import os,subprocess,sys;"
-    "lp,cmd=sys.argv[1],sys.argv[2:];"
-    "f=open(lp,'a',encoding='utf-8');"
-    "p=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,"
-    "start_new_session=True,close_fds=True);"
-    "f.close();sys.stdout.write(str(p.pid));sys.stdout.flush();os._exit(0)"
-)
 
 
 class _CliError(RuntimeError):
@@ -103,74 +98,11 @@ def _ensure_excluded_or_error(path: Path) -> None:
         raise _CliError("NOT_A_GIT_REPO", str(exc)) from exc
 
 
-def _spawn_detached_worker(run_dir: Path, config_path: Path | None) -> tuple[int, Path]:
-    store = RunStore(run_dir)
-    store.ensure_layout()
-    log_path = store.logs_dir / "worker.log"
-    worker_cmd = [sys.executable, "-m", "factory.cli", "run", "--run", str(store.run_dir)]
-    if config_path is not None:
-        worker_cmd.extend(["--config", str(config_path)])
-    boot = subprocess.run([sys.executable, "-c", _DETACH_BOOT, str(log_path), *worker_cmd], capture_output=True, text=True, check=False, timeout=15)
-    pid_str = boot.stdout.strip()
-    if boot.returncode != 0 or not pid_str.isdigit():
-        raise _CliError("DETACH_FAILED", f"Failed to spawn detached worker: {(boot.stderr or boot.stdout).strip() or boot.returncode}")
-    pid = int(pid_str)
-    (store.run_dir / "worker.pid").write_text(f"{pid}\n", encoding="utf-8")
-    return pid, log_path
-
-
-def _parse_other_pid(raw: str) -> int | None:
-    txt = raw.strip().removeprefix("pid=").strip()
-    return int(txt) if txt.isdigit() and int(txt) > 0 and int(txt) != os.getpid() else None
-
-
-def _probe_lock(lock_path: Path) -> tuple[bool, int | None]:
-    if not lock_path.is_file():
-        return False, None
-    fd = os.open(lock_path, os.O_RDWR)
+def _spawn_detached(run_dir: Path, config_path: Path | None) -> tuple[int, Path]:
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                return False, None
-            return True, _parse_other_pid(lock_path.read_text(encoding="utf-8", errors="replace"))
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        return False, None
-    finally:
-        os.close(fd)
-
-
-def _is_factory_cli_process(pid: int) -> bool:
-    cmdline = Path(f"/proc/{pid}/cmdline")
-    with contextlib.suppress(OSError):
-        return cmdline.is_file() and "factory.cli" in cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
-    return False
-
-
-def _terminate_worker_if_alive(store: RunStore, timeout_sec: float = 2.0) -> int | None:
-    locked, pid = _probe_lock(store.lock_path)
-    if not locked or pid is None:
-        pid_file = store.run_dir / "worker.pid"
-        cand = _parse_other_pid(pid_file.read_text(encoding="utf-8", errors="replace")) if pid_file.is_file() else None
-        pid = cand if (cand is not None and _is_factory_cli_process(cand)) else None
-    if pid is None:
-        return None
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return None
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return pid
-        except PermissionError:
-            return None
-        time.sleep(0.05)
-    return pid
+        return watchdog.spawn_detached_supervisor(run_dir, config_path=config_path)
+    except RuntimeError as exc:
+        raise _CliError("DETACH_FAILED", str(exc)) from exc
 
 
 def _resolve_design_source(args: argparse.Namespace, raw_design: dict[str, Any]) -> Path | None:
@@ -327,17 +259,25 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
+    if args.supervised:
+        return watchdog.run_supervised_worker(store.run_dir, config_path=cfg_path)
     intake, state = store.load_intake(), store.load_state()
+    if state.state in {State.INTAKE, State.DESIGNING}:
+        raise _CliError("DESIGN_NOT_FROZEN", f"Cannot run in state {state.state.value}; run freeze first")
     if args.detach:
-        if state.state in {State.INTAKE, State.DESIGNING}:
-            raise _CliError("DESIGN_NOT_FROZEN", f"Cannot detach in state {state.state.value}; run freeze first")
         if state.state in PAUSED_STATES:
             raise _CliError("RUN_PAUSED", f"Run is paused in {state.state.value}; use resume instead")
         if state.state in TERMINAL_STATES:
             raise _CliError("RUN_ALREADY_TERMINAL", f"Run already finished in {state.state.value}")
-        if _probe_lock(store.lock_path)[0]:
+        if (
+            probe_lock(store.lock_path)[0]
+            or watchdog.live_factory_pid_from_file(
+                store.run_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=store.run_dir
+            )
+            is not None
+        ):
             raise _CliError("RUN_ALREADY_LOCKED", f"Run lock already held: {store.lock_path}")
-        pid, log_path = _spawn_detached_worker(store.run_dir, cfg_path)
+        pid, log_path = _spawn_detached(store.run_dir, cfg_path)
         return {"ok": True, "run_id": state.run_id, "pid": pid, "log_path": str(log_path), "state": state.state.value}
     repo_cfg = _load_run_repo_config(intake, cfg_path)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -351,7 +291,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         cmd_runner.terminate_active_command_groups()
-        pid_file = store.run_dir / "worker.pid"
+        pid_file = store.run_dir / watchdog.WORKER_PID_FILE
         if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="replace").strip() == str(os.getpid()):
             with contextlib.suppress(OSError):
                 pid_file.unlink()
@@ -405,19 +345,25 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
         store.save_state(resumed)
     result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "caller_agent_id": resumed.caller_agent_id}
     if args.detach:
-        pid, log_path = _spawn_detached_worker(store.run_dir, cfg_path)
+        pid, log_path = _spawn_detached(store.run_dir, cfg_path)
         result.update({"pid": pid, "log_path": str(log_path)})
     return result
 
 
 def _cmd_abort(args: argparse.Namespace) -> dict[str, Any]:
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
-    terminated_pid = _terminate_worker_if_alive(store)
+    terminated_pid = watchdog.terminate_run_processes(store)
     repo_cfg = _load_run_repo_config(store.load_intake(), cfg_path)
     aborted = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg)).abort(reason=args.reason)
-    with contextlib.suppress(OSError):
-        (store.run_dir / "worker.pid").unlink()
+    for pid_name in (watchdog.WORKER_PID_FILE, watchdog.SUPERVISOR_PID_FILE):
+        with contextlib.suppress(OSError):
+            (store.run_dir / pid_name).unlink()
     return {"ok": True, "run_id": aborted.run_id, "state": aborted.state.value, "reason": args.reason, "terminated_pid": terminated_pid}
+
+
+def _cmd_watchdog(args: argparse.Namespace) -> dict[str, Any]:
+    cfg_path = _resolve_config_path(args.config)
+    return watchdog.run_watchdog(repo=args.repo, config_path=cfg_path, dry_run=args.dry_run)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -436,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     specs: dict[str, tuple[str, tuple[tuple[str, dict[str, Any]], ...]]] = {
         "init": ("Initialize a new factory run", (*[(f, {"default": None}) for f in ("--repo", "--title", "--summary", "--design-file", "--intake", "--use-existing-worktree", "--config")], ("--risk-tier", {"choices": ("tier_a", "tier_b"), "default": None}), ("--ui-touched", {"action": "store_true"}), ("--acceptance", {"action": "append", "default": None}))),
         "freeze": ("Freeze design document before background execution", (("--run", {"required": True}), ("--design-file", {"default": None}), ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}))),
-        "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"required": True}), ("--detach", {"action": "store_true"}), ("--config", {"default": None}))),
+        "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"required": True}), ("--config", {"default": None}))),
         "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")], ("--extra-rounds", {"type": int, "default": 0}), *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--detach")])),
         "abort": ("Stop active worker/agent and abort a run", (("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}))),
         "doctor": ("Check runtime environment, auth, daemon, and config", (("--config", {"default": None}),)),
@@ -445,6 +391,10 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(cmd_name, help=help_txt)
         for flag, kw in arg_specs:
             p.add_argument(flag, **kw)
+        if cmd_name == "run":
+            run_grp = p.add_mutually_exclusive_group(required=False)
+            run_grp.add_argument("--detach", action="store_true")
+            run_grp.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
         if cmd_name in {"init", "resume"}:
             notify_grp = p.add_mutually_exclusive_group(required=False)
             notify_grp.add_argument("--notify-agent", default=None)
@@ -454,6 +404,12 @@ def build_parser() -> argparse.ArgumentParser:
     st_grp.add_argument("--run", default=None)
     st_grp.add_argument("--repo", default=None)
     p_status.add_argument("--config", default=None)
+    p_watchdog = sub.add_parser("watchdog", help="Scan repos and escalate runs with dead workers")
+    wd_grp = p_watchdog.add_mutually_exclusive_group(required=False)
+    wd_grp.add_argument("--repo", default=None)
+    wd_grp.add_argument("--all", action="store_true")
+    p_watchdog.add_argument("--config", default=None)
+    p_watchdog.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -465,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
             rc, payload = _cmd_doctor(args)
             _emit_json(payload)
             return rc
-        handlers = {"init": _cmd_init, "freeze": _cmd_freeze, "run": _cmd_run, "status": _cmd_status, "resume": _cmd_resume, "abort": _cmd_abort}
+        handlers = {"init": _cmd_init, "freeze": _cmd_freeze, "run": _cmd_run, "status": _cmd_status, "resume": _cmd_resume, "abort": _cmd_abort, "watchdog": _cmd_watchdog}
         _emit_json(handlers[args.command](args))
         return 0
     except SystemExit as exc:

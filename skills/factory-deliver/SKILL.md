@@ -103,6 +103,10 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
    - 后台进程 `pid`
    - 后台日志路径 `log_path`（`<run_dir>/logs/worker.log`）
    - Paseo UI 实时观察标签：**`factory_run=<run_id>`**
+4. **内置轻量监督与崩溃自愈**：`run --detach` 会先拉起零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
+   - 若引擎循环内发生未捕获异常，引擎自身落盘 `<run_dir>/logs/runtime-error.log` 并自动熔断为 `ESCALATED`（`RUNTIME_ERROR`）；
+   - 若后台 worker 因 OOM、`SIGKILL` 或其他异常猝死且任务仍处于活跃态，监督进程立即将其确定性熔断为 `ESCALATED`（`WORKER_CRASHED`）；
+   - 上述两种场景均会自动落盘 `<run_dir>/escalation-report.md` 并触发桌面通知与 `[factory-notify]` 回调。
 
 ---
 
@@ -144,7 +148,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
 
 ### 3. 中止运行与现场清理（`abort`）
 
-需要取消正在运行或暂停的任务时，执行 `abort`（自动向后台 worker 发终止信号、停止活跃 Agent 并清理工厂自建 worktree）：
+需要取消正在运行或暂停的任务时，执行 `abort`（优先向监督进程发终止信号并协同停止后台 worker，避免误报 `WORKER_CRASHED`，同时停止活跃 Agent、清理 `supervisor.pid`/`worker.pid` 与工厂自建 worktree）：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
@@ -152,7 +156,45 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
   --reason "<abort reason>"
 ```
 
-### 4. 收到 `[factory-notify]` 异步回调时的前台纪律
+### 4. 死进程巡检与宿主机定时守护（`watchdog`）
+
+当宿主机重启或监督进程本身异常失活时，可运行零 LLM、确定性的 `watchdog` 巡检已注册仓库（探测 `worker.lock` 与存活监督进程，加锁二次核验防 TOCTOU 竞态），将失联活跃任务幂等熔断为 `ESCALATED`（`WORKER_DEAD`）并落盘报告、推送告警；重复执行不会重复告警，未启动的 `DESIGN_FROZEN`、挂起态与终态任务均自动跳过：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
+PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_name_or_path> --dry-run
+```
+
+如需在宿主机定期自动兜底，可选配置 `cron` 或 systemd --user timer（每 5 分钟执行一次）：
+
+```text
+# cron 示例（crontab -e）
+*/5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
+```
+
+```ini
+# ~/.config/systemd/user/software-factory-watchdog.service
+[Unit]
+Description=Software Factory Dead-Worker Watchdog
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/code/software-factory
+ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
+
+# ~/.config/systemd/user/software-factory-watchdog.timer
+[Unit]
+Description=Run Software Factory Watchdog every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+### 5. 收到 `[factory-notify]` 异步回调时的前台纪律
 
 当后台引擎在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（或按配置启用的 `PR_OPENED`）节点向本会话推送 `[factory-notify]` 异步消息时，前台代理必须严格遵守以下只读汇报纪律：
 

@@ -22,7 +22,12 @@ from factory.models import (
     TargetRepoRef,
 )
 from factory.notify import send_desktop_notification
-from factory.repo_registry import ConfigError, load_repo_config, validate_template_env_paths
+from factory.repo_registry import (
+    ConfigError,
+    list_registered_repo_names,
+    load_repo_config,
+    validate_template_env_paths,
+)
 from factory.states import State
 from factory.store import (
     EXCLUDE_BEGIN_MARKER,
@@ -31,6 +36,8 @@ from factory.store import (
     RunStore,
     StoreCorruptionError,
     ensure_factory_excluded,
+    parse_pid_text,
+    probe_lock,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -204,6 +211,78 @@ class TestStoreAndLocking(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr is not None:
                     proc.stderr.close()
+
+    def test_probe_lock_detects_missing_unlocked_and_externally_held_lock(self) -> None:
+        self.assertEqual(parse_pid_text("pid=42\n"), 42)
+        self.assertEqual(parse_pid_text(" 42 "), 42)
+        self.assertIsNone(parse_pid_text(f"pid={os.getpid()}\n", exclude_self=True))
+        self.assertEqual(parse_pid_text(f"pid={os.getpid()}\n", exclude_self=False), os.getpid())
+        self.assertIsNone(parse_pid_text("pid=0\n"))
+        self.assertIsNone(parse_pid_text("pid=-5\n"))
+        self.assertIsNone(parse_pid_text("not-a-pid\n"))
+        self.assertIsNone(parse_pid_text(""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run-probe"
+            store = RunStore(run_dir)
+            store.ensure_layout()
+
+            # 1. Non-existent worker.lock -> (False, None)
+            self.assertFalse(store.lock_path.exists())
+            self.assertEqual(probe_lock(store.lock_path), (False, None))
+            self.assertEqual(store.probe_lock(), (False, None))
+
+            # 2. Unlocked existing worker.lock -> (False, None)
+            store.lock_path.write_text("pid=999999\n", encoding="utf-8")
+            self.assertEqual(probe_lock(store.lock_path), (False, None))
+            self.assertEqual(store.probe_lock(), (False, None))
+
+            # 3. Subprocess holding LOCK_EX with pid=<child_pid>
+            child_code = (
+                "import fcntl, os, time\n"
+                "from pathlib import Path\n"
+                f"lock_path = Path({str(store.lock_path)!r})\n"
+                "fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "os.ftruncate(fd, 0)\n"
+                "os.lseek(fd, 0, os.SEEK_SET)\n"
+                "os.write(fd, f'pid={os.getpid()}\\n'.encode('ascii'))\n"
+                "os.fsync(fd)\n"
+                "print('LOCKED', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                self.assertEqual(proc.stdout.readline().strip(), "LOCKED")
+                self.assertEqual(probe_lock(store.lock_path), (True, proc.pid))
+                self.assertEqual(store.probe_lock(), (True, proc.pid))
+
+                # 4. After SIGKILL, kernel releases flock -> (False, None)
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+                self.assertEqual(probe_lock(store.lock_path), (False, None))
+                self.assertEqual(store.probe_lock(), (False, None))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            # 5. In-process acquire_lock -> (True, None) because self-PID is excluded
+            with store.acquire_lock():
+                self.assertEqual(probe_lock(store.lock_path), (True, None))
+                self.assertEqual(store.probe_lock(), (True, None))
+
+            self.assertEqual(probe_lock(store.lock_path), (False, None))
 
     def test_ensure_factory_excluded_idempotent_across_worktrees(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -657,6 +736,94 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             "demo",
                             user_config_path=user_cfg_path,
                             example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+    def test_list_registered_repo_names_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            example_cfg_path = tmp_path / "repos.example.json"
+            example_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "zeta": {"root": str(tmp_path / "zeta")},
+                            "gamma": {"root": str(tmp_path / "gamma")},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Explicit user_config_path with repos returns only sorted user repos
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "beta": {"root": str(tmp_path / "beta")},
+                            "alpha": {"root": str(tmp_path / "alpha")},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                list_registered_repo_names(
+                    user_config_path=user_cfg_path,
+                    example_config_path=example_cfg_path,
+                ),
+                ["alpha", "beta"],
+            )
+
+            # 2. Explicit user_config_path with empty repos dict returns []
+            user_cfg_path.write_text(
+                json.dumps({"version": 1, "repos": {}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                list_registered_repo_names(
+                    user_config_path=user_cfg_path,
+                    example_config_path=example_cfg_path,
+                ),
+                [],
+            )
+
+            # 3. Missing user_config_path falls back to example_config_path
+            missing_user_cfg = tmp_path / "does-not-exist.json"
+            self.assertEqual(
+                list_registered_repo_names(
+                    user_config_path=missing_user_cfg,
+                    example_config_path=example_cfg_path,
+                ),
+                ["gamma", "zeta"],
+            )
+
+            # 4. User config omitting "repos" falls back to example_config_path
+            user_cfg_path.write_text(
+                json.dumps({"version": 1, "defaults": {}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                list_registered_repo_names(
+                    user_config_path=user_cfg_path,
+                    example_config_path=example_cfg_path,
+                ),
+                ["gamma", "zeta"],
+            )
+
+            # 5. Invalid non-dict "repos" raises ConfigError
+            for bad_repos in (["alpha"], "alpha", 123):
+                with self.subTest(bad_repos=bad_repos):
+                    user_cfg_path.write_text(
+                        json.dumps({"version": 1, "repos": bad_repos}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        list_registered_repo_names(
+                            user_config_path=user_cfg_path,
+                            example_config_path=example_cfg_path,
                         )
 
 
