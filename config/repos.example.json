@@ -11,7 +11,7 @@
       "default_thinking": "medium",
       "provider_modes": {
         "better-paseo-antigravity": "auto",
-        "codex": "Full Access"
+        "codex": "auto-review"
       },
       "stage_overrides": {
         "planning": {
