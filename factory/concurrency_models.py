@@ -21,6 +21,8 @@ class PhaseWaitState(SerializableModel):
     holders: list[str] = field(default_factory=list)
     resource_key: str = ""
     reason: str = ""
+    group: str | None = None
+    operation: str | None = None
 
 
 @dataclass
@@ -38,6 +40,7 @@ class ConcurrencyMetrics(SerializableModel):
     conflict_escalation_count: int = 0
     awaiting_baseline_rereview: bool = False
     counted_event_keys: list[str] = field(default_factory=list)
+    group_lock_wait_sec: float = 0.0
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +49,7 @@ class ConcurrencyMetrics(SerializableModel):
             "pre_verify_merge_waited": self.pre_verify_merge_waited,
             "pre_verify_merge_wait_reason": self.pre_verify_merge_wait_reason,
             "pre_verify_merge_wait_completed": self.pre_verify_merge_wait_completed,
+            "group_lock_wait_sec": round(self.group_lock_wait_sec, 3),
             "verify_slot_wait_sec": round(self.verify_slot_wait_sec, 3),
             "merge_lock_wait_sec": round(self.merge_lock_wait_sec, 3),
             "auto_rebase_count": self.auto_rebase_count,
@@ -63,3 +67,5 @@ class PhaseLockSnapshot(SerializableModel):
     merge_active: list[dict[str, Any]] = field(default_factory=list)
     merge_waiting: list[dict[str, Any]] = field(default_factory=list)
     pre_verify_merge_waiting: list[dict[str, Any]] = field(default_factory=list)
+    group_active: list[dict[str, Any]] = field(default_factory=list)
+    group_waiting: list[dict[str, Any]] = field(default_factory=list)

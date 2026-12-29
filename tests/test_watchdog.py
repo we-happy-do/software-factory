@@ -636,6 +636,31 @@ class TestWatchdog(unittest.TestCase):
             self.assertEqual(dead_after.state, State.ESCALATED)
             self.assertIsNone(dead_after.phase_wait)
 
+    def test_wait_status_and_watchdog(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("factory.reporting.send_desktop_notification"):
+            repo = Path(tmp)
+            alive, dead = [_make_run(repo, name, State.VERIFYING) for name in ("alive", "dead")]
+            for store in (alive, dead):
+                state = store.load_state()
+                state.phase_wait = PhaseWaitState("WAITING_GROUP_LOCK", "2026-12-29T10:00:00Z", ["A"])
+                store.save_state(state)
+            locker = _spawn_lock_holder(alive.lock_path)
+            try:
+                with mock.patch("factory.watchdog._utc_now_iso", return_value="2026-12-29T10:00:07Z"):
+                    run_watchdog(repo=str(repo), runner_factory=lambda _: StubRunner())
+                once = dead.load_state()
+                run_watchdog(repo=str(repo), runner_factory=lambda _: StubRunner())
+                self.assertEqual(alive.load_state().state, State.VERIFYING)
+                self.assertEqual(alive.load_state().phase_wait.holders, ["A"])
+                self.assertEqual(once.state, State.ESCALATED)
+                self.assertIsNone(once.phase_wait)
+                self.assertEqual(once.concurrency_metrics.to_public_dict().get("group_lock_wait_sec"), 7)
+                self.assertEqual(dead.load_state(), once)
+            finally:
+                _stop_proc(locker)
+
     def test_escalate_dead_worker_finalizes_interrupted_pre_verify_merge_wait(self) -> None:
         from factory.concurrency_models import PhaseWaitState
 

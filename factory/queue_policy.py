@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from factory.models import group_scope
 from factory.queue_models import QueueRunSnapshot, QueueValidationError
 from factory.states import ACTIVE_STATES, TERMINAL_STATES, State
 
@@ -229,6 +230,7 @@ class CapacityTracker:
         branch_owners: dict[tuple[str, str], list[str]],
         registered_policies: tuple[RepoPolicyEntry, ...] = (),
         exclude_run_ids: frozenset[str] = frozenset(),
+        group_policies: Mapping[str, str] | None = None,
     ) -> None:
         self.max_concurrent_runs = max_concurrent_runs
         self.running_runs = list(running_runs)
@@ -237,6 +239,7 @@ class CapacityTracker:
         self.config_conflicts = dict(config_conflicts)
         self.registered_policies = registered_policies
         self._exclude_run_ids = frozenset(exclude_run_ids)
+        self._group_policies = dict(group_policies or {})
 
         self._initial_repo_active: dict[str, list[str]] = {}
         self._repo_active: dict[str, list[str]] = {}
@@ -245,7 +248,7 @@ class CapacityTracker:
             rkey = effective_repo_key(r)
             self._initial_repo_active.setdefault(rkey, []).append(r.run_id)
             self._repo_active.setdefault(rkey, []).append(r.run_id)
-            grp = _norm_group(r.concurrency_group)
+            grp = self._run_group(r)
             if grp:
                 self._group_active.setdefault(grp, []).append(r.run_id)
 
@@ -253,6 +256,10 @@ class CapacityTracker:
         self._branch_owners: dict[tuple[str, str], list[str]] = {
             k: list(v) for k, v in branch_owners.items()
         }
+
+    def _run_group(self, snap: QueueRunSnapshot) -> str | None:
+        group = _norm_group(snap.concurrency_group)
+        return group if group_scope(group, self._group_policies) == "run" else None
 
     @classmethod
     def from_runs(
@@ -262,6 +269,7 @@ class CapacityTracker:
         max_concurrent_runs: int,
         registered_policies: Sequence[RepoPolicyEntry] = (),
         exclude_run_ids: Sequence[str] | set[str] | frozenset[str] = (),
+        group_policies: Mapping[str, str] | None = None,
     ) -> CapacityTracker:
         if (
             isinstance(max_concurrent_runs, bool)
@@ -286,6 +294,7 @@ class CapacityTracker:
             branch_owners=br_owners,
             registered_policies=tuple(registered_policies),
             exclude_run_ids=frozenset(excl_set),
+            group_policies=group_policies,
         )
 
     def check_admission(
@@ -325,7 +334,7 @@ class CapacityTracker:
         if len(active_in_repo) >= cap:
             return False, "REPO_BUSY", list(active_in_repo)
 
-        grp = _norm_group(cand.concurrency_group)
+        grp = self._run_group(cand)
         if grp and grp in self._group_active:
             return False, "CONCURRENCY_GROUP_BUSY", list(self._group_active[grp])
 
@@ -343,7 +352,7 @@ class CapacityTracker:
         repo_list = self._repo_active.setdefault(repo_key, [])
         if cand.run_id not in repo_list:
             repo_list.append(cand.run_id)
-        grp = _norm_group(cand.concurrency_group)
+        grp = self._run_group(cand)
         if grp:
             grp_list = self._group_active.setdefault(grp, [])
             if cand.run_id not in grp_list:

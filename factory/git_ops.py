@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -159,12 +159,14 @@ def _list_untracked_files(worktree: Path) -> list[str]:
     return sorted(f for f in files if f)
 
 
-def _run_setup_command(cmd: list[str], worktree: Path, log_dir: Path | None, name: str) -> None:
+def _run_setup_command(
+    cmd: list[str], worktree: Path, log_dir: Path | None, name: str, *, guard_fds: tuple[int, ...] = (),
+) -> None:
     if log_dir is not None:
-        res = run_logged_command(cmd, worktree, Path(log_dir) / name)
+        res = run_logged_command(cmd, worktree, Path(log_dir) / name, guard_fds=guard_fds)
     else:
         with tempfile.TemporaryDirectory(prefix="factory-setup-log-") as tmp_dir:
-            res = run_logged_command(cmd, worktree, Path(tmp_dir) / name)
+            res = run_logged_command(cmd, worktree, Path(tmp_dir) / name, guard_fds=guard_fds)
     if res.returncode != 0:
         raise GitError(f"Workspace setup command {cmd!r} failed (rc={res.returncode}): {res.tail}")
 
@@ -179,6 +181,8 @@ def prepare_worktree(
     sync_skills_script: Path | None = None,
     workspace_setup: Sequence[Sequence[str]] = (),
     log_dir: Path | None = None,
+    on_worktree: Callable[[WorkspaceResult], None] | None = None,
+    setup_guard: Callable[[Path], contextlib.AbstractContextManager[tuple[int, ...]]] | None = None,
 ) -> WorkspaceResult:
     """Create or attach to a target repository worktree and run setup hooks."""
     resolved_root = Path(repo_root).expanduser().resolve()
@@ -215,6 +219,9 @@ def prepare_worktree(
                 _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch_name, str(worktree_path), start_ref])
         wt, branch, created_by_factory = worktree_path.resolve(), branch_name, True
 
+    workspace = WorkspaceResult(worktree_path=wt, branch=branch, created_by_factory=created_by_factory)
+    if on_worktree is not None:
+        on_worktree(workspace)
     ensure_factory_excluded(wt)
 
     if sync_skills_script is not None:
@@ -225,9 +232,11 @@ def prepare_worktree(
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
 
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
-        _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log")
+        cmd = list(raw_cmd)
+        with setup_guard(wt) if setup_guard and cmd else contextlib.nullcontext(()) as fds:
+            _run_setup_command(cmd, wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
 
-    return WorkspaceResult(worktree_path=wt, branch=branch, created_by_factory=created_by_factory)
+    return workspace
 
 
 def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory: bool) -> None:

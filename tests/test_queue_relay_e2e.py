@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import cli, queue_relay
+from factory import cli, queue_relay, queue_relay_helpers
 from factory.models import EscalationInfo
 from factory.queue_models import QueueValidationError
 from factory.queue_store import QueueStore, is_pid_alive
-from factory.repo_registry import load_repo_config
+from factory.repo_registry import ConfigError, load_repo_config
 from factory.states import State
 from factory.store import RunStore
 
@@ -90,6 +90,7 @@ def _write_multi_repo_config(
     *,
     max_concurrent_runs: int = 2,
     auto_pull_on_merge: bool = True,
+    group_policies: dict[str, str] | None = None,
 ) -> Path:
     cfg_path = tmp_path / "repos.json"
     payload = {
@@ -97,6 +98,7 @@ def _write_multi_repo_config(
         "defaults": {
             "queue": {
                 "max_concurrent_runs": max_concurrent_runs,
+                **({"group_policies": group_policies} if group_policies is not None else {}),
                 "weight": 1,
                 "concurrency_group": None,
                 "auto_pull_on_merge": auto_pull_on_merge,
@@ -225,6 +227,118 @@ class TestQueueRelayE2E(unittest.TestCase):
             self.assertEqual(out_q["blocking_reason"], "WAITING_DEPENDENCY")
             self.assertEqual(out_q["blocking_runs"], [run_a])
 
+    def test_unregistered_path_rejects_local_group_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = _init_git_repo(Path(tmp) / "unregistered")
+            policy = {"heavy-web": "operation"}
+            cfg = _write_multi_repo_config(Path(tmp), {}, group_policies=policy)
+            local = repo / ".factory" / "repo.json"
+            local.parent.mkdir()
+            local.write_text(json.dumps({"queue": {"group_policies": policy}}), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "group_policies.*global-only"):
+                load_repo_config(repo, user_config_path=cfg)
+
+    def test_admission_parity(self) -> None:
+        for entry in ("foreground", "batch", "relay", "direct", "resume", "status", "supervised"):
+            for by_path in (True, False):
+                for group, policies, busy in (
+                    ("heavy-web", None, False),
+                    ("heavy-web", {"heavy-web": "run"}, True),
+                    ("other", None, True),
+                    ("other", {"other": "operation"}, False),
+                    (None, None, False),
+                ):
+                    with (
+                        self.subTest(entry=entry, by_path=by_path, group=group, policies=policies),
+                        tempfile.TemporaryDirectory() as tmp,
+                        mock.patch.dict(os.environ, {"HOME": tmp, "XDG_CONFIG_HOME": tmp}),
+                    ):
+                        self._check_admission(Path(tmp), entry, by_path, group, policies, busy)
+
+    def _check_admission(self, tmp, entry, by_path, group, policies, busy):
+        peer, _ = _init_git_repo(tmp / "peer")
+        target, _ = _init_git_repo(tmp / "CodeLens")
+        queue = {"concurrency_group": group}
+        repos = {"peer": {"root": str(peer), "queue": queue}}
+        if by_path:
+            local = target / ".factory" / "repo.json"
+            local.parent.mkdir()
+            local.write_text(json.dumps({"queue": queue}), encoding="utf-8")
+        else:
+            repos["CodeLens"] = {"root": str(target), "queue": queue}
+        cfg = _write_multi_repo_config(tmp, repos, group_policies=policies)
+        env = {"FACTORY_QUEUE_DIR": str(tmp / "queue-state"), "FACTORY_TEST_STUB_MODE": "1"}
+        design = tmp / "design.md"
+        design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+        peer_id, peer_dir = _init_and_freeze("peer", "Peer", design, cfg, env)
+        rid, path = _init_and_freeze(str(target) if by_path else "CodeLens", "Candidate", design, cfg, env)
+        store, qstore = RunStore(path), QueueStore(tmp / "queue-state")
+        st = store.load_state()
+        st.state = {"direct": State.IMPLEMENTING, "resume": State.ESCALATED,
+                    "status": State.QUEUED, "relay": State.QUEUED}.get(entry, State.DESIGN_FROZEN)
+        store.save_state(st)
+        with mock.patch.dict(os.environ, env):
+            queue_relay.register_and_validate_dependencies(rid, st.repo_name, path, [], [], config_path=cfg)
+            queue_relay.register_and_validate_dependencies(peer_id, "peer", peer_dir, [], [], config_path=cfg)
+        qstore.mark_dispatched(peer_id, os.getpid(), "2026-12-29T00:00:00Z")
+        expected = "CONCURRENCY_GROUP_BUSY" if busy else None
+        launches = []
+
+        def spawn(run_dir, _cfg):
+            launches.append(RunStore(run_dir).load_state().run_id)
+            return os.getpid(), run_dir / "worker.log"
+
+        supervisor_pid = os.getpid() + 1000
+        with (
+            mock.patch.dict(os.environ, env),
+            contextlib.ExitStack() as supervisor,
+            mock.patch.object(queue_relay, "spawn_detached_worker", spawn),
+        ):
+            if entry == "status":
+                for name in (None, st.repo_name):
+                    status = queue_relay.get_queue_status(repo_filter=name, config_path=cfg)
+                    (item,) = status["queued"]
+                    self.assertEqual(status["used_weight"], 1)
+                    self.assertEqual((item["run_id"], item["concurrency_group"]), (rid, group))
+                    self.assertEqual((item["eligible"], item["blocking_reason"]), (not busy, expected))
+                    self.assertEqual(item["blocking_runs"], [peer_id] if busy else [])
+                return
+            if entry in {"foreground", "supervised", "direct"}:
+                if entry == "supervised":
+                    live = {os.getpid(), supervisor_pid}
+                    supervisor.enter_context(mock.patch("os.getppid", return_value=supervisor_pid))
+                    supervisor.enter_context(mock.patch("factory.queue_store.is_pid_alive", side_effect=live.__contains__))
+                    qstore.mark_dispatched(rid, supervisor_pid, "2026-12-29T00:00:00Z")
+                try:
+                    if entry == "direct":
+                        queue_relay.enqueue_and_dispatch([path], after_refs=[], config_path=cfg)
+                    else:
+                        queue_relay_helpers.assert_foreground_admission_allowed(path, st, config_path=cfg)
+                except QueueValidationError as exc:
+                    self.assertEqual(exc.code, expected)
+                    return
+                self.assertFalse(busy)
+                lease = qstore.load_registry()[rid]
+                self.assertEqual(lease.dispatched_pid, supervisor_pid if entry == "supervised" else os.getpid())
+            elif entry == "resume":
+                resumed = store.load_state()
+                resumed.state = State.IMPLEMENTING
+                res = queue_relay.handle_resume_dispatch(st, resumed, path, config_path=cfg)
+                self.assertEqual((res["queued"], res.get("blocking_reason")), (busy, expected))
+                if busy:
+                    self.assertEqual(store.load_state().resume_target_state, State.IMPLEMENTING)
+            elif entry == "batch":
+                res = queue_relay.enqueue_and_dispatch([path], after_refs=[], config_path=cfg)
+                self.assertEqual([i["blocking_reason"] for i in res["queued"]], [expected] if busy else [])
+            elif entry == "relay":
+                queue_relay.trigger_dispatch(config_path=cfg)
+            queue_relay.trigger_dispatch(config_path=cfg)
+            status = queue_relay.get_queue_status(config_path=cfg)
+            self.assertEqual(status["used_weight"], 1 if busy else 2)
+            self.assertEqual(launches, [] if busy or entry in {"foreground", "supervised"} else [rid])
+            if busy:
+                self.assertEqual(status["queued"][0]["blocking_reason"], expected)
+
     def test_batch_enqueue_concurrency_quota_heavy_web_mutex_and_relay(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-q-batch-") as tmp:
             tmp_path = Path(tmp)
@@ -251,6 +365,7 @@ class TestQueueRelayE2E(unittest.TestCase):
                     },
                 },
                 max_concurrent_runs=2,
+                group_policies={"heavy-web": "run"},
             )
             env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue-state")}
             design = tmp_path / "design.md"
@@ -2139,7 +2254,7 @@ class TestQueueRelayE2E(unittest.TestCase):
 
                 rc_st, qst = _invoke_cli(["queue", "status", "--config", str(cfg_path)], env)
                 self.assertEqual(rc_st, 0, qst)
-                self.assertEqual(qst["max_concurrent_runs"], 4)
+                self.assertEqual(qst["max_concurrent_runs"], 6)
                 self.assertEqual(qst["max_concurrent_runs_per_repo"], 2)
                 self.assertEqual(qst["max_concurrent_verifications"], 2)
                 self.assertEqual(qst["pre_verify_merge_wait_sec"], 60)
@@ -2580,7 +2695,24 @@ class TestQueueRelayE2E(unittest.TestCase):
                     ),
                 ),
             ]
-            res = collect_phase_resources(qstore, QueueConfig(), snaps)
+            from factory.operation_locks import acquire_operation
+            from factory.phase_locks import PhaseLockManager
+
+            snaps.append(QueueRunSnapshot(
+                run_id="r-group", repo_name="repo-b", run_dir=str(Path(tmp) / "r-group"),
+                state=State.VERIFYING, repo_identity="/repo-b/.git",
+                phase_wait=PhaseWaitState("WAITING_GROUP_LOCK", "2026-12-29T00:00:03Z", ["A"],
+                                          "heavy-web", group="heavy-web", operation="verify"),
+            ))
+            with acquire_operation(
+                PhaseLockManager(qstore.queue_dir), group="heavy-web", operation="workspace_setup",
+                run_id="A", repo_name="other", repo_identity="other", max_slots=2,
+                on_wait=lambda *_: self.fail("unexpected contention"), sleep_fn=lambda _: None,
+            ):
+                res = collect_phase_resources(qstore, QueueConfig(), snaps)
+            self.assertEqual(res["group_active"][0]["operation"], "workspace_setup")
+            waiting = res["group_waiting"][0]
+            self.assertEqual((waiting["holders"], waiting["group"], waiting["operation"]), (["A"], "heavy-web", "verify"))
             self.assertEqual([x["run_id"] for x in res["pre_verify_merge_waiting"]], ["r-pre"])
             self.assertEqual(res["pre_verify_merge_waiting"][0]["holders"], ["r-merging"])
             self.assertEqual([x["run_id"] for x in res["verify_waiting"]], ["r-ver"])

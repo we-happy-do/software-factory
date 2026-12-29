@@ -7,11 +7,13 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from factory.repo_registry import ConfigError, validate_template_env_paths
 
@@ -19,6 +21,7 @@ _FACTORY_REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ACTIVE_PGIDS_LOCK = threading.Lock()
 _ACTIVE_PGIDS: set[int] = set()
+_ACTIVE_GUARD_WRITERS: set[BinaryIO] = set()
 
 
 def _kill_process_group(pgid: int) -> None:
@@ -30,6 +33,9 @@ def terminate_active_command_groups() -> None:
     """Best-effort kill all active child command process groups started by this worker."""
     with _ACTIVE_PGIDS_LOCK:
         pgids = list(_ACTIVE_PGIDS)
+        writers = list(_ACTIVE_GUARD_WRITERS)
+    for writer in writers:
+        writer.close()
     for pgid in pgids:
         _kill_process_group(pgid)
 
@@ -165,6 +171,39 @@ def clean_subprocess_env(
     return env
 
 
+def _run_guarded(
+    cmd: list[str], cwd: Path, env: dict[str, str], log: BinaryIO,
+    timeout_sec: int, guard_fds: tuple[int, ...],
+) -> tuple[int, bool]:
+    """Closing the sole writer requests cancellation without killing the lock owner."""
+    script = Path(__file__).resolve().with_name("command_guard.py")
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(script), str(read_fd), str(timeout_sec), *cmd],
+            cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=log,
+            pass_fds=(*guard_fds, read_fd), start_new_session=True,
+        )
+        assert proc.stdout is not None
+        try:
+            reader.close()
+            with _ACTIVE_PGIDS_LOCK:
+                _ACTIVE_GUARD_WRITERS.add(writer)
+            rc = proc.wait()
+            status = proc.stdout.read().strip()
+            if status == b"timeout":
+                return 124, True
+            return int(status) if status else rc, False
+        finally:
+            writer.close()
+            with _ACTIVE_PGIDS_LOCK:
+                _ACTIVE_GUARD_WRITERS.discard(writer)
+            if proc.returncode is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+            proc.stdout.close()
+
+
 def run_logged_command(
     cmd: list[str],
     cwd: Path,
@@ -173,6 +212,7 @@ def run_logged_command(
     env_overrides: dict[str, str] | None = None,
     timeout_sec: int = 1800,
     tail_lines: int = 40,
+    guard_fds: tuple[int, ...] = (),
 ) -> CommandResult:
     """Run a command with stdout+stderr redirected to `log_path`, returning exit code and tail."""
     if not cmd:
@@ -189,17 +229,16 @@ def run_logged_command(
     with target_log.open("wb") as log_file:
         proc: subprocess.Popen[bytes] | None = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            with _ACTIVE_PGIDS_LOCK:
-                _ACTIVE_PGIDS.add(proc.pid)
-            returncode = proc.wait(timeout=timeout_sec)
+            if guard_fds:
+                returncode, timed_out = _run_guarded(cmd, cwd, env, log_file, timeout_sec, guard_fds)
+            else:
+                proc = subprocess.Popen(
+                    cmd, cwd=cwd, env=env, stdout=log_file, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                with _ACTIVE_PGIDS_LOCK:
+                    _ACTIVE_PGIDS.add(proc.pid)
+                returncode = proc.wait(timeout=timeout_sec)
         except OSError as exc:
             returncode = 126 if isinstance(exc, PermissionError) else 127
             marker = f"\n[factory:cmd_runner] Failed to execute command {cmd[0]!r}: {exc}\n"

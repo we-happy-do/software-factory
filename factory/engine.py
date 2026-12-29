@@ -18,6 +18,7 @@ from factory.csr_bridge import (
     parse_csr_resolve_result,
 )
 from factory.engine_concurrency import (
+    finalize_interrupted_phase_wait,
     record_baseline_rereview,
     record_conflict_escalation,
     record_queued_wait,
@@ -426,6 +427,11 @@ class FactoryEngine:
         with self.store.acquire_lock():
             intake = self.store.load_intake()
             state = self.store.load_state()
+            if state.phase_wait and state.phase_wait.kind in {"WAITING_GROUP_LOCK", "WAITING_VERIFY_SLOT"}:
+                finalize_interrupted_phase_wait(
+                    state, now_iso=_utc_now_iso(), max_pre_verify_wait_sec=self.repo_cfg.queue.pre_verify_merge_wait_sec,
+                )
+                self._save_state(state)
             if state.state in {State.INTAKE, State.DESIGNING}:
                 raise ValueError(f"FactoryEngine cannot run in foreground state {state.state.value}")
             ctx = StageContext(
@@ -479,6 +485,9 @@ class FactoryEngine:
                     self.runner.stop(state.active_agent.agent_id)
                 except RunnerError as exc:
                     self.store.write_log("abort.log", f"Failed stopping agent: {exc}\n")
+            finalize_interrupted_phase_wait(
+                state, now_iso=_utc_now_iso(), max_pre_verify_wait_sec=self.repo_cfg.queue.pre_verify_merge_wait_sec,
+            )
             aborted = on_aborted(state, reason=reason)
             aborted.phase_wait = None
             self._save_state(aborted)

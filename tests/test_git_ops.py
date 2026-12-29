@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -85,6 +86,40 @@ def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path]:
 
 
 class TestGitOps(unittest.TestCase):
+    def test_setup_guard_only_wraps_individual_nonempty_commands(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            _git(repo, "switch", "-c", "external")
+            active = tmp / "active"
+            sync = tmp / "sync.sh"
+            sync.write_text(f'test ! -e "{active}"')
+            calls = []
+
+            @contextmanager
+            def guard(wt):
+                calls.append(wt)
+                active.touch(exist_ok=False)
+                try:
+                    yield ()
+                finally:
+                    active.unlink()
+
+            def prepare(commands):
+                return prepare_worktree(
+                    repo, "existing", "existing", "main", existing_worktree=repo,
+                    sync_skills_script=sync, workspace_setup=commands, setup_guard=guard,
+                )
+
+            prepare([])
+            with self.assertRaises(ValueError):
+                prepare([[]])
+            self.assertEqual(calls, [])
+            with self.assertRaisesRegex(GitError, "rc=1"):
+                prepare([["test", "-e", str(active)], ["test", "!", "-e", str(active)]])
+            self.assertEqual(calls, [repo.resolve(), repo.resolve()])
+            self.assertFalse(active.exists())
+
     def test_prepare_and_cleanup_worktree_runs_setup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

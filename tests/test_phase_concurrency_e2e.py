@@ -10,11 +10,14 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from factory import git_ops
+from factory import engine_concurrency, git_ops
+from factory.cmd_runner import run_logged_command
+from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
 from factory.engine_concurrency import (
     hold_verify_slot,
@@ -42,7 +45,9 @@ from factory.models import (
     RunnerConfig,
     RunState,
     TargetRepoRef,
+    UIEvidenceConfig,
 )
+from factory.operation_locks import acquire_operation, probe_operation_locks
 from factory.phase_locks import PhaseLockManager
 from factory.repo_identity import resolve_repo_identity
 from factory.states import State
@@ -349,6 +354,261 @@ def _child_hold_merge_lock(queue_dir_str: str, repo_id: str, run_id: str, base_b
     with mgr.acquire_merge_lock(repo_id, run_id=run_id, repo_name="demo", base_branch=base_branch):
         ready_q.put(run_id)
         release_ev.wait(timeout=10.0)
+
+
+class TestOperationStages(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.origin, repo, csr = _create_git_env(self.tmp)
+        self.store, intake, _ = _seed_run(repo, "commands")
+        intake.ui_touched = True
+        self.store.save_intake(intake)
+        self.cfg = _make_repo_cfg(repo, csr, queue_cfg=QueueConfig(concurrency_group="heavy-web"))
+        shots = self.tmp / "shots"
+        shots.mkdir()
+        self.shot = shots / "screen.png"
+        self.cfg.ui_evidence = UIEvidenceConfig(output_dir=str(shots))
+        self.cfg.commands["ui_evidence"] = ["sh", "-c", 'echo capture >> "$1"', "capture", str(self.shot)]
+        self.mgr = PhaseLockManager(self.tmp / "queue")
+        self.scm = _GitBackedSCM(self.origin, self.tmp)
+        self.handler = _make_standard_handler("feature.txt", "feature")
+        self.runner = _StubRunner(self._handle)
+
+    def _handle(self, spec, path, agent_id):
+        if spec.labels["factory_stage"] == "verifying_visual":
+            return {"status": "passed", "summary": "visual ok"}
+        return self.handler(spec, path, agent_id)
+
+    def _engine(self, sleep_fn=time.sleep):
+        return FactoryEngine(
+            self.store, self.cfg, self.runner, self.scm,
+            sleep_fn=sleep_fn, phase_locks=self.mgr, queue_dir=self.mgr.queue_dir,
+        )
+
+    def _visual_path(self):
+        prompt = self.runner.launches[-1][1].prompt
+        return Path(prompt.split("待检查截图路径：\n- ")[1].splitlines()[0])
+
+    def test_shared_output_excludes_untouched_peer_screenshots(self):
+        peer = self.shot.with_name("peer.png")
+        peer.write_text("peer")
+        self.shot.write_text("old")
+        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"; echo new > "$1.new.png"'
+        uploaded = []
+
+        def upload(files, **kwargs):
+            uploaded.extend((p.name, p.read_text()) for p in files)
+            return "gist", []
+
+        with mock.patch.object(self.scm, "upload_evidence", upload):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertCountEqual(uploaded, [("screen.png", "ours\n"), ("screen.png.new.png", "new\n")])
+        self.assertEqual(peer.read_text(), "peer")
+
+    def test_shared_output_without_fresh_screenshots_fails_verification(self):
+        self.shot.write_text("peer")
+        self.cfg.commands["ui_evidence"] = ["true"]
+        self.cfg.budgets.max_dev_fix_rounds = 0
+        final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.ESCALATED)
+        self.assertIn("PNG", final.escalation.reason)
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 0)
+
+    def test_shared_output_overwritten_immediately_after_unlock(self):
+        uploaded = []
+        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"'
+
+        @contextmanager
+        def overwrite_after_unlock(*args):
+            with engine_concurrency.hold_operation(*args) as fds:
+                yield fds
+            if args[-1] == "ui_evidence":
+                self.shot.write_text("peer")
+
+        def upload(files, **kwargs):
+            uploaded.append((files[0], files[0].read_text()))
+            if len(uploaded) == 1:
+                _push_commit_to_origin_main(self.origin, self.tmp, "peer", "peer", "feat: peer")
+            return "gist", []
+
+        with (
+            mock.patch("factory.engine_helpers.hold_operation", overwrite_after_unlock),
+            mock.patch.object(self.scm, "upload_evidence", upload),
+        ):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual([data for _, data in uploaded], ["ours\n", "ours\n"])
+        self.assertNotEqual(uploaded[0][0], uploaded[1][0])
+
+    def test_missing_visual_file_prevents_reusing_agent(self):
+        wait = self.runner.wait
+
+        def interrupt(agent_id, timeout_sec):
+            if self.runner.launches[-1][1].labels["factory_stage"] == "verifying_visual":
+                raise KeyboardInterrupt
+            return wait(agent_id, timeout_sec)
+
+        with mock.patch.object(self.runner, "wait", interrupt), self.assertRaises(KeyboardInterrupt):
+            self._engine().run_until_pause()
+        self._visual_path().unlink()
+        final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 2)
+
+    def test_pr_opening_requires_visual_files(self):
+        from factory.engine_stages import handle_pr_opening
+
+        def remove_evidence(ctx, state):
+            self._visual_path().unlink()
+            return handle_pr_opening(ctx, state)
+
+        with mock.patch("factory.engine.handle_pr_opening", remove_evidence):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.ESCALATED)
+        self.assertEqual(final.escalation.code, "UI_EVIDENCE_MISSING")
+
+    def test_command_boundaries(self):
+        self.cfg.workspace_setup = [["true"], ["true"]]
+        self.cfg.commands.update(wiki_index_check=["true"], pr_docs_check=["true"])
+        groups_seen, verify_slots, missing_claims, held_during_light_steps = [], [], [], []
+        pushed = []
+        rebase_states = []
+        original_rebase = git_ops.rebase_onto_base
+
+        def rebase(*args):
+            rebase_states.append(self.store.load_state().state)
+            return original_rebase(*args)
+
+        def observe_light(name):
+            if probe_operation_locks(self.mgr) or self.mgr.probe_verify_slots(2):
+                held_during_light_steps.append(name)
+
+        def observe_command(cmd, cwd, log, **kw):
+            def snapshot():
+                return [m["operation"] for m in probe_operation_locks(self.mgr)], len(self.mgr.probe_verify_slots(2))
+
+            if "wiki_index_check" in log.name or "pr_docs_check" in log.name:
+                observe_light(log.name)
+            else:
+                groups, slots = snapshot()
+                groups_seen.extend(groups)
+                verify_slots.append(slots)
+                if len(groups) != 1 or len(kw.get("guard_fds", ())) != 1 + slots:
+                    missing_claims.append(log.name)
+                self.assertFalse(self.mgr.probe_all_merge_locks())
+            result = run_logged_command(cmd, cwd, log, **kw)
+            if "wiki_index_check" in log.name or "pr_docs_check" in log.name:
+                observe_light(log.name)
+            elif snapshot() != (groups, slots):
+                missing_claims.append(log.name)
+            return result
+
+        def handle(spec, path, agent_id):
+            stage = spec.labels["factory_stage"]
+            observe_light(stage)
+            if stage == "reviewing" and not pushed:
+                pushed.append(_push_commit_to_origin_main(self.origin, self.tmp, "peer", "peer", "feat: peer"))
+            return self._handle(spec, path, agent_id)
+
+        def light_step(fn):
+            def wrapped(*args, **kwargs):
+                observe_light(fn.__name__)
+                return fn(*args, **kwargs)
+            return wrapped
+
+        self.runner.handler = handle
+        with (
+            mock.patch.object(git_ops, "rebase_onto_base", rebase),
+            mock.patch("factory.git_ops.run_logged_command", observe_command),
+            mock.patch("factory.engine_helpers.run_logged_command", observe_command),
+            mock.patch.object(self.scm, "upload_evidence", light_step(self.scm.upload_evidence)),
+            mock.patch.object(self.scm, "get_ci_status", light_step(self.scm.get_ci_status)),
+            mock.patch.object(git_ops, "commit_changes", light_step(git_ops.commit_changes)),
+            mock.patch.object(git_ops, "push_branch", light_step(git_ops.push_branch)),
+            mock.patch.object(git_ops, "working_tree_fingerprint", light_step(git_ops.working_tree_fingerprint)),
+        ):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual(final.budgets.rebase_rounds, 1)
+        self.assertEqual(groups_seen, ["workspace_setup", "workspace_setup", "verify", "ui_evidence", "verify", "ui_evidence"])
+        self.assertEqual(verify_slots, [0, 0, 1, 0, 1, 0])
+        self.assertEqual(held_during_light_steps, [])
+        self.assertEqual(missing_claims, [])
+        self.assertEqual(rebase_states, [State.VERIFYING, State.MERGING])
+
+    def test_verify_after_wait_and_visual_reconnect(self):
+        events, inspected = [], []
+        self.cfg.commands["verify"] = ["test", "-e", "peer"]
+        orig_rebase, orig_wait, orig_inspect = git_ops.rebase_onto_base, self.runner.wait, self.runner.inspect
+
+        def advance(_):
+            self.assertEqual(self.store.load_state().phase_wait.kind, "WAITING_GROUP_LOCK")
+            self.assertFalse(self.mgr.probe_verify_slots(2))
+            _push_commit_to_origin_main(self.origin, self.tmp, "peer", "peer", "feat: peer")
+            events.append("advance")
+            blocker.close()
+
+        def rebase(*args):
+            if probe_operation_locks(self.mgr)[0]["run_id"] == "commands" and self.mgr.probe_verify_slots(2):
+                events.append("both_claimed")
+            events.append("rebase")
+            return orig_rebase(*args)
+
+        def command(cmd, *args, **kw):
+            if cmd == self.cfg.commands["verify"]:
+                events.append("verify")
+            return run_logged_command(cmd, *args, **kw)
+
+        def interrupt_visual(agent_id, timeout_sec):
+            if self.runner.launches[-1][1].labels["factory_stage"] == "verifying_visual":
+                raise KeyboardInterrupt
+            return orig_wait(agent_id, timeout_sec)
+
+        def inspect(agent_id):
+            inspected.append(agent_id)
+            return orig_inspect(agent_id)
+
+        with ExitStack() as blocker:
+            blocker.enter_context(acquire_operation(
+                self.mgr, group="heavy-web", operation="workspace_setup", run_id="peer",
+                repo_name="peer", repo_identity="peer", max_slots=2,
+                on_wait=lambda *_: self.fail("unexpected contention"), sleep_fn=time.sleep,
+            ))
+            with (
+                mock.patch.object(git_ops, "rebase_onto_base", rebase),
+                mock.patch("factory.engine_helpers.run_logged_command", command),
+                mock.patch.object(self.runner, "wait", interrupt_visual),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                self._engine(advance).run_until_pause()
+        self.assertEqual(events, ["advance", "both_claimed", "rebase", "verify"])
+        active = self.store.load_state().active_agent
+        self.assertIsNotNone(active)
+        self.assertEqual(self.shot.read_text(), "capture\n")
+        with mock.patch.object(self.runner, "inspect", inspect):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual(self.shot.read_text(), "capture\n")
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 1)
+        self.assertEqual(inspected, [active.agent_id])
+
+    def test_no_verify_or_ui_skips_claims_but_syncs_base(self):
+        self.cfg.commands.clear()
+        active_during_rebase = []
+        original = git_ops.rebase_onto_base
+
+        def rebase(*args):
+            active_during_rebase.append((self.mgr.probe_verify_slots(2), probe_operation_locks(self.mgr)))
+            return original(*args)
+
+        with mock.patch.object(git_ops, "rebase_onto_base", rebase):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertEqual(active_during_rebase, [([], [])])
+        self.assertFalse(self.shot.exists())
 
 
 class TestPhaseConcurrencyE2E(unittest.TestCase):
@@ -884,6 +1144,129 @@ class TestPhaseConcurrencyE2E(unittest.TestCase):
             self.assertEqual(next_r.state, State.CI_WAITING)
             self.assertEqual(next_r.concurrency_metrics.baseline_rereview_count, 0)
 
+    def test_phase_wait_switch_and_recovery(self) -> None:
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        from factory.operation_locks import acquire_operation
+
+        with tempfile.TemporaryDirectory() as td, ExitStack() as blockers:
+            repo = Path(td)
+            store, _, state = _seed_run(repo, "waiting", state_val=State.VERIFYING)
+            before = state.budgets.to_dict()
+            mgr = PhaseLockManager(repo / "queue")
+            queue = QueueConfig(concurrency_group="heavy-web", max_concurrent_verifications=1)
+            now = 0
+            waits = []
+
+            def block(run_id):
+                blockers.enter_context(acquire_operation(
+                    mgr, group="heavy-web", operation="workspace_setup", run_id=run_id,
+                    repo_name="other", repo_identity="other", max_slots=1,
+                    on_wait=lambda *_: self.fail("unexpected contention"), sleep_fn=time.sleep,
+                ))
+
+            def advance(_):
+                nonlocal now
+                waits.append(store.load_state().phase_wait)
+                blockers.close()
+                if now == 0:
+                    block("B")
+                    now = 1
+                elif now == 1:
+                    blockers.enter_context(mgr.acquire_verify_slot(
+                        1, run_id="C", repo_name="other", repo_identity="other",
+                    ))
+                    now = 2
+                elif now == 2:
+                    now = 5
+                else:
+                    self.fail("unexpected extra wait")
+
+            ctx = SimpleNamespace(
+                phase_locks=mgr, repo_cfg=RepoConfig("demo", td, queue=queue),
+                clock_fn=lambda: now, sleep_fn=advance, save_state=store.save_state,
+            )
+            block("A")
+            with (
+                mock.patch.object(engine_concurrency, "_utc_now_iso", side_effect=lambda: str(now)),
+                engine_concurrency.hold_operation(ctx, repo, state, "verify") as fds,
+            ):
+                self.assertEqual(len(fds), 2)
+                self.assertIsNone(store.load_state().phase_wait)
+            first, pw, slot = waits
+            self.assertEqual(first.holders, ["A"])
+            self.assertEqual((pw.kind, pw.group, pw.operation, pw.holders),
+                             ("WAITING_GROUP_LOCK", "heavy-web", "verify", ["B"]))
+            self.assertEqual((first.started_at, pw.started_at, slot.started_at), ("0", "0", "2"))
+            self.assertEqual((pw.resource_key, slot.resource_key), ("heavy-web", "verify_slot"))
+            self.assertEqual((slot.kind, slot.holders), ("WAITING_VERIFY_SLOT", ["C"]))
+            saved = store.load_state()
+            m = saved.concurrency_metrics
+            self.assertEqual((m.group_lock_wait_sec, m.verify_slot_wait_sec, m.queued_wait_sec), (2, 3, 0))
+            self.assertEqual(saved.state, State.VERIFYING)
+            self.assertEqual(saved.budgets.to_dict(), before)
+            self.assertIsNone(state.phase_wait)
+
+            def interrupt(_):
+                nonlocal now
+                now += 4
+                raise KeyboardInterrupt
+
+            block("A")
+            ctx.sleep_fn = interrupt
+            with self.assertRaises(KeyboardInterrupt), engine_concurrency.hold_operation(ctx, repo, state, "ui_evidence"):
+                self.fail("blocked")
+            self.assertIsNone(store.load_state().phase_wait)
+            self.assertEqual(store.load_state().concurrency_metrics.group_lock_wait_sec, 6)
+            writes = []
+
+            def fail_on_holder_change(st):
+                nonlocal now
+                writes.append(st.phase_wait.holders if st.phase_wait else None)
+                if st.phase_wait and st.phase_wait.holders == ["B"]:
+                    now += 1
+                    raise OSError("save interrupted")
+                store.save_state(st)
+
+            def repeat_then_replace(_):
+                nonlocal now
+                now += 1
+                if now == 11:
+                    blockers.close()
+                    block("B")
+                elif now > 11:
+                    self.fail("missing holder change")
+
+            ctx.save_state = fail_on_holder_change
+            ctx.sleep_fn = repeat_then_replace
+            with self.assertRaises(OSError), engine_concurrency.hold_operation(ctx, repo, state, "verify"):
+                self.fail("blocked")
+            self.assertEqual(writes, [["A"], ["B"], None])
+            self.assertIsNone(store.load_state().phase_wait)
+            self.assertEqual(store.load_state().concurrency_metrics.group_lock_wait_sec, 9)
+            ctx.phase_locks = None
+            with self.assertRaises(ValueError), engine_concurrency.hold_operation(ctx, repo, state, "verify"):
+                self.fail("unprotected")
+
+    def test_resume_settles_legacy_slot_before_first_step(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            store, _, state = _seed_run(repo, "resume", state_val=State.VERIFYING)
+            state.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT", "2026-12-29T10:00:00Z")
+            store.save_state(state)
+            eng = FactoryEngine(store, RepoConfig("demo", td), _StubRunner(lambda *_: {}),
+                                _GitBackedSCM(repo, repo), queue_dir=repo / "queue")
+            with (
+                mock.patch("factory.engine._utc_now_iso", return_value="2026-12-29T10:00:05Z"),
+                mock.patch.object(eng, "_step", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                eng.run_until_pause()
+            saved = store.load_state()
+            self.assertIsNone(saved.phase_wait)
+            self.assertEqual(saved.concurrency_metrics.verify_slot_wait_sec, 5)
+
     def test_abort_while_waiting_for_verify_slot_or_merge_lock_releases_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-pce-abort-") as td:
             tmp = Path(td)
@@ -930,12 +1313,15 @@ class TestPhaseConcurrencyE2E(unittest.TestCase):
 
             # Also verify FactoryEngine.abort clears phase_wait and transitions to ABORTED
             st_abort = store.load_state()
-            st_abort.phase_wait = None
+            st_abort.phase_wait = PhaseWaitState("WAITING_GROUP_LOCK", "2026-12-29T10:00:00Z")
+            store.save_state(st_abort)
             eng = FactoryEngine(
                 store, repo_cfg, _StubRunner(lambda *_: {}), _GitBackedSCM(origin_bare, tmp),
                 queue_dir=queue_dir, phase_locks=phase_locks,
             )
-            aborted = eng.abort("user requested abort")
+            with mock.patch("factory.engine._utc_now_iso", return_value="2026-12-29T10:00:03Z"):
+                aborted = eng.abort("user requested abort")
+            self.assertEqual(aborted.concurrency_metrics.group_lock_wait_sec, 3)
             self.assertEqual(aborted.state, State.ABORTED)
             self.assertIsNone(aborted.phase_wait)
             self.assertEqual(phase_locks.probe_verify_slots(1), [])

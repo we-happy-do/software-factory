@@ -24,6 +24,7 @@ _WILDCARD_CHARS = frozenset({"*", "?", "["})
 _GLOBAL_ONLY_NEW_QUEUE_KEYS: tuple[str, ...] = (
     "max_concurrent_verifications",
     "pre_verify_merge_wait_sec",
+    "group_policies",
 )
 _POSITIVE_INT_QUEUE_KEYS: tuple[str, ...] = (
     "max_concurrent_runs",
@@ -294,6 +295,19 @@ def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]
             raise ConfigError(
                 f"Invalid queue.state_dir for {label!r}: expected string or null, got {type(val).__name__}"
             )
+    if "group_policies" in raw_queue:
+        policies = raw_queue["group_policies"]
+        if not isinstance(policies, Mapping):
+            raise ConfigError(f"Invalid queue.group_policies for {label!r}: expected a JSON object")
+        for group, scope in policies.items():
+            if not isinstance(group, str) or not group or group != group.strip():
+                raise ConfigError(
+                    f"Invalid queue.group_policies for {label!r}: expected a non-empty group name without surrounding whitespace"
+                )
+            if not isinstance(scope, str) or scope not in ("run", "operation"):
+                raise ConfigError(
+                    f"Invalid queue.group_policies for {label!r}: expected 'run' or 'operation' for group {group!r}"
+                )
     return raw_queue
 
 
@@ -433,6 +447,7 @@ def _build_repo_config(
     cfg.queue.max_concurrent_runs = defaults_queue.max_concurrent_runs
     cfg.queue.max_concurrent_verifications = defaults_queue.max_concurrent_verifications
     cfg.queue.pre_verify_merge_wait_sec = defaults_queue.pre_verify_merge_wait_sec
+    cfg.queue.group_policies = defaults_queue.group_policies.copy()
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
 

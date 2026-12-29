@@ -190,9 +190,12 @@ class UIEvidenceConfig(SerializableModel):
     upload_strategy: str = "gist_git"
 
 
+_DEFAULT_GROUP_POLICIES = {"heavy-web": "operation"}
+
+
 @dataclass
 class QueueConfig(SerializableModel):
-    max_concurrent_runs: int = 4
+    max_concurrent_runs: int = 6
     max_concurrent_runs_per_repo: int = 2
     max_concurrent_verifications: int = 2
     pre_verify_merge_wait_sec: int = 60
@@ -200,6 +203,19 @@ class QueueConfig(SerializableModel):
     concurrency_group: str | None = None
     auto_pull_on_merge: bool = True
     state_dir: str | None = None
+    group_policies: dict[str, str] = field(default_factory=_DEFAULT_GROUP_POLICIES.copy)
+
+
+def group_scope(
+    group: str | None, policies: Mapping[str, str] | None = None
+) -> str | None:
+    """Resolve a normalized group name against configured and built-in policies."""
+    name = group.strip() if group else ""
+    if not name:
+        return None
+    if policies is not None and name in policies:
+        return policies[name]
+    return _DEFAULT_GROUP_POLICIES.get(name, "run")
 
 
 @dataclass
@@ -290,6 +306,7 @@ class RunState(SerializableModel):
     last_verified_tree_sha: str | None = None
     last_stage_tree_fp: str | None = None
     ui_evidence_gist_id: str | None = None
+    ui_snapshot: dict[str, str] = field(default_factory=dict)
     last_review_head_sha: str | None = None
     last_review_blocking_fps: list[str] = field(default_factory=list)
     last_review_merge_allowed: bool = False

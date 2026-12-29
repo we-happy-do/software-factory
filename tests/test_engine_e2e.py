@@ -869,8 +869,6 @@ class TestFactoryEngineE2E(unittest.TestCase):
             _git(target_repo, "push", "-u", "origin", "factory/idem-branch")
             head = current_head_sha(target_repo)
             tree = current_head_tree(target_repo)
-            # Capture PNGs in output_dir & write verify stamp
-            subprocess.run(["python3", "scripts/ui_evidence.py"], cwd=target_repo, check=True, capture_output=True)
             raw_stamp = Path(_git(target_repo, "rev-parse", "--git-path", "verify-pass-tree"))
             stamp = raw_stamp if raw_stamp.is_absolute() else (target_repo / raw_stamp)
             stamp.write_text(tree + "\n", encoding="utf-8")
@@ -890,7 +888,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
             # First upload fails AFTER creating gist_id -> must persist ui_evidence_gist_id before escalating
             scm.upload_error_once = EvidenceUploadError("git push to gist failed", gist_id="persisted-gist-77")
 
-            state.state = State.PR_OPENING
+            state.state = State.VERIFYING
+            state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
             state.worktree_path = str(target_repo)
             state.branch = "factory/idem-branch"
             state.created_worktree_by_factory = False
@@ -902,6 +901,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
                 del aid
+                if spec.labels["factory_stage"] == "verifying_visual":
+                    return {"status": "passed"}
                 if spec.labels["factory_stage"] == "reviewing":
                     csr_dir = res_p.parent / "csr-r1"
                     _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)

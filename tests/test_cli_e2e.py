@@ -1698,6 +1698,15 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(st_out["phase_wait"]["holders"], ["run-peer-1", "run-peer-2"])
             metrics = st_out["concurrency_metrics"]
             self.assertEqual(metrics["queued_wait_sec"], 1.234)
+            st.phase_wait = PhaseWaitState("WAITING_GROUP_LOCK", group="heavy-web", operation="verify")
+            st.concurrency_metrics.group_lock_wait_sec = 2.12345
+            store.save_state(st)
+            rc, status, stdout = _invoke_cli(["status", "--run", str(run_dir)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(status["phase_wait"]["kind"], "WAITING_GROUP_LOCK")
+            self.assertEqual(status["phase_wait"]["group"], "heavy-web")
+            self.assertEqual(status["concurrency_metrics"]["group_lock_wait_sec"], 2.123)
+            self.assertLessEqual(len(stdout.splitlines()), 30)
             self.assertEqual(metrics["auto_rebase_count"], 1)
             self.assertEqual(metrics["baseline_reverify_count"], 1)
             self.assertNotIn("counted_event_keys", metrics)

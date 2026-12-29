@@ -496,6 +496,26 @@ class TestPhaseLocks(unittest.TestCase):
         self.assertEqual(mgr.probe_all_merge_locks(), [])
         self.assertIsNone(mgr.probe_merge_lock(repo_a))
 
+    def test_busy_selector_notifies_before_sleep(self) -> None:
+        from factory.phase_locks import PhaseLockManager
+
+        mgr = PhaseLockManager(self.queue_dir)
+        mgr.lock_dir.mkdir(parents=True)
+        waits = []
+        with (mgr.lock_dir / "verify-select.lock").open("w") as selector:
+            fcntl.flock(selector, fcntl.LOCK_EX)
+
+            def release(dt: float) -> None:
+                self.assertEqual(waits, [[]])
+                self.assertEqual(dt, 0.25)
+                fcntl.flock(selector, fcntl.LOCK_UN)
+
+            with mgr.acquire_verify_slot(
+                1, run_id="a", repo_name="a", repo_identity="/a",
+                on_wait_start=waits.append, sleep_fn=release,
+            ) as claim:
+                self.assertEqual(claim.slot, 0)
+
     def test_validation_guards(self) -> None:
         from factory.phase_locks import PhaseLockManager
 

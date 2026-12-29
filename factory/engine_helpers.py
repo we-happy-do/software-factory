@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +20,7 @@ from urllib.parse import urlsplit
 from factory import git_ops, machine
 from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
 from factory.engine_concurrency import (
-    hold_verify_slot,
+    hold_operation,
     record_auto_rebase,
     record_baseline_reverify,
     record_conflict_escalation,
@@ -102,11 +105,21 @@ def ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> boo
     return any(matches_glob(p, g) for p in changed for g in cfg.ui_evidence.path_globs)
 
 
-def collect_pngs(wt: Path, cfg: RepoConfig) -> list[Path]:
-    if cfg.ui_evidence is None:
+def snapshot_pngs(ctx: StageContext, state: RunState) -> list[Path]:
+    """Accept only the complete set of files saved with this run's visual check."""
+    root = ctx.store.results_dir.resolve()
+    files = []
+    try:
+        for name, digest in state.ui_snapshot.items():
+            path = root / name
+            if path.resolve() != path or not path.is_relative_to(root) or path.suffix != ".png":
+                return []
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                return []
+            files.append(path)
+    except OSError:
         return []
-    out_dir = wt / cfg.ui_evidence.output_dir
-    return sorted(p for p in out_dir.rglob("*.png") if p.is_file()) if out_dir.is_dir() else []
+    return files
 
 
 def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> str | None:
@@ -119,7 +132,9 @@ def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> 
     return "Redline violation: " + "; ".join(f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits)
 
 
-def run_cmd(ctx: StageContext, wt: Path, key: str, log_name: str) -> tuple[bool, str, str | None]:
+def run_cmd(
+    ctx: StageContext, wt: Path, key: str, log_name: str, *, guard_fds: tuple[int, ...] = (),
+) -> tuple[bool, str, str | None]:
     cmd = ctx.repo_cfg.commands.get(key)
     if not cmd:
         return True, "", None
@@ -129,11 +144,56 @@ def run_cmd(ctx: StageContext, wt: Path, key: str, log_name: str) -> tuple[bool,
     except (ConfigError, FileNotFoundError) as exc:
         return False, f"Failed loading env template before {key}: {exc}", None
     res = run_logged_command(
-        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec
+        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
+        timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec, guard_fds=guard_fds,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
         False, f"{key} failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
     )
+
+
+def _png_versions(source: Path) -> dict[Path, tuple[int, ...]]:
+    versions = {}
+    for path in source.rglob("*.png"):
+        if path.is_symlink():
+            raise OSError(f"Invalid screenshot symlink: {path}")
+        if path.is_file():
+            stat = path.stat()
+            versions[path] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return versions
+
+
+def capture_ui(ctx: StageContext, wt: Path, state: RunState, log_name: str) -> tuple[bool, str, str | None]:
+    state.ui_snapshot = {}
+    cfg = ctx.repo_cfg.ui_evidence
+    if not cfg or not ctx.repo_cfg.commands.get("ui_evidence"):
+        return True, "", None
+    with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+        source = wt / cfg.output_dir
+        root = ctx.store.results_dir
+        manifest = {}
+        log = None
+        try:
+            before = _png_versions(source)
+            ok, err, log = run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
+            if not ok:
+                return ok, err, log
+            shots = sorted(p for p, version in _png_versions(source).items() if before.get(p) != version)
+            if not shots:
+                return False, "ui_evidence produced no new or rewritten PNG screenshots", log
+            snapshot = Path(tempfile.mkdtemp(prefix=Path(log_name).stem + "-", dir=root))
+            for shot in shots:
+                if shot.is_symlink():
+                    return False, f"Invalid screenshot symlink: {shot}", log
+                target = snapshot / shot.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                data = shot.read_bytes()
+                target.write_bytes(data)
+                manifest[str(target.relative_to(root))] = hashlib.sha256(data).hexdigest()
+        except OSError as exc:
+            return False, f"Failed to snapshot UI evidence: {exc}", log
+        state.ui_snapshot = manifest
+        return True, "", log
 
 
 def run_gates_and_redlines(
@@ -260,7 +320,8 @@ def commit_and_verify(
                 return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
         if not published:
             run_pre_verify_merge_wait(ctx, wt, base, state)
-    with hold_verify_slot(ctx, wt, state):
+    guard = hold_operation(ctx, wt, state, "verify") if ctx.repo_cfg.commands.get("verify") else nullcontext(())
+    with guard as fds:
         if rebase_before_verify:
             if published:
                 ctx.store.write_log(
@@ -290,7 +351,7 @@ def commit_and_verify(
                     return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
         elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
             record_baseline_reverify(state, head_sha=git_ops.current_head_sha(wt))
-        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name)
+        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name, guard_fds=fds)
         return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 
