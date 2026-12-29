@@ -17,6 +17,12 @@ from factory.csr_bridge import (
     evaluate_csr_review,
     parse_csr_resolve_result,
 )
+from factory.engine_concurrency import (
+    record_baseline_rereview,
+    record_conflict_escalation,
+    record_queued_wait,
+    resolve_engine_phase_locks,
+)
 from factory.engine_helpers import check_pr_before_review
 from factory.engine_stages import (
     StageContext,
@@ -49,6 +55,7 @@ from factory.models import (
     RunState,
     StageResult,
 )
+from factory.phase_locks import PhaseLockManager
 from factory.queue_scheduler import activate_queued_resume
 from factory.reporting import (
     finalize_run_reports_and_notify,
@@ -85,15 +92,14 @@ class FactoryEngine:
         sync_skills_script: Path | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         heartbeat_wait_fn: Callable[[threading.Event, float], bool] | None = None,
+        queue_dir: Path | None = None,
+        phase_locks: PhaseLockManager | None = None,
     ) -> None:
-        self.store = store
-        self.repo_cfg = repo_cfg
-        self.runner = runner
-        self.scm = scm
-        self.sleep_fn = sleep_fn
-        self.sync_skills_script = sync_skills_script
-        self.clock_fn = clock_fn
-        self.heartbeat_wait_fn = heartbeat_wait_fn
+        self.store, self.repo_cfg, self.runner, self.scm = store, repo_cfg, runner, scm
+        self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
+        self.clock_fn, self.heartbeat_wait_fn = clock_fn, heartbeat_wait_fn
+        self.queue_dir = queue_dir
+        self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
 
     def _wait_for_stage_agent(
         self,
@@ -107,18 +113,9 @@ class FactoryEngine:
         round_num: int,
     ) -> AgentStatus:
         return wait_for_agent_with_heartbeat(
-            agent_id=agent_id,
-            timeout_sec=timeout_sec,
-            store=self.store,
-            repo_cfg=self.repo_cfg,
-            intake=intake,
-            state=state,
-            runner=self.runner,
-            stage=stage,
-            substep=substep,
-            round_num=round_num,
-            clock_fn=self.clock_fn,
-            wait_fn=self.heartbeat_wait_fn,
+            agent_id=agent_id, timeout_sec=timeout_sec, store=self.store, repo_cfg=self.repo_cfg,
+            intake=intake, state=state, runner=self.runner, stage=stage, substep=substep,
+            round_num=round_num, clock_fn=self.clock_fn, wait_fn=self.heartbeat_wait_fn,
         )
 
     def _save_state(self, state: RunState) -> None:
@@ -157,6 +154,7 @@ class FactoryEngine:
         extra_prompt_note: str | None = None,
         validator: Callable[[dict[str, Any], Path], Any] | None = None,
         validation_error_code: str = "INVALID_STAGE_OUTPUT",
+        on_launch: Callable[[], None] | None = None,
     ) -> tuple[Any, Path] | RunState:
         """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
         stage_key = stage_config_key(stage, substep)
@@ -164,6 +162,12 @@ class FactoryEngine:
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
         result_path = self.store.results_dir / f"{stem}.json"
         provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
+
+        def _wait(aid: str) -> AgentStatus:
+            return self._wait_for_stage_agent(
+                agent_id=aid, timeout_sec=timeout_sec, intake=intake, state=state,
+                stage=stage, substep=substep, round_num=round_num,
+            )
 
         active = state.active_agent
         reusing = (
@@ -177,19 +181,7 @@ class FactoryEngine:
             effective_result_path = Path(active.result_path) if active.result_path else result_path
             try:
                 inspected = self.runner.inspect(agent_id)
-                wait_status = (
-                    self._wait_for_stage_agent(
-                        agent_id=agent_id,
-                        timeout_sec=timeout_sec,
-                        intake=intake,
-                        state=state,
-                        stage=stage,
-                        substep=substep,
-                        round_num=round_num,
-                    )
-                    if inspected.status.strip().lower() in _RUNNING_AGENT_STATUSES
-                    else inspected
-                )
+                wait_status = _wait(agent_id) if inspected.status.strip().lower() in _RUNNING_AGENT_STATUSES else inspected
             except RunnerError as exc:
                 with contextlib.suppress(RunnerError):
                     self.runner.stop(agent_id)
@@ -214,10 +206,7 @@ class FactoryEngine:
                 cwd=str(state.worktree_path or self.repo_cfg.root),
                 prompt=brief_text,
                 title=f"[factory:{self.repo_cfg.name}] {stage_label} r{round_num}",
-                provider=provider,
-                model=model,
-                thinking=thinking,
-                mode=mode,
+                provider=provider, model=model, thinking=thinking, mode=mode,
                 labels={"factory_run": intake.run_id, "factory_stage": stage_key, "factory_round": str(round_num)},
                 timeout_sec=timeout_sec,
             )
@@ -230,17 +219,11 @@ class FactoryEngine:
                 agent_id=agent_id, state=stage, substep=substep, round_num=round_num,
                 provider=provider, result_path=str(effective_result_path), launched_at=_utc_now_iso(),
             )
+            if on_launch is not None:
+                on_launch()
             self._save_state(state)
             try:
-                wait_status = self._wait_for_stage_agent(
-                    agent_id=agent_id,
-                    timeout_sec=timeout_sec,
-                    intake=intake,
-                    state=state,
-                    stage=stage,
-                    substep=substep,
-                    round_num=round_num,
-                )
+                wait_status = _wait(agent_id)
             except RunnerError as exc:
                 with contextlib.suppress(RunnerError):
                     self.runner.stop(agent_id)
@@ -330,6 +313,8 @@ class FactoryEngine:
         if not reusing_active and state.pr_number is not None:
             guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
+                if guard_esc.escalation and guard_esc.escalation.code == "MERGE_CONFLICT":
+                    record_conflict_escalation(guard_esc, key=f"pre_review:{state.pr_number}:{state.head_sha or ''}")
                 return guard_esc
 
         def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path]:
@@ -350,10 +335,16 @@ class FactoryEngine:
             )
             return outcome, final_p
 
+        rereview_cb = (
+            (lambda: record_baseline_rereview(state, head_sha=state.head_sha or current_head_sha(wt)))
+            if state.concurrency_metrics.awaiting_baseline_rereview
+            else None
+        )
         res = self._dispatch_stage_agent(
             intake, state, State.REVIEWING, None, round_num,
             human_decision=state.pending_human_decision,
             validator=_validate_review, validation_error_code="CSR_VERIFICATION_FAILED",
+            on_launch=rereview_cb,
         )
         if isinstance(res, RunState):
             return res
@@ -393,6 +384,7 @@ class FactoryEngine:
     def _step(self, ctx: StageContext, state: RunState) -> RunState:
         st = state.state
         if st == State.QUEUED:
+            record_queued_wait(state, now_iso=_utc_now_iso())
             return (
                 activate_queued_resume(state)
                 if state.resume_target_state is not None
@@ -440,7 +432,7 @@ class FactoryEngine:
                 store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
                 sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
                 dispatch_agent=lambda st, stage, sub, r, **kw: self._dispatch_stage_agent(intake, st, stage, sub, r, **kw),
-                save_state=self._save_state,
+                save_state=self._save_state, phase_locks=self.phase_locks,
             )
             while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                 prev_state = state.state
@@ -488,6 +480,7 @@ class FactoryEngine:
                 except RunnerError as exc:
                     self.store.write_log("abort.log", f"Failed stopping agent: {exc}\n")
             aborted = on_aborted(state, reason=reason)
+            aborted.phase_wait = None
             self._save_state(aborted)
             if aborted.worktree_path and aborted.created_worktree_by_factory:
                 try:

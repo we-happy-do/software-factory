@@ -1094,6 +1094,49 @@ class TestReporting(unittest.TestCase):
                 [],
             )
 
+    def test_render_delivery_and_escalation_reports_include_concurrency_and_rework_metrics(self) -> None:
+        intake = _make_intake()
+        state_m = _make_state(state=State.MERGED)
+        state_m.concurrency_metrics.queued_wait_sec = 12.5
+        state_m.concurrency_metrics.pre_verify_merge_wait_sec = 4.25
+        state_m.concurrency_metrics.pre_verify_merge_waited = True
+        state_m.concurrency_metrics.pre_verify_merge_wait_reason = "holder_released"
+        state_m.concurrency_metrics.verify_slot_wait_sec = 8.0
+        state_m.concurrency_metrics.merge_lock_wait_sec = 3.5
+        state_m.concurrency_metrics.auto_rebase_count = 2
+        state_m.concurrency_metrics.baseline_reverify_count = 1
+        state_m.concurrency_metrics.baseline_rereview_count = 1
+        state_m.concurrency_metrics.conflict_escalation_count = 0
+
+        delivery = render_delivery_report(intake, state_m)
+        self.assertIn("## 并发与返工统计", delivery)
+        self.assertIn("`queued_wait_sec`: 12.5s", delivery)
+        self.assertIn("`pre_verify_merge_wait_sec`: 4.25s", delivery)
+        self.assertIn("holder_released", delivery)
+        self.assertIn("`verify_slot_wait_sec`: 8.0s", delivery)
+        self.assertIn("`merge_lock_wait_sec`: 3.5s", delivery)
+        self.assertIn("`auto_rebase_count`: 2", delivery)
+        self.assertIn("`baseline_reverify_count`: 1", delivery)
+        self.assertIn("`baseline_rereview_count`: 1", delivery)
+        self.assertIn("`conflict_escalation_count`: 0", delivery)
+
+        state_e = _make_state(
+            state=State.ESCALATED,
+            escalation=EscalationInfo(
+                code="MERGE_CONFLICT",
+                reason="Conflict on shared.txt",
+                paused_from_state=State.MERGING,
+            ),
+        )
+        state_e.concurrency_metrics.conflict_escalation_count = 1
+        state_e.concurrency_metrics.merge_lock_wait_sec = 5.0
+        escalation = render_escalation_report(intake, state_e, Path("/tmp/run-esc"))
+        self.assertIn("## 证据与日志路径", escalation)
+        self.assertIn("## 建议恢复操作", escalation)
+        self.assertIn("## 并发与返工统计", escalation)
+        self.assertIn("`conflict_escalation_count`: 1", escalation)
+        self.assertIn("`merge_lock_wait_sec`: 5.0s", escalation)
+
 
 if __name__ == "__main__":
     unittest.main()

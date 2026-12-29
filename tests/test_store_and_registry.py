@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory.cmd_runner import CommandResult, load_safe_env_template, run_logged_command
+from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
 from factory.models import (
     DesignRef,
@@ -1287,7 +1288,10 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(
                 base_defaults_q,
                 QueueConfig(
-                    max_concurrent_runs=2,
+                    max_concurrent_runs=4,
+                    max_concurrent_runs_per_repo=2,
+                    max_concurrent_verifications=2,
+                    pre_verify_merge_wait_sec=60,
                     weight=1,
                     concurrency_group=None,
                     auto_pull_on_merge=True,
@@ -1297,7 +1301,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
             self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
             self.assertIsNone(base_repos["code-swarm-review"].queue.concurrency_group)
-            self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 2)
+            self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 4)
             self.assertEqual(base_repos["traceboard"].queue.weight, 1)
             self.assertTrue(base_repos["traceboard"].queue.auto_pull_on_merge)
 
@@ -1427,6 +1431,258 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     user_config_path=user_cfg_path,
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
+
+    def test_queue_config_phase_aware_defaults_overrides_and_misplaced_global_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tb_repo = tmp_path / "traceboard"
+            ww_repo = tmp_path / "winwin"
+            tb_repo.mkdir()
+            ww_repo.mkdir()
+
+            # 1. Default example config exposes 4 / 2 / 2 / 60 and keeps heavy-web unchanged
+            with mock.patch.dict(os.environ, {"HOME": str(tmp_path)}):
+                defaults_q, base_repos = load_all_repo_configs(
+                    user_config_path=tmp_path / "missing.json",
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(defaults_q.max_concurrent_runs, 4)
+            self.assertEqual(defaults_q.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(defaults_q.max_concurrent_verifications, 2)
+            self.assertEqual(defaults_q.pre_verify_merge_wait_sec, 60)
+            self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
+            self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
+
+            # 2. Legacy user config with explicit max_concurrent_runs=2 preserves 2 and fills new defaults
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"max_concurrent_runs": 2}},
+                        "repos": {
+                            "traceboard": {"root": str(tb_repo)},
+                            "winwin": {"root": str(ww_repo)},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            legacy_defaults_q, legacy_repos = load_all_repo_configs(
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(legacy_defaults_q.max_concurrent_runs, 2)
+            self.assertEqual(legacy_defaults_q.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(legacy_defaults_q.max_concurrent_verifications, 2)
+            self.assertEqual(legacy_defaults_q.pre_verify_merge_wait_sec, 60)
+            self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_runs, 2)
+            self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_verifications, 2)
+            self.assertEqual(legacy_repos["traceboard"].queue.pre_verify_merge_wait_sec, 60)
+
+            # 3. repos.<name>.queue.max_concurrent_runs_per_repo=1 overrides default 2 for that repo only,
+            #    while global max_concurrent_runs on repo config always inherits defaults.queue
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "queue": {
+                                "max_concurrent_runs": 3,
+                                "max_concurrent_verifications": 1,
+                                "pre_verify_merge_wait_sec": 30,
+                            }
+                        },
+                        "repos": {
+                            "traceboard": {
+                                "root": str(tb_repo),
+                                "queue": {
+                                    "max_concurrent_runs_per_repo": 1,
+                                    "max_concurrent_runs": 9,
+                                },
+                            },
+                            "winwin": {"root": str(ww_repo)},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ov_defaults_q, ov_repos = load_all_repo_configs(
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(ov_defaults_q.max_concurrent_runs, 3)
+            self.assertEqual(ov_defaults_q.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(ov_defaults_q.max_concurrent_verifications, 1)
+            self.assertEqual(ov_defaults_q.pre_verify_merge_wait_sec, 30)
+            self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs_per_repo, 1)
+            self.assertEqual(ov_repos["winwin"].queue.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs, 3)
+            self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_verifications, 1)
+            self.assertEqual(ov_repos["traceboard"].queue.pre_verify_merge_wait_sec, 30)
+
+            single_tb = load_repo_config(
+                "traceboard",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(single_tb.queue.max_concurrent_runs, 3)
+            self.assertEqual(single_tb.queue.max_concurrent_runs_per_repo, 1)
+
+            # 4. defaults.queue.pre_verify_merge_wait_sec=0 is accepted (disables wait)
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"pre_verify_merge_wait_sec": 0}},
+                        "repos": {"traceboard": {"root": str(tb_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            zero_wait_q, zero_wait_repos = load_all_repo_configs(
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(zero_wait_q.pre_verify_merge_wait_sec, 0)
+            self.assertEqual(zero_wait_repos["traceboard"].queue.pre_verify_merge_wait_sec, 0)
+
+            # 5. Misplaced max_concurrent_verifications or pre_verify_merge_wait_sec in
+            #    repos.<name>.queue or <repo>/.factory/repo.json raises ConfigError mentioning defaults.queue
+            for misplaced_key, misplaced_val in (
+                ("max_concurrent_verifications", 1),
+                ("pre_verify_merge_wait_sec", 0),
+            ):
+                with self.subTest(source="user_repo_queue", key=misplaced_key):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "repos": {
+                                    "traceboard": {
+                                        "root": str(tb_repo),
+                                        "queue": {misplaced_key: misplaced_val},
+                                    }
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError) as ctx_single:
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    self.assertIn("defaults.queue", str(ctx_single.exception))
+                    with self.assertRaises(ConfigError) as ctx_all:
+                        load_all_repo_configs(
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    self.assertIn("defaults.queue", str(ctx_all.exception))
+
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {"traceboard": {"root": str(tb_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tb_repo / ".factory").mkdir()
+            repo_override_path = tb_repo / ".factory" / "repo.json"
+            for misplaced_key, misplaced_val in (
+                ("max_concurrent_verifications", 2),
+                ("pre_verify_merge_wait_sec", 15),
+            ):
+                with self.subTest(source="repo_override_json", key=misplaced_key):
+                    repo_override_path.write_text(
+                        json.dumps({"queue": {misplaced_key: misplaced_val}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError) as ctx_override:
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    self.assertIn("defaults.queue", str(ctx_override.exception))
+            repo_override_path.unlink()
+
+            # 6. Invalid types/ranges for new fields raise ConfigError
+            for bad_pos in (True, False, 0, -1, "2", 1.5, None):
+                with self.subTest(field="max_concurrent_runs_per_repo", bad=bad_pos):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"queue": {"max_concurrent_runs_per_repo": bad_pos}},
+                                "repos": {"traceboard": {"root": str(tb_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    with self.assertRaises(ConfigError):
+                        load_all_repo_configs(
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+                with self.subTest(field="max_concurrent_verifications", bad=bad_pos):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"queue": {"max_concurrent_verifications": bad_pos}},
+                                "repos": {"traceboard": {"root": str(tb_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    with self.assertRaises(ConfigError):
+                        load_all_repo_configs(
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+            for bad_nonneg in (True, False, -1, "60", 1.5, None):
+                with self.subTest(field="pre_verify_merge_wait_sec", bad=bad_nonneg):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"queue": {"pre_verify_merge_wait_sec": bad_nonneg}},
+                                "repos": {"traceboard": {"root": str(tb_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "traceboard",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+                    with self.assertRaises(ConfigError):
+                        load_all_repo_configs(
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
 
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:
@@ -1837,6 +2093,105 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             )
             self.assertEqual(defaults_q.max_concurrent_runs, 3)
             self.assertEqual(sorted(repos.keys()), ["only-repo"])
+
+    def test_discover_runs_populates_repo_identity_worktree_branch_and_phase_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            queue_dir = tmp_path / "queue"
+            qstore = QueueStore(queue_dir)
+
+            repo_a = tmp_path / "repo-a"
+            _init_git_repo(repo_a)
+            repo_a_link = tmp_path / "repo-a-link"
+            os.symlink(repo_a, repo_a_link)
+
+            wt_a = repo_a / ".worktrees" / "factory-run-main"
+            wt_a.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "-C", str(repo_a), "worktree", "add", "-b", "factory/feat-a", str(wt_a), "main"],
+                check=True,
+                capture_output=True,
+            )
+            wt_a_link = tmp_path / "wt-a-link"
+            os.symlink(wt_a, wt_a_link)
+
+            non_git_repo = tmp_path / "non-git-repo"
+            non_git_repo.mkdir()
+
+            repo_configs = {
+                "repo-a": RepoConfig(
+                    name="repo-a",
+                    root=str(repo_a),
+                    queue=QueueConfig(max_concurrent_runs_per_repo=2),
+                ),
+                "repo-a-alias": RepoConfig(
+                    name="repo-a-alias",
+                    root=str(repo_a_link),
+                    queue=QueueConfig(max_concurrent_runs_per_repo=2),
+                ),
+                "non-git": RepoConfig(
+                    name="non-git",
+                    root=str(non_git_repo),
+                    queue=QueueConfig(max_concurrent_runs_per_repo=2),
+                ),
+            }
+
+            wait_state = PhaseWaitState(
+                kind="verify_slot",
+                started_at="2026-12-29T00:00:00Z",
+                holders=["run-other"],
+                resource_key="verify-slot",
+                reason="waiting for verify slot",
+            )
+            run_main_dir = repo_a / ".factory" / "runs" / "run-main"
+            RunStore(run_main_dir).save_state(
+                RunState(
+                    run_id="run-main",
+                    repo_name="repo-a",
+                    state=State.VERIFYING,
+                    worktree_path=str(wt_a_link),
+                    branch=None,
+                    phase_wait=wait_state,
+                )
+            )
+            run_sym_dir = repo_a_link / ".factory" / "runs" / "run-sym"
+            RunStore(run_sym_dir).save_state(
+                RunState(
+                    run_id="run-sym",
+                    repo_name="repo-a-alias",
+                    state=State.QUEUED,
+                    branch="factory/explicit-b",
+                )
+            )
+            run_nongit_dir = non_git_repo / ".factory" / "runs" / "run-nongit"
+            RunStore(run_nongit_dir).save_state(
+                RunState(
+                    run_id="run-nongit",
+                    repo_name="non-git",
+                    state=State.QUEUED,
+                )
+            )
+
+            snapshots, ambiguous = qstore.discover_runs(repo_configs, default_max_per_repo=2)
+            self.assertEqual(ambiguous, {})
+            by_id = {snap.run_id: snap for snap in snapshots}
+
+            snap_main = by_id["run-main"]
+            snap_sym = by_id["run-sym"]
+            snap_nongit = by_id["run-nongit"]
+
+            self.assertTrue(snap_main.repo_identity_resolved)
+            self.assertTrue(snap_sym.repo_identity_resolved)
+            self.assertTrue(snap_main.repo_identity)
+            self.assertEqual(snap_main.repo_identity, snap_sym.repo_identity)
+            self.assertEqual(snap_main.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(snap_main.worktree_path, str(wt_a.resolve()))
+            self.assertEqual(snap_main.branch, "factory/feat-a")
+            self.assertEqual(snap_main.phase_wait, wait_state)
+            self.assertEqual(snap_sym.branch, "factory/explicit-b")
+
+            self.assertFalse(snap_nongit.repo_identity_resolved)
+            self.assertEqual(snap_nongit.max_concurrent_runs_per_repo, 1)
 
 
 if __name__ == "__main__":

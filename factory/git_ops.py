@@ -15,6 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
+from factory.repo_identity import (
+    check_git_credential_for_host as check_git_credential_for_host,
+)
+from factory.repo_identity import repo_git_admin_lock
 from factory.store import ensure_factory_excluded
 
 _SAFE_ENV_SUFFIXES: tuple[str, ...] = (".example", ".sample")
@@ -197,17 +201,18 @@ def prepare_worktree(
             raise GitError(f"Existing worktree has uncommitted changes: {wt}")
         branch, created_by_factory = cur, False
     else:
-        if _run_git_bytes(resolved_root, ["remote", "get-url", "origin"], check=False).returncode == 0:
-            _run_git_bytes(resolved_root, ["fetch", "origin", base_branch], check=False)
-        start_ref = _resolve_base_ref(resolved_root, base_branch)
-        worktree_path = resolved_root / ".worktrees" / f"factory-{run_id}"
-        worktree_path.parent.mkdir(parents=True, exist_ok=True)
-        if worktree_path.exists():
-            proc = _run_git_bytes(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-            if proc.returncode != 0 or proc.stdout.decode("utf-8", errors="replace").strip() != branch_name:
-                raise GitError(f"Worktree path already exists and is not on {branch_name!r}: {worktree_path}")
-        else:
-            _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch_name, str(worktree_path), start_ref])
+        with repo_git_admin_lock(resolved_root):
+            if _run_git_bytes(resolved_root, ["remote", "get-url", "origin"], check=False).returncode == 0:
+                _run_git_bytes(resolved_root, ["fetch", "origin", base_branch], check=False)
+            start_ref = _resolve_base_ref(resolved_root, base_branch)
+            worktree_path = resolved_root / ".worktrees" / f"factory-{run_id}"
+            worktree_path.parent.mkdir(parents=True, exist_ok=True)
+            if worktree_path.exists():
+                proc = _run_git_bytes(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+                if proc.returncode != 0 or proc.stdout.decode("utf-8", errors="replace").strip() != branch_name:
+                    raise GitError(f"Worktree path already exists and is not on {branch_name!r}: {worktree_path}")
+            else:
+                _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch_name, str(worktree_path), start_ref])
         wt, branch, created_by_factory = worktree_path.resolve(), branch_name, True
 
     ensure_factory_excluded(wt)
@@ -232,12 +237,13 @@ def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory
     resolved_root, resolved_wt = Path(repo_root).expanduser().resolve(), Path(worktree_path).expanduser().resolve()
     if resolved_wt == resolved_root:
         raise GitError("Refusing to remove main repository root as a worktree")
-    if resolved_wt.exists():
-        proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
-        if proc.returncode != 0 and resolved_wt.exists():
-            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-            raise GitError(f"Failed to remove worktree {resolved_wt}: {detail}")
-    _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
+    with repo_git_admin_lock(resolved_root):
+        if resolved_wt.exists():
+            proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
+            if proc.returncode != 0 and resolved_wt.exists():
+                detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+                raise GitError(f"Failed to remove worktree {resolved_wt}: {detail}")
+        _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
 
 
 def delete_merged_branch(repo_root: Path, branch: str) -> None:
@@ -245,36 +251,12 @@ def delete_merged_branch(repo_root: Path, branch: str) -> None:
     root, clean_branch = Path(repo_root).expanduser().resolve(), branch.strip()
     if not clean_branch:
         return
-    with contextlib.suppress(GitError):
-        if _run_git_bytes(root, ["remote", "get-url", "origin"], check=False).returncode == 0:
-            _run_git_bytes(root, ["push", "origin", "--delete", clean_branch], check=False, timeout_sec=30)
-    with contextlib.suppress(GitError):
-        _run_git_bytes(root, ["branch", "-D", clean_branch], check=False, timeout_sec=30)
-
-
-def check_git_credential_for_host(host: str, *, timeout_sec: int = 10) -> tuple[bool, str]:
-    """Probe non-interactive `git credential fill` for HTTPS push readiness on `host`."""
-    clean_host = host.strip()
-    if not clean_host:
-        return False, "host must be non-empty"
-    env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"})
-    try:
-        proc = subprocess.run(
-            ["git", "credential", "fill"],
-            input=f"protocol=https\nhost={clean_host}\n\n".encode(),
-            capture_output=True, env=env, check=False, timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"git credential fill timed out for {clean_host} after {timeout_sec}s"
-    except OSError as exc:
-        return False, f"git credential fill failed for {clean_host}: {exc}"
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip() or f"rc={proc.returncode}"
-        return False, f"git credential fill failed for {clean_host} ({detail}); run `gh auth setup-git`"
-    kv = {k.strip(): v.strip() for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if "=" in ln for k, _, v in [ln.partition("=")]}
-    if not kv.get("password"):
-        return False, f"No git credential password resolved for {clean_host}; run `gh auth setup-git`"
-    return True, f"git credential ready for {clean_host}"
+    with repo_git_admin_lock(root):
+        with contextlib.suppress(GitError):
+            if _run_git_bytes(root, ["remote", "get-url", "origin"], check=False).returncode == 0:
+                _run_git_bytes(root, ["push", "origin", "--delete", clean_branch], check=False, timeout_sec=30)
+        with contextlib.suppress(GitError):
+            _run_git_bytes(root, ["branch", "-D", clean_branch], check=False, timeout_sec=30)
 
 
 def current_head_sha(worktree: Path) -> str:
@@ -339,21 +321,25 @@ def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
     """Fetch `origin/<base_branch>` if available and rebase onto it; auto-abort on conflict."""
     wt, norm_base = Path(worktree), base_branch.strip().removeprefix("origin/")
     if _run_git_bytes(wt, ["remote", "get-url", "origin"], check=False).returncode == 0:
-        _run_git_bytes(wt, ["fetch", "origin", norm_base])
+        full_remote_ref = f"refs/remotes/origin/{norm_base}"
+        with repo_git_admin_lock(wt):
+            _run_git_bytes(wt, ["fetch", "origin", f"+refs/heads/{norm_base}:{full_remote_ref}"])
+            target_commit = _run_git_text(wt, ["rev-parse", f"{full_remote_ref}^{{commit}}"])
         target_ref = f"origin/{norm_base}"
     else:
         target_ref = _resolve_base_ref(wt, norm_base)
-    anc = _run_git_bytes(wt, ["merge-base", "--is-ancestor", target_ref, "HEAD"], check=False)
+        target_commit = _run_git_text(wt, ["rev-parse", f"{target_ref}^{{commit}}"])
+    anc = _run_git_bytes(wt, ["merge-base", "--is-ancestor", target_commit, "HEAD"], check=False)
     if anc.returncode == 0:
         return True, f"Already up to date with {target_ref}"
     if anc.returncode != 1:
         detail = (anc.stderr or anc.stdout).decode("utf-8", errors="replace").strip()
         raise GitError(f"git merge-base --is-ancestor {target_ref} HEAD failed (rc={anc.returncode}): {detail}")
-    if _run_git_text(wt, ["rev-list", "--merges", f"{target_ref}..HEAD"]):
+    if _run_git_text(wt, ["rev-list", "--merges", f"{target_commit}..HEAD"]):
         raise GitError(
             f"Cannot safely rebase onto {target_ref}: branch contains merge commits; resolve manually and resume"
         )
-    proc = _run_git_bytes(wt, ["rebase", target_ref], check=False)
+    proc = _run_git_bytes(wt, ["rebase", target_commit], check=False)
     if proc.returncode == 0:
         out = (proc.stdout or proc.stderr).decode("utf-8", errors="replace").strip()
         return True, out or f"Rebased cleanly onto {target_ref}"

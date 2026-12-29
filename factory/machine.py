@@ -53,7 +53,7 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
         _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
-    nxt.state, nxt.active_agent = dst, None
+    nxt.state, nxt.active_agent, nxt.phase_wait = dst, None, None
     return _record(nxt, state.state, dst, event, **extra)
 
 
@@ -107,6 +107,7 @@ def _finish_fix(
     nxt = _transition(state, State.REVERIFYING, event)
     nxt.reverify_origin, nxt.last_stage_tree_fp = origin, tree_fp
     nxt.last_error_summary = nxt.pending_human_decision = None
+    nxt.concurrency_metrics.awaiting_baseline_rereview = False
     return nxt
 
 
@@ -237,7 +238,7 @@ def on_verifying_step_done(
         return nxt
 
     nxt = copy.deepcopy(state)
-    nxt.active_agent = None
+    nxt.active_agent = nxt.phase_wait = None
     if substep in {VerifySubstep.AUDIT_AND_WIKI, VerifySubstep.CAPTURE_AND_CHECK_UI}:
         nxt.pending_human_decision = None
     if commit_message is not None:
@@ -331,6 +332,7 @@ def on_resolve_done(
         nxt = _transition(state, State.REVERIFYING, "resolve_applied")
         nxt.reverify_origin, nxt.last_stage_tree_fp = ReverifyOrigin.RESOLVING, tree_fp
         nxt.csr_post_push_resolve, nxt.pending_human_decision, nxt.last_error_summary = outcome.csr_post_push_resolve, None, None
+        nxt.concurrency_metrics.awaiting_baseline_rereview = False
         return nxt
     raise ValueError(f"Unsupported CSRResolveOutcome.status: {outcome.status!r}")
 
@@ -450,16 +452,10 @@ def apply_resume(
 
     esc = state.escalation
     if reverify:
-        if (
-            not state.worktree_path
-            or not state.worktree_path.strip()
-            or not state.branch
-            or not state.branch.strip()
-            or (esc is not None and esc.paused_from_state == State.WORKSPACE_READY)
-        ):
-            raise ValueError(
-                "Cannot resume with --reverify before workspace initialization completes (worktree_path and branch required)"
-            )
+        missing_ws = not (state.worktree_path and state.worktree_path.strip() and state.branch and state.branch.strip())
+        src_state = state.resume_target_state if (esc is not None and esc.paused_from_state == State.QUEUED and state.resume_target_state is not None) else (esc.paused_from_state if esc is not None else None)
+        if missing_ws or src_state in {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED, State.WORKSPACE_READY}:
+            raise ValueError("Cannot resume with --reverify before workspace initialization completes (worktree_path and branch required)")
         target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
     else:
         target = esc.paused_from_state if esc else State.REVERIFYING

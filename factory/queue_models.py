@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from factory.concurrency_models import PhaseWaitState
 from factory.models import QueueConfig, SerializableModel
 from factory.states import State
 
@@ -58,6 +59,12 @@ class QueueRunSnapshot(SerializableModel):
     escalation_code: str | None = None
     escalation_reason: str | None = None
     corrupt_error: str | None = None
+    repo_identity: str = ""
+    repo_identity_resolved: bool = True
+    max_concurrent_runs_per_repo: int = 2
+    worktree_path: str | None = None
+    branch: str | None = None
+    phase_wait: PhaseWaitState | None = None
 
 
 @dataclass
@@ -84,6 +91,7 @@ class QueueItemView(SerializableModel):
     root_blockers: list[DependencyBlocker]
     queued_at: str | None
     run_dir: str
+    repo_identity: str | None = None
 
 
 @dataclass
@@ -106,6 +114,12 @@ class QueueStatusSnapshot(SerializableModel):
     running: list[dict[str, Any]]
     queued: list[QueueItemView]
     paused_or_failed_blockers: list[PausedOrFailedBlockerView]
+    max_concurrent_runs_per_repo: int = 2
+    max_concurrent_verifications: int = 2
+    pre_verify_merge_wait_sec: int = 60
+    repo_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
+    phase_resources: dict[str, Any] = field(default_factory=dict)
+    config_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

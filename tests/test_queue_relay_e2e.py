@@ -1346,8 +1346,8 @@ class TestQueueRelayE2E(unittest.TestCase):
             repo_a, _ = _init_git_repo(tmp_path / "repo-a")
             cfg_path = _write_multi_repo_config(
                 tmp_path,
-                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
-                max_concurrent_runs=1,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main", "queue": {"max_concurrent_runs_per_repo": 1}}},
+                max_concurrent_runs=2,
             )
             queue_dir = tmp_path / "queue-state"
             env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
@@ -2064,6 +2064,645 @@ class TestQueueRelayE2E(unittest.TestCase):
                     )
                 self.assertEqual(ctx_rec.exception.code, "CONCURRENCY_GROUP_BUSY")
                 mock_spawn.assert_not_called()
+
+    def test_same_repo_two_concurrent_third_queued_and_cross_repo_fills_slots(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-bplus-2per-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_b, _ = _init_git_repo(tmp_path / "repo-b")
+            cfg_path = tmp_path / "repos.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"queue": {"state_dir": str(tmp_path / "queue-state")}},
+                        "repos": {
+                            "repo-a": {"root": str(repo_a), "base_branch": "main"},
+                            "repo-b": {"root": str(repo_b), "base_branch": "main"},
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue-state")}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            a1_id, a1_dir = _init_and_freeze("repo-a", "A1", design, cfg_path, env)
+            a2_id, a2_dir = _init_and_freeze("repo-a", "A2", design, cfg_path, env)
+            a3_id, a3_dir = _init_and_freeze("repo-a", "A3", design, cfg_path, env)
+            b1_id, b1_dir = _init_and_freeze("repo-b", "B1", design, cfg_path, env)
+            b2_id, b2_dir = _init_and_freeze("repo-b", "B2", design, cfg_path, env)
+
+            spawned_procs: list[subprocess.Popen[str]] = []
+
+            def _fake_spawn(run_dir: Path, _cfg: Path | None) -> tuple[int, Path]:
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    start_new_session=True,
+                )
+                spawned_procs.append(proc)
+                log_path = run_dir / "logs" / "worker.log"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                return proc.pid, log_path
+
+            try:
+                with mock.patch("factory.queue_relay.spawn_detached_worker", side_effect=_fake_spawn):
+                    rc, out = _invoke_cli(
+                        [
+                            "queue",
+                            "enqueue",
+                            "--run",
+                            str(a1_dir),
+                            "--run",
+                            str(a2_dir),
+                            "--run",
+                            str(a3_dir),
+                            "--run",
+                            str(b1_dir),
+                            "--run",
+                            str(b2_dir),
+                            "--config",
+                            str(cfg_path),
+                        ],
+                        env,
+                    )
+                self.assertEqual(rc, 0, out)
+                dispatched_ids = [d["run_id"] for d in out["dispatched"]]
+                self.assertEqual(len(dispatched_ids), 4)
+                dispatched_a = [rid for rid in dispatched_ids if rid in {a1_id, a2_id, a3_id}]
+                dispatched_b = [rid for rid in dispatched_ids if rid in {b1_id, b2_id}]
+                self.assertEqual(len(dispatched_a), 2)
+                self.assertEqual(set(dispatched_b), {b1_id, b2_id})
+                queued_a = next(rid for rid in (a1_id, a2_id, a3_id) if rid not in dispatched_a)
+
+                rc_st, qst = _invoke_cli(["queue", "status", "--config", str(cfg_path)], env)
+                self.assertEqual(rc_st, 0, qst)
+                self.assertEqual(qst["max_concurrent_runs"], 4)
+                self.assertEqual(qst["max_concurrent_runs_per_repo"], 2)
+                self.assertEqual(qst["max_concurrent_verifications"], 2)
+                self.assertEqual(qst["pre_verify_merge_wait_sec"], 60)
+                self.assertEqual(qst["running_count"], 4)
+                self.assertEqual(qst["queued_count"], 1)
+                q_item = qst["queued"][0]
+                self.assertEqual(q_item["run_id"], queued_a)
+                self.assertEqual(q_item["blocking_reason"], "REPO_BUSY")
+                self.assertEqual(set(q_item["blocking_runs"]), set(dispatched_a))
+                self.assertIn("repo_usage", qst)
+                self.assertEqual(len(qst["repo_usage"]), 2)
+                self.assertIn("phase_resources", qst)
+                self.assertEqual(qst["phase_resources"]["verify_limit"], 2)
+            finally:
+                for p in spawned_procs:
+                    if p.poll() is None:
+                        p.kill()
+                    p.wait(timeout=5)
+
+    def test_manual_foreground_run_enforces_capacity_and_supervised_worker_not_double_counted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-fg-rf2-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=4,
+            )
+            qdir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(qdir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            a1_id, a1_dir = _init_and_freeze("repo-a", "Active A1", design, cfg_path, env)
+            a2_id, a2_dir = _init_and_freeze("repo-a", "Active A2", design, cfg_path, env)
+            _a3_id, a3_dir = _init_and_freeze("repo-a", "Manual A3", design, cfg_path, env)
+
+            sleepers: list[subprocess.Popen[str]] = []
+            try:
+                qstore = QueueStore(qdir)
+                from factory.queue_models import QueueRegistryEntry
+
+                for rid, rdir in ((a1_id, a1_dir), (a2_id, a2_dir)):
+                    st = RunStore(rdir).load_state()
+                    st.state = State.IMPLEMENTING
+                    RunStore(rdir).save_state(st)
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", "import time; time.sleep(30)"],
+                        start_new_session=True,
+                    )
+                    sleepers.append(proc)
+                    qstore.upsert_entry(
+                        QueueRegistryEntry(
+                            run_id=rid,
+                            repo_name="repo-a",
+                            run_dir=str(rdir.resolve()),
+                            registered_at="2026-12-29T01:00:00Z",
+                            dispatched_pid=proc.pid,
+                            dispatched_at="2026-12-29T01:00:01Z",
+                        )
+                    )
+
+                # Manual foreground run must fail closed with REPO_BUSY when 2 runs are active
+                rc_fg, out_fg = _invoke_cli(["run", "--run", str(a3_dir), "--config", str(cfg_path)], env)
+                self.assertNotEqual(rc_fg, 0, out_fg)
+                self.assertEqual(out_fg["error_code"], "REPO_BUSY")
+            finally:
+                for p in sleepers:
+                    if p.poll() is None:
+                        p.kill()
+                    p.wait(timeout=5)
+
+            # Now test real supervised worker spawned via `run --detach` with max_concurrent_runs=1:
+            # child worker must NOT double-count its supervisor's dispatch lease.
+            (tmp_path / "single").mkdir(exist_ok=True)
+            cfg_single = tmp_path / "single" / "repos.json"
+            cfg_single.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "queue": {
+                                "max_concurrent_runs": 1,
+                                "max_concurrent_runs_per_repo": 1,
+                                "state_dir": str(tmp_path / "single-queue"),
+                            }
+                        },
+                        "repos": {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            env_single = {
+                "FACTORY_TEST_STUB_MODE": "1",
+                "FACTORY_QUEUE_DIR": str(tmp_path / "single-queue"),
+            }
+            sup_id, sup_dir = _init_and_freeze("repo-a", "Supervised A", design, cfg_single, env_single)
+            rc_det, out_det = _invoke_cli(
+                ["run", "--run", str(sup_dir), "--detach", "--config", str(cfg_single)],
+                env_single,
+            )
+            self.assertEqual(rc_det, 0, out_det)
+            self.assertFalse(out_det["queued"])
+            sup_pid = int(out_det["pid"])
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and is_pid_alive(sup_pid):
+                time.sleep(0.05)
+            self.assertFalse(is_pid_alive(sup_pid), "Supervised worker did not finish in time")
+            final_st = RunStore(sup_dir).load_state()
+            self.assertEqual(final_st.run_id, sup_id)
+            self.assertNotIn(final_st.state, {State.DESIGN_FROZEN, State.QUEUED})
+            worker_log_text = (sup_dir / "logs" / "worker.log").read_text(encoding="utf-8", errors="replace")
+            for forbidden_err in ("CONCURRENCY_LIMIT", "REPO_BUSY", "RUN_ALREADY_LOCKED"):
+                self.assertNotIn(forbidden_err, worker_log_text)
+
+    def test_duplicate_external_worktree_claim_rejected_across_active_and_paused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-ext-wt-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            ext_wt = tmp_path / "ext-wt"
+            _run_git(repo_a, "worktree", "add", "-b", "feat/ext-claim", str(ext_wt), "main")
+            wt_symlink = tmp_path / "ext-wt-link"
+            wt_symlink.symlink_to(ext_wt)
+
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=4,
+            )
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue-state")}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc1, out1 = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    "repo-a",
+                    "--title",
+                    "Owner Run",
+                    "--design-file",
+                    str(design),
+                    "--use-existing-worktree",
+                    str(ext_wt),
+                    "--config",
+                    str(cfg_path),
+                ],
+                env,
+            )
+            self.assertEqual(rc1, 0, out1)
+            dir1 = Path(str(out1["run_dir"]))
+            self.assertEqual(RunStore(dir1).load_state().worktree_path, str(ext_wt.resolve()))
+            self.assertIsNone(RunStore(dir1).load_state().branch)
+
+            # Duplicate claim (both direct path and symlink) rejected across queued, active & paused states
+            for owner_state in (State.DESIGNING, State.QUEUED, State.IMPLEMENTING, State.WAITING_HUMAN, State.ESCALATED):
+                st = RunStore(dir1).load_state()
+                st.state = owner_state
+                RunStore(dir1).save_state(st)
+                for wt_arg in (ext_wt, wt_symlink):
+                    rc_dup, out_dup = _invoke_cli(
+                        [
+                            "init",
+                            "--repo",
+                            "repo-a",
+                            "--title",
+                            f"Dup {owner_state.value}",
+                            "--design-file",
+                            str(design),
+                            "--use-existing-worktree",
+                            str(wt_arg),
+                            "--config",
+                            str(cfg_path),
+                        ],
+                        env,
+                    )
+                    self.assertNotEqual(rc_dup, 0, f"Expected WORKTREE_CONFLICT in {owner_state.value}")
+                    self.assertEqual(out_dup["error_code"], "WORKTREE_CONFLICT")
+
+            # Once owner reaches ABORTED, claim succeeds again
+            st = RunStore(dir1).load_state()
+            st.state = State.ABORTED
+            RunStore(dir1).save_state(st)
+            rc2, out2 = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    "repo-a",
+                    "--title",
+                    "After Abort",
+                    "--design-file",
+                    str(design),
+                    "--use-existing-worktree",
+                    str(wt_symlink),
+                    "--config",
+                    str(cfg_path),
+                ],
+                env,
+            )
+            self.assertEqual(rc2, 0, out2)
+
+            # Once second owner reaches MERGED, claim succeeds again
+            dir2 = Path(str(out2["run_dir"]))
+            st2 = RunStore(dir2).load_state()
+            st2.state = State.MERGED
+            RunStore(dir2).save_state(st2)
+            rc3, out3 = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    "repo-a",
+                    "--title",
+                    "After Merged",
+                    "--design-file",
+                    str(design),
+                    "--use-existing-worktree",
+                    str(ext_wt),
+                    "--config",
+                    str(cfg_path),
+                ],
+                env,
+            )
+            self.assertEqual(rc3, 0, out3)
+
+    def test_alias_repo_config_conflict_rejects_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-alias-conflict-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_alias = tmp_path / "repo-a-alias"
+            repo_alias.symlink_to(repo_a)
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "repo-a": {
+                        "root": str(repo_a),
+                        "base_branch": "main",
+                        "queue": {"max_concurrent_runs_per_repo": 2, "weight": 1},
+                    },
+                    "repo-a-alias": {
+                        "root": str(repo_alias),
+                        "base_branch": "main",
+                        "queue": {"max_concurrent_runs_per_repo": 1, "weight": 2},
+                    },
+                },
+                max_concurrent_runs=4,
+            )
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue-state")}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            run_id, run_dir = _init_and_freeze("repo-a", "Alias Conflict Run", design, cfg_path, env)
+
+            # Queued dispatch must refuse to dispatch and report REPO_CONFIG_CONFLICT
+            with mock.patch("factory.queue_relay.spawn_detached_worker") as mock_spawn:
+                rc_enq, out_enq = _invoke_cli(
+                    ["run", "--run", str(run_dir), "--detach", "--config", str(cfg_path)],
+                    env,
+                )
+            self.assertEqual(rc_enq, 0, out_enq)
+            self.assertTrue(out_enq["queued"])
+            self.assertEqual(out_enq["blocking_reason"], "REPO_CONFIG_CONFLICT")
+            mock_spawn.assert_not_called()
+
+            # queue status exposes config_conflicts
+            rc_st, qst = _invoke_cli(["queue", "status", "--config", str(cfg_path)], env)
+            self.assertEqual(rc_st, 0, qst)
+            self.assertEqual(len(qst["config_conflicts"]), 1)
+            conflict = qst["config_conflicts"][0]
+            self.assertEqual(conflict["repos"], ["repo-a", "repo-a-alias"])
+            self.assertIn("max_concurrent_runs_per_repo", conflict["conflicting_fields"])
+            self.assertIn("weight", conflict["conflicting_fields"])
+
+            # Manual foreground run also fails closed with REPO_CONFIG_CONFLICT
+            rc_fg, out_fg = _invoke_cli(["run", "--run", str(run_dir), "--config", str(cfg_path)], env)
+            self.assertNotEqual(rc_fg, 0, out_fg)
+            self.assertEqual(out_fg["error_code"], "REPO_CONFIG_CONFLICT")
+            self.assertEqual(RunStore(run_dir).load_state().run_id, run_id)
+
+    def test_concurrent_enqueue_and_resume_respect_shared_quota_multiprocess(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-mp-quota-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_b, _ = _init_git_repo(tmp_path / "repo-b")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "repo-a": {
+                        "root": str(repo_a),
+                        "base_branch": "main",
+                        "queue": {"max_concurrent_runs_per_repo": 1},
+                    },
+                    "repo-b": {
+                        "root": str(repo_b),
+                        "base_branch": "main",
+                        "queue": {"max_concurrent_runs_per_repo": 1},
+                    },
+                },
+                max_concurrent_runs=2,
+            )
+            qdir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(qdir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            a1_id, a1_dir = _init_and_freeze("repo-a", "MP A1", design, cfg_path, env)
+            a2_id, a2_dir = _init_and_freeze("repo-a", "MP A2", design, cfg_path, env)
+            b1_id, b1_dir = _init_and_freeze("repo-b", "MP B1", design, cfg_path, env)
+            b2_id, b2_dir = _init_and_freeze("repo-b", "MP B2", design, cfg_path, env)
+
+            # Put a2 and b2 into ESCALATED so child processes invoke `resume --detach` concurrently
+            # while other child processes invoke `queue enqueue` on a1 and b1.
+            for rdir in (a2_dir, b2_dir):
+                st = RunStore(rdir).load_state()
+                st.state = State.ESCALATED
+                st.escalation = EscalationInfo(
+                    code="PAUSED",
+                    reason="resume race test",
+                    paused_from_state=State.IMPLEMENTING,
+                )
+                RunStore(rdir).save_state(st)
+
+            # Driver script patches spawn_detached_worker to spawn a long-lived sleeper so
+            # we can inspect the exact set of dispatched runs without racey early exits.
+            driver = (
+                "import json, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "from factory import cli\n"
+                "def _fake_spawn(rdir, _cfg):\n"
+                "    p = subprocess.Popen(\n"
+                "        [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                "        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+                "        start_new_session=True, close_fds=True,\n"
+                "    )\n"
+                "    lp = Path(rdir) / 'logs' / 'worker.log'\n"
+                "    lp.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    return p.pid, lp\n"
+                "with mock.patch('factory.queue_relay.spawn_detached_worker', side_effect=_fake_spawn):\n"
+                "    raise SystemExit(cli.main(sys.argv[1:]))\n"
+            )
+            sub_env = {**os.environ, **env, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+            cmds = [
+                ["queue", "enqueue", "--run", str(a1_dir), "--config", str(cfg_path)],
+                ["resume", "--run", str(a2_dir), "--note", "go", "--detach", "--config", str(cfg_path)],
+                ["queue", "enqueue", "--run", str(b1_dir), "--config", str(cfg_path)],
+                ["resume", "--run", str(b2_dir), "--note", "go", "--detach", "--config", str(cfg_path)],
+            ]
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", driver, *cmd],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=sub_env,
+                )
+                for cmd in cmds
+            ]
+            spawned_pids: list[int] = []
+            dispatched_by_repo: dict[str, list[str]] = {"repo-a": [], "repo-b": []}
+            id_to_repo = {a1_id: "repo-a", a2_id: "repo-a", b1_id: "repo-b", b2_id: "repo-b"}
+            try:
+                for p in procs:
+                    out_s, err_s = p.communicate(timeout=20)
+                    self.assertEqual(p.returncode, 0, f"child failed: stdout={out_s!r} stderr={err_s!r}")
+                    payload = json.loads(out_s.strip())
+                    self.assertTrue(payload["ok"])
+                    if "dispatched" in payload:
+                        for d in payload["dispatched"]:
+                            spawned_pids.append(int(d["pid"]))
+                            dispatched_by_repo[id_to_repo[d["run_id"]]].append(d["run_id"])
+                    elif not payload.get("queued") and payload.get("pid"):
+                        spawned_pids.append(int(payload["pid"]))
+                        dispatched_by_repo[id_to_repo[payload["run_id"]]].append(payload["run_id"])
+
+                total_dispatched = sum(len(v) for v in dispatched_by_repo.values())
+                self.assertEqual(total_dispatched, 2, f"Expected exactly 2 dispatched: {dispatched_by_repo}")
+                self.assertEqual(len(dispatched_by_repo["repo-a"]), 1, dispatched_by_repo)
+                self.assertEqual(len(dispatched_by_repo["repo-b"]), 1, dispatched_by_repo)
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
+                for pid in spawned_pids:
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, 9)
+
+    def test_collect_phase_resources_maps_pre_verify_merge_wait_and_lock_waits(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+        from factory.models import QueueConfig
+        from factory.queue_models import QueueRunSnapshot
+        from factory.queue_relay_helpers import collect_phase_resources
+
+        with tempfile.TemporaryDirectory(prefix="sf-phase-res-") as tmp:
+            qstore = QueueStore(Path(tmp) / "queue")
+            snaps = [
+                QueueRunSnapshot(
+                    run_id="r-pre",
+                    repo_name="repo-a",
+                    run_dir=str(Path(tmp) / "r-pre"),
+                    state=State.VERIFYING,
+                    repo_identity="/repo-a/.git",
+                    phase_wait=PhaseWaitState(
+                        kind="PRE_VERIFY_MERGE_WAIT",
+                        started_at="2026-12-29T00:00:00Z",
+                        holders=["r-merging"],
+                        resource_key="/repo-a/.git",
+                        reason="waiting_for_active_merge",
+                    ),
+                ),
+                QueueRunSnapshot(
+                    run_id="r-ver",
+                    repo_name="repo-a",
+                    run_dir=str(Path(tmp) / "r-ver"),
+                    state=State.VERIFYING,
+                    repo_identity="/repo-a/.git",
+                    phase_wait=PhaseWaitState(
+                        kind="WAITING_VERIFY_SLOT",
+                        started_at="2026-12-29T00:00:01Z",
+                        holders=["r-v1", "r-v2"],
+                        resource_key="verify_slot",
+                        reason="waiting_for_verify_slot",
+                    ),
+                ),
+                QueueRunSnapshot(
+                    run_id="r-mrg",
+                    repo_name="repo-a",
+                    run_dir=str(Path(tmp) / "r-mrg"),
+                    state=State.MERGING,
+                    repo_identity="/repo-a/.git",
+                    phase_wait=PhaseWaitState(
+                        kind="WAITING_MERGE_LOCK",
+                        started_at="2026-12-29T00:00:02Z",
+                        holders=["r-merging"],
+                        resource_key="/repo-a/.git",
+                        reason="waiting_for_merge_lock",
+                    ),
+                ),
+            ]
+            res = collect_phase_resources(qstore, QueueConfig(), snaps)
+            self.assertEqual([x["run_id"] for x in res["pre_verify_merge_waiting"]], ["r-pre"])
+            self.assertEqual(res["pre_verify_merge_waiting"][0]["holders"], ["r-merging"])
+            self.assertEqual([x["run_id"] for x in res["verify_waiting"]], ["r-ver"])
+            self.assertEqual([x["run_id"] for x in res["merge_waiting"]], ["r-mrg"])
+
+    def test_init_existing_worktree_defers_branch_and_rejects_same_run_id_in_other_dir(self) -> None:
+        from factory.queue_relay_helpers import assert_external_worktree_available
+
+        with tempfile.TemporaryDirectory(prefix="factory-wt-init-branch-") as tmp_str:
+            tmp = Path(tmp_str)
+            repo_a, _ = _init_git_repo(tmp / "repo-a")
+            repo_b, _ = _init_git_repo(tmp / "repo-b")
+            wt_ext = tmp / "ext-wt"
+            _run_git(repo_a, "worktree", "add", "-b", "feat/ext-shared", str(wt_ext), "main")
+            cfg_path = _write_multi_repo_config(
+                tmp,
+                {"repo-a": {"root": str(repo_a)}, "repo-b": {"root": str(repo_b)}},
+                max_concurrent_runs=4,
+            )
+            design_p = tmp / "design.md"
+            design_p.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc1, out1 = _invoke_cli(
+                [
+                    "init", "--repo", "repo-a", "--title", "First ext claim",
+                    "--design", str(design_p), "--use-existing-worktree", str(wt_ext),
+                    "--config", str(cfg_path),
+                ],
+                env_overrides={},
+            )
+            self.assertEqual(rc1, 0, out1)
+            run_dir_a = Path(str(out1["run_dir"]))
+            run_id = str(out1["run_id"])
+            st_a = RunStore(run_dir_a).load_state()
+            self.assertEqual(st_a.worktree_path, str(wt_ext.resolve()))
+            self.assertIsNone(st_a.branch)
+
+            # Another run directory with the SAME run_id must NOT be treated as self and must fail WORKTREE_CONFLICT
+            with self.assertRaises(QueueValidationError) as ctx_dup:
+                assert_external_worktree_available(wt_ext, repo_a, config_path=cfg_path, self_run_id=run_id)
+            self.assertEqual(ctx_dup.exception.code, "WORKTREE_CONFLICT")
+
+    def test_concurrent_init_existing_worktree_allows_only_one_claimer(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-wt-race-") as tmp_str:
+            tmp = Path(tmp_str)
+            repo_a, _ = _init_git_repo(tmp / "repo-a")
+            wt_ext = tmp / "ext-wt-race"
+            _run_git(repo_a, "worktree", "add", "-b", "feat/race-wt", str(wt_ext), "main")
+            cfg_path = _write_multi_repo_config(
+                tmp, {"repo-a": {"root": str(repo_a)}}, max_concurrent_runs=4
+            )
+            design_p = tmp / "design.md"
+            design_p.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            sf_root = Path(__file__).resolve().parents[1]
+            cmd1 = [
+                sys.executable, "-m", "factory.cli", "init", "--repo", "repo-a",
+                "--title", "Race claim one", "--design", str(design_p),
+                "--use-existing-worktree", str(wt_ext), "--config", str(cfg_path),
+            ]
+            cmd2 = [
+                sys.executable, "-m", "factory.cli", "init", "--repo", "repo-a",
+                "--title", "Race claim two", "--design", str(design_p),
+                "--use-existing-worktree", str(wt_ext), "--config", str(cfg_path),
+            ]
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(sf_root)
+            p1 = subprocess.Popen(cmd1, cwd=str(tmp), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen(cmd2, cwd=str(tmp), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out1, _ = p1.communicate(timeout=30)
+            out2, _ = p2.communicate(timeout=30)
+            rcs = sorted([p1.returncode, p2.returncode])
+            self.assertEqual(rcs, [0, 1], f"Expected exactly one winner and one conflict: out1={out1!r}, out2={out2!r}")
+            failed_out = out1 if p1.returncode != 0 else out2
+            self.assertIn("WORKTREE_CONFLICT", failed_out)
+
+    def test_foreground_admission_rejects_unregistered_repo_duplicate_run_id_without_overwriting_registry(self) -> None:
+        from factory.queue_models import QueueRegistryEntry
+        from factory.queue_relay_helpers import assert_foreground_admission_allowed
+
+        with tempfile.TemporaryDirectory(prefix="factory-fg-ambig-") as tmp_str:
+            tmp = Path(tmp_str)
+            repo_a, _ = _init_git_repo(tmp / "repo-a")
+            repo_unreg, _ = _init_git_repo(tmp / "repo-unregistered")
+            cfg_path = _write_multi_repo_config(
+                tmp, {"repo-a": {"root": str(repo_a)}}, max_concurrent_runs=4
+            )
+            qdir = tmp / ".factory-queue"
+            qstore = QueueStore(qdir)
+            design_p = tmp / "design.md"
+            design_p.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            run_id = "20261229-090000-dup-fg"
+            intake_a = tmp / "intake-a.json"
+            intake_a.write_text(json.dumps({
+                "schema_version": 1, "run_id": run_id, "title": "A",
+                "target_repo": {"name": "repo-a", "root": str(repo_a), "base_branch": "main"},
+                "design": {"spec_path": str(design_p), "frozen": True},
+            }), encoding="utf-8")
+            intake_b = tmp / "intake-b.json"
+            intake_b.write_text(json.dumps({
+                "schema_version": 1, "run_id": run_id, "title": "B",
+                "target_repo": {"name": "repo-unregistered", "root": str(repo_unreg), "base_branch": "main"},
+                "design": {"spec_path": str(design_p), "frozen": True},
+            }), encoding="utf-8")
+            rc_a, out_a = _invoke_cli(["init", "--intake", str(intake_a), "--config", str(cfg_path)], env_overrides={})
+            self.assertEqual(rc_a, 0, out_a)
+            rc_b, out_b = _invoke_cli(["init", "--intake", str(intake_b), "--config", str(cfg_path)], env_overrides={})
+            self.assertEqual(rc_b, 0, out_b)
+            dir_a = Path(str(out_a["run_dir"]))
+            dir_b = Path(str(out_b["run_dir"]))
+
+            qstore.upsert_entry(
+                QueueRegistryEntry(
+                    run_id=run_id, repo_name="repo-a", run_dir=str(dir_a.resolve()), registered_at="2026-12-29T00:00:00Z"
+                )
+            )
+            st_b = RunStore(dir_b).load_state()
+            with self.assertRaises(QueueValidationError) as ctx_amb:
+                assert_foreground_admission_allowed(dir_b, st_b, config_path=cfg_path)
+            self.assertEqual(ctx_amb.exception.code, "AMBIGUOUS_RUN_ID")
+            self.assertEqual(qstore.load_registry()[run_id].run_dir, str(dir_a.resolve()))
 
 
 if __name__ == "__main__":
