@@ -31,11 +31,10 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双�
   - 阻断暂存 `.env*`（放行 `*.example` / `*.sample`）、`.config.json`、`CLAUDE.md`、`*.pem`/`*.key`、`__pycache__/`、`*.pyc`、`.factory/`、`.worktrees/`。
   - 按暂存改动范围增量触发：`factory/`、`skills/`、`config/`、`tests/arch/` → `py_compile` + 可选 `ruff` + `test_architecture_guards`；`scripts/`、`.github/workflows/`、`tests/test_scripts_gates.py` → 可选 `ruff` + `test_scripts_gates`；`docs/` → `check_pr_docs.py --wiki-only`。
 - **`pre-push`（PR 准入防线）**：
-  - 校验 PR Commit 卫生（`scripts/check_pr_commits.py`；紧急逃生 `SKIP_COMMIT_GUARD=1`）；
   - 校验文档零残留（特性分支允许 `--allow-draft-rfc`，推送 `main` 严禁放行）；
   - 命中高风险路径（`factory/*`、`scripts/*`、`config/*`、`tests/arch/*`、`tests/test_scripts_gates.py`、`.github/workflows/*`、`skills/*/SKILL.md`、`pyproject.toml`）时强校验 `verify-pass-tree == local_sha^{tree}`（紧急逃生 `SKIP_VERIFY_GUARD=1`）。
 
 ## 3. CI 3 分钟预算与 LLM Wiki 范式
 
-- **CI 约束（`.github/workflows/ci.yml`）**：5 个并行 Job（`architecture-and-skill-guards`、`docs-and-wiki`、`pr-commits`、`core-tests`、`python-310-compat`）全部锁定 `runs-on: ubuntu-24.04` 与 `timeout-minutes: 3`。
+- **CI 约束（`.github/workflows/ci.yml` + `.github/workflows/pr-title.yml`）**：`ci.yml` 的 4 个并行 Job（`architecture-and-skill-guards`、`docs-and-wiki`、`core-tests`、`python-310-compat`）与独立的 `pr-title.yml`（监听 `pull_request` 含 `edited`，避免编辑 PR 标题/正文取消在途 CI）全部锁定 `runs-on: ubuntu-24.04` 与 `timeout-minutes: 3`。
 - **扁平 LLM Wiki 纪律**：`docs/wiki/` 保持扁平单层、无 `log.md`、无集中式 `## 变更日志` / `## Changelog` 小节、仅允许 `title`/`category`/`summary` 三键 frontmatter；`docs/wiki/index.md` 唯一由 `python3 scripts/wiki_index.py --write` 生成并通过 `--check` 校验。

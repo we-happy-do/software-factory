@@ -19,6 +19,7 @@ from factory.git_ops import (
     check_git_credential_for_host,
     check_verify_stamp,
     cleanup_worktree,
+    commit_changes,
     current_head_sha,
     current_head_tree,
     delete_merged_branch,
@@ -27,7 +28,6 @@ from factory.git_ops import (
     push_files_to_gist_repo,
     rebase_onto_base,
     scan_redlines,
-    soft_reset_single_commit,
     working_tree_fingerprint,
 )
 from factory.models import RepoConfig
@@ -177,43 +177,64 @@ class TestGitOps(unittest.TestCase):
             self.assertNotEqual(fp_committed, fp_untracked_2)
             self.assertEqual(fp_committed, working_tree_fingerprint(repo))
 
-    def test_soft_reset_single_commit_collapses_accidental_agent_commits(self) -> None:
+    def test_commit_changes_appends_commits_and_handles_edge_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             _, repo = _init_repo_with_origin(tmp)
-            ws = prepare_worktree(repo, "run-002", "squash-demo", "main")
+            ws = prepare_worktree(repo, "run-002", "append-demo", "main")
             wt = ws.worktree_path
 
-            # No changes vs base branch should raise GitError
-            with self.assertRaises(GitError):
-                soft_reset_single_commit(wt, "main", "feat: nothing changed")
+            # Empty/whitespace commit_message should raise GitError
+            for bad_msg in ("", "   \n\t "):
+                with self.assertRaises(GitError):
+                    commit_changes(wt, "main", bad_msg)
 
-            # Create 3 accidental commits + unstaged tracked edit + untracked non-ASCII file
-            for idx in range(1, 4):
-                (wt / f"step_{idx}.txt").write_text(f"step {idx}\n", encoding="utf-8")
-                _git(wt, "add", "-A")
-                _git(wt, "commit", "-m", f"wip: accidental commit {idx}")
+            # Zero net changes vs base branch should raise GitError
+            with self.assertRaisesRegex(GitError, "No changes relative to base branch to commit"):
+                commit_changes(wt, "main", "feat: nothing changed")
 
-            (wt / "step_1.txt").write_text("step 1 updated\n", encoding="utf-8")
+            # First edit + untracked non-ASCII file -> creates commit #1
+            (wt / "step_1.txt").write_text("step 1\n", encoding="utf-8")
             (wt / "中文文件.txt").write_text("你好\n", encoding="utf-8")
 
-            commit_msg = "feat(core): squash accidental commits into one"
-            new_sha = soft_reset_single_commit(wt, "main", commit_msg)
+            msg1 = "feat(core): first append-only commit"
+            sha1 = commit_changes(wt, "main", msg1)
 
-            self.assertEqual(new_sha, current_head_sha(wt))
+            self.assertEqual(sha1, current_head_sha(wt))
             self.assertEqual(_git(wt, "rev-list", "--count", "origin/main..HEAD"), "1")
-            self.assertEqual(_git(wt, "log", "-1", "--pretty=%B"), commit_msg)
+            self.assertEqual(_git(wt, "log", "-1", "--pretty=%B"), msg1)
             self.assertEqual(_git(wt, "status", "--porcelain"), "")
-            self.assertEqual((wt / "step_1.txt").read_text(encoding="utf-8"), "step 1 updated\n")
             self.assertIn("中文文件.txt", changed_files_from_base(wt, "main"))
 
-            # Push branch and verify force-with-lease works after re-squashing
-            push_branch(wt, ws.branch)
-            (wt / "step_2.txt").write_text("step 2 revised\n", encoding="utf-8")
-            revised_sha = soft_reset_single_commit(wt, "main", "feat(core): revised single commit")
-            self.assertNotEqual(revised_sha, new_sha)
-            push_branch(wt, ws.branch, force_with_lease=True)
-            self.assertEqual(_git(wt, "rev-parse", f"origin/{ws.branch}"), revised_sha)
+            # Regular push (no force_with_lease) succeeds
+            push_branch(wt, ws.branch, force_with_lease=False)
+            self.assertEqual(_git(wt, "rev-parse", f"origin/{ws.branch}"), sha1)
+
+            # Clean working tree with existing branch commits -> returns same sha without new commit
+            sha_noop = commit_changes(wt, "main", "feat(core): no-op when clean")
+            self.assertEqual(sha_noop, sha1)
+            self.assertEqual(_git(wt, "rev-list", "--count", "origin/main..HEAD"), "1")
+
+            # Second edit -> appends commit #2 with parent == sha1, regular push succeeds
+            (wt / "step_2.txt").write_text("step 2\n", encoding="utf-8")
+            msg2 = "fix(core): second append-only commit"
+            sha2 = commit_changes(wt, "main", msg2)
+
+            self.assertNotEqual(sha2, sha1)
+            self.assertEqual(sha2, current_head_sha(wt))
+            self.assertEqual(_git(wt, "rev-list", "--count", "origin/main..HEAD"), "2")
+            self.assertEqual(_git(wt, "rev-parse", "HEAD^"), sha1)
+            self.assertEqual(_git(wt, "log", "-1", "--pretty=%B"), msg2)
+
+            push_branch(wt, ws.branch, force_with_lease=False)
+            self.assertEqual(_git(wt, "rev-parse", f"origin/{ws.branch}"), sha2)
+
+            # Reverting all edits so tree equals merge_base^{tree} -> raises GitError (fail-closed)
+            (wt / "step_1.txt").unlink()
+            (wt / "中文文件.txt").unlink()
+            (wt / "step_2.txt").unlink()
+            with self.assertRaisesRegex(GitError, "No changes relative to base branch to commit"):
+                commit_changes(wt, "main", "chore: revert all changes")
 
     def test_rebase_onto_base_succeeds_clean_and_aborts_on_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -224,7 +245,7 @@ class TestGitOps(unittest.TestCase):
 
             # Feature commit modifies README.md
             (wt / "README.md").write_text("# Demo\nfeature line\n", encoding="utf-8")
-            soft_reset_single_commit(wt, "main", "feat: update readme")
+            commit_changes(wt, "main", "feat: update readme")
 
             # Advance origin/main cleanly on a different file
             (repo / "CHANGELOG.md").write_text("v1\n", encoding="utf-8")
@@ -344,7 +365,7 @@ class TestGitOps(unittest.TestCase):
 
             # Exact allowed_ratchet_fingerprint honors approval once (even after unrelated edit & commit)
             (wt / "README.md").write_text("# Demo\nunrelated\n", encoding="utf-8")
-            soft_reset_single_commit(wt, "main", "chore: update ratchet with approval")
+            commit_changes(wt, "main", "chore: update ratchet with approval")
             self.assertEqual(
                 scan_redlines(
                     wt,
@@ -385,7 +406,7 @@ class TestGitOps(unittest.TestCase):
             self.assertEqual(len(ratchet_mv_staged), 1)
             self.assertIn("tests/arch/ratchet-baseline.json", ratchet_mv_staged[0].paths)
 
-            soft_reset_single_commit(wt, "main", "refactor: attempt ratchet rename")
+            commit_changes(wt, "main", "refactor: attempt ratchet rename")
             v_mv_committed = scan_redlines(
                 wt,
                 "main",
@@ -422,6 +443,31 @@ class TestGitOps(unittest.TestCase):
             self.assertEqual(len(v_mv_changed_again), 1)
             self.assertEqual(v_mv_changed_again[0].kind, "ratchet_modified")
 
+    def test_scan_redlines_catches_forbidden_file_added_and_deleted_in_commit_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            _, repo = _init_repo_with_origin(Path(tmp_str))
+            ws = prepare_worktree(repo, "run-004b", "redline-history", "main")
+            wt = ws.worktree_path
+
+            # Commit 1: introduces a forbidden file
+            (wt / "restricted.txt").write_text("dummy non-secret test content\n", encoding="utf-8")
+            (wt / "keep.txt").write_text("ok\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: add keep and restricted")
+
+            # Commit 2: deletes the forbidden file so net diff vs main no longer has it
+            (wt / "restricted.txt").unlink()
+            commit_changes(wt, "main", "fix: remove restricted")
+
+            violations = scan_redlines(
+                wt,
+                "main",
+                ratchet_paths=["tests/arch/ratchet-baseline.json"],
+                forbidden_globs=["restricted.txt", ".env*"],
+            )
+            forbidden = [v for v in violations if v.kind == "forbidden_path"]
+            self.assertEqual(len(forbidden), 1)
+            self.assertIn("restricted.txt", forbidden[0].paths)
+
     def test_check_verify_stamp_matches_head_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             _, repo = _init_repo_with_origin(Path(tmp_str))
@@ -448,7 +494,7 @@ class TestGitOps(unittest.TestCase):
             self.assertFalse(ok_dirty)
 
             # Committing edit also fails because HEAD^{tree} changed
-            soft_reset_single_commit(wt, "main", "docs: edit readme")
+            commit_changes(wt, "main", "docs: edit readme")
             ok_stale, _ = check_verify_stamp(wt)
             self.assertFalse(ok_stale)
 
@@ -550,7 +596,7 @@ class TestGitOps(unittest.TestCase):
             ws = prepare_worktree(repo, "run-del", "to-delete", "main")
             wt = ws.worktree_path
             (wt / "note.txt").write_text("hi\n", encoding="utf-8")
-            soft_reset_single_commit(wt, "main", "feat: add note")
+            commit_changes(wt, "main", "feat: add note")
             push_branch(wt, ws.branch)
             cleanup_worktree(repo, wt, created_by_factory=True)
 

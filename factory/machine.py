@@ -476,7 +476,10 @@ def apply_resume(
     if parts:
         nxt.pending_human_decision = "\n".join(parts)
     if target == State.REVERIFYING:
-        nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
+        if reverify and esc is not None and (esc.paused_from_state == State.MERGING or esc.code == "MERGE_CONFLICT"):
+            nxt.reverify_origin = ReverifyOrigin.MERGING_REBASE
+        else:
+            nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
     elif target == State.VERIFYING:
         nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.AUDIT_AND_WIKI)
     if granted_key is not None and granted_rounds > 0:

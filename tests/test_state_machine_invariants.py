@@ -763,6 +763,25 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(resumed_reverify.allowed_ratchet_fingerprint, "sha256:abc123")
         self.assertIn("/tmp/approval.txt", resumed_reverify.pending_human_decision or "")
 
+        # 3b) --reverify after MERGING / MERGE_CONFLICT must set ReverifyOrigin.MERGING_REBASE
+        esc_merge_conflict = escalate(
+            RunState(
+                run_id="r1m",
+                repo_name="traceboard",
+                state=State.MERGING,
+                worktree_path="/tmp/wt",
+                branch="factory/r1m",
+                pr_number=43,
+                reverify_origin=ReverifyOrigin.RESOLVING,
+            ),
+            code="MERGE_CONFLICT",
+            reason="rebase conflict on README.md",
+            evidence_paths=[],
+        )
+        resumed_merge_reverify = apply_resume(esc_merge_conflict, cfg, reverify=True)
+        self.assertEqual(resumed_merge_reverify.state, State.REVERIFYING)
+        self.assertEqual(resumed_merge_reverify.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+
         # Before PR exists, --reverify routes to VERIFYING(COMMIT_AND_VERIFY)
         esc_pre_pr = escalate(
             RunState(run_id="r2", repo_name="traceboard", state=State.VERIFYING, worktree_path="/tmp/wt", branch="factory/r2"),

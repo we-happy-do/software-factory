@@ -89,7 +89,7 @@ def _stage_specific_contract(
         )
         return [
             tier_line,
-            "- 产出校验后的单条常规提交信息 `commit_message`；严禁 `git commit`、`git push` 或擅自放宽 `ratchet-baseline.json`。",
+            "- 产出校验后的常规提交信息 `commit_message`（用于 PR 标题与提交说明）；严禁 `git commit`、`git push` 或擅自放宽 `ratchet-baseline.json`。",
         ]
     if stage == State.REVIEWING:
         return [
@@ -178,7 +178,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 
 def _format_commands_block(repo_cfg: RepoConfig) -> str:
     lines: list[str] = []
-    for key in ("check", "verify", "wiki_index_check", "pr_docs_check", "pr_commits_check"):
+    for key in ("check", "verify", "wiki_index_check", "pr_docs_check"):
         cmd = repo_cfg.commands.get(key)
         if cmd:
             lines.append(f"- `{key}`: `{shlex.join(cmd)}`")

@@ -8,7 +8,7 @@
 
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
 - **后台顶层编排**：按 15 个活跃态 + 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
-- **工程防线闭环**：内置工作区依赖引导、单逻辑提交（`soft-reset`）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
+- **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
 核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
 
@@ -65,7 +65,6 @@ python3 scripts/verify.py
 python3 scripts/wiki_index.py --write
 python3 scripts/wiki_index.py --check
 
-# 文档零残留与 PR Commit 卫生门禁
+# 文档零残留门禁
 python3 scripts/check_pr_docs.py
-python3 scripts/check_pr_commits.py
 ```

@@ -23,7 +23,7 @@ from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
-_GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check", "pr_commits_check")
+_GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
 _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
 
@@ -139,7 +139,7 @@ def _commit_and_verify(
         return False, "", redline_err, [], "REDLINE_VIOLATION"
     commit_msg = machine.validate_commit_message(state.commit_message, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        git_ops.soft_reset_single_commit(wt, base, commit_msg)
+        git_ops.commit_changes(wt, base, commit_msg)
     except git_ops.GitError as exc:
         return False, commit_msg, str(exc), [], None
     ok, err, log_p = _run_cmd(ctx, wt, "verify", log_name)
@@ -351,7 +351,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
         assets = up[1]
 
     try:
-        git_ops.push_branch(wt, branch, force_with_lease=True)
+        git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
     except git_ops.GitError as exc:
         return _fail(str(exc), code="GIT_PUSH_FAILED")
 
