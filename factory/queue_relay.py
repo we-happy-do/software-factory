@@ -94,11 +94,11 @@ def _is_stub_mode() -> bool:
 
 
 def _load_queue_context(config_path: Path | None) -> tuple[QueueConfig, dict[str, RepoConfig], QueueStore]:
-    defaults_queue, repo_configs = load_all_repo_configs(user_config_path=config_path)
     if _is_stub_mode() and config_path is None:
-        repo_configs = {}
-        if not os.environ.get("FACTORY_QUEUE_DIR", "").strip() and not defaults_queue.state_dir:
-            return defaults_queue, repo_configs, QueueStore(Path(tempfile.gettempdir()) / f"software-factory-stub-queue-{os.getuid()}")
+        defaults_queue = QueueConfig()
+        qdir = resolve_queue_dir(defaults_queue, None) if os.environ.get("FACTORY_QUEUE_DIR", "").strip() else (Path(tempfile.gettempdir()) / f"software-factory-stub-queue-{os.getuid()}")
+        return defaults_queue, {}, QueueStore(qdir)
+    defaults_queue, repo_configs = load_all_repo_configs(user_config_path=config_path)
     return defaults_queue, repo_configs, QueueStore(resolve_queue_dir(defaults_queue, config_path))
 
 
