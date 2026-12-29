@@ -33,6 +33,14 @@ from factory.git_ops import (
     working_tree_fingerprint,
 )
 from factory.models import RepoConfig
+from factory.repo_identity import (
+    fetch_and_check_base_included,
+    repo_git_admin_lock,
+    repo_identity_lock_key,
+    resolve_repo_identity,
+    resolve_worktree_branch,
+    resolve_worktree_real_path,
+)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -709,7 +717,7 @@ class TestGitOps(unittest.TestCase):
 
         # Credential probe: success
         with mock.patch(
-            "factory.git_ops.subprocess.run",
+            "factory.repo_identity.subprocess.run",
             return_value=subprocess.CompletedProcess(
                 args=["git", "credential", "fill"],
                 returncode=0,
@@ -724,7 +732,7 @@ class TestGitOps(unittest.TestCase):
 
         # Credential probe: missing password -> False
         with mock.patch(
-            "factory.git_ops.subprocess.run",
+            "factory.repo_identity.subprocess.run",
             return_value=subprocess.CompletedProcess(
                 args=["git", "credential", "fill"],
                 returncode=0,
@@ -738,7 +746,7 @@ class TestGitOps(unittest.TestCase):
 
         # Credential probe: non-zero rc -> False
         with mock.patch(
-            "factory.git_ops.subprocess.run",
+            "factory.repo_identity.subprocess.run",
             return_value=subprocess.CompletedProcess(
                 args=["git", "credential", "fill"],
                 returncode=128,
@@ -752,7 +760,7 @@ class TestGitOps(unittest.TestCase):
 
         # Credential probe: timeout -> False
         with mock.patch(
-            "factory.git_ops.subprocess.run",
+            "factory.repo_identity.subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["git", "credential", "fill"], timeout=10),
         ):
             ok, msg = check_git_credential_for_host("gist.github.com")
@@ -917,6 +925,90 @@ class TestGitOps(unittest.TestCase):
             env_cred = mock_run.call_args.kwargs["env"]
             self.assertEqual(env_cred["PYTHONPATH"], "/opt/keep")
             self.assertEqual(env_cred["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_repo_identity_unifies_main_symlink_and_worktree_and_handles_non_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            symlink_root = tmp / "repo-symlink"
+            os.symlink(repo, symlink_root)
+
+            ws = prepare_worktree(repo, "run-id-1", "id-check", "main")
+            wt = ws.worktree_path
+            symlink_wt = tmp / "wt-symlink"
+            os.symlink(wt, symlink_wt)
+
+            id_main, err_main = resolve_repo_identity(repo)
+            id_sym, err_sym = resolve_repo_identity(symlink_root)
+            id_wt, err_wt = resolve_repo_identity(wt)
+
+            self.assertIsNone(err_main)
+            self.assertIsNone(err_sym)
+            self.assertIsNone(err_wt)
+            self.assertIsNotNone(id_main)
+            self.assertEqual(id_main, id_sym)
+            self.assertEqual(id_main, id_wt)
+
+            assert id_main is not None
+            lock_key = repo_identity_lock_key(id_main)
+            self.assertEqual(len(lock_key), 24)
+            self.assertRegex(lock_key, r"^[0-9a-f]{24}$")
+            self.assertEqual(lock_key, repo_identity_lock_key(id_main))
+
+            self.assertEqual(resolve_worktree_real_path(symlink_wt), str(wt.resolve()))
+            self.assertIsNone(resolve_worktree_real_path(None))
+            self.assertEqual(resolve_worktree_branch(wt), "factory/id-check")
+
+            # Detached HEAD returns None for branch
+            _git(wt, "checkout", "--detach", "HEAD")
+            self.assertIsNone(resolve_worktree_branch(wt))
+
+            # Non-git directory returns (None, reason) and admin lock is best-effort no-op
+            non_git_dir = tmp / "not-a-repo"
+            non_git_dir.mkdir()
+            id_bad, err_bad = resolve_repo_identity(non_git_dir)
+            self.assertIsNone(id_bad)
+            self.assertTrue(err_bad)
+            with repo_git_admin_lock(non_git_dir):
+                pass
+
+            # Git repo admin lock creates <git-common-dir>/info/.factory-git-admin.lock
+            lock_file = Path(id_main) / "info" / ".factory-git-admin.lock"
+            with repo_git_admin_lock(repo):
+                self.assertTrue(lock_file.is_file())
+
+    def test_fetch_and_check_base_included_detects_remote_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            origin, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-anc-1", "anc-check", "main")
+            wt = ws.worktree_path
+
+            (wt / "feature.txt").write_text("feature\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: add feature")
+
+            included1, sha1, ref1 = fetch_and_check_base_included(wt, "main")
+            self.assertTrue(included1)
+            self.assertEqual(ref1, "origin/main")
+            self.assertRegex(sha1, r"^[0-9a-f]{40}$")
+
+            # Peer pushes a new commit to origin/main
+            peer = tmp / "peer"
+            _git(tmp, "clone", str(origin), str(peer))
+            _git(peer, "config", "user.name", "Peer")
+            _git(peer, "config", "user.email", "peer@example.com")
+            (peer / "peer.txt").write_text("peer\n", encoding="utf-8")
+            _git(peer, "add", "peer.txt")
+            _git(peer, "commit", "-m", "feat: peer advance")
+            _git(peer, "push", "origin", "main")
+
+            included2, sha2, ref2 = fetch_and_check_base_included(wt, "main")
+            self.assertFalse(included2)
+            self.assertEqual(ref2, "origin/main")
+            self.assertNotEqual(sha1, sha2)
+
+            with self.assertRaises(RuntimeError):
+                fetch_and_check_base_included(wt, "nonexistent-branch")
 
 
 if __name__ == "__main__":

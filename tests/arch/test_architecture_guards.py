@@ -24,6 +24,8 @@ BASELINE_PATH = Path(__file__).resolve().parent / "ratchet-baseline.json"
 MODULE_LAYERS: dict[str, str] = {
     # L0: Root package, pure domain models, state enum/transitions, Runner & SCM Protocols
     "factory": "L0",
+    "factory.model_base": "L0",
+    "factory.concurrency_models": "L0",
     "factory.models": "L0",
     "factory.queue_models": "L0",
     "factory.states": "L0",
@@ -33,11 +35,14 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.store": "L1",
     "factory.queue_store": "L1",
     "factory.repo_registry": "L1",
+    "factory.repo_identity": "L1",
+    "factory.phase_locks": "L1",
     "factory.git_ops": "L1",
     "factory.cmd_runner": "L1",
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
+    "factory.queue_policy": "L2",
     "factory.queue_scheduler": "L2",
     "factory.csr_bridge": "L2",
     "factory.context_pack": "L2",
@@ -49,12 +54,14 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.scm.github": "L3",
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
+    "factory.engine_concurrency": "L4",
     "factory.engine_stages": "L4",
     "factory.engine_helpers": "L4",
     "factory.reporting": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
     "factory.queue_relay": "L4",
+    "factory.queue_relay_helpers": "L4",
     "factory.cli": "L4",
     "factory.cli_stubs": "L4",
 }
@@ -706,8 +713,32 @@ class TestArchitectureGuards(unittest.TestCase):
                 )
         defaults_queue = defaults["queue"]
         self.assertIsInstance(defaults_queue, dict, "[ARCH-008] defaults.queue 必须为 JSON 对象。")
-        for qkey in ("max_concurrent_runs", "weight", "concurrency_group", "auto_pull_on_merge"):
+        for qkey in (
+            "max_concurrent_runs",
+            "max_concurrent_runs_per_repo",
+            "max_concurrent_verifications",
+            "pre_verify_merge_wait_sec",
+            "weight",
+            "concurrency_group",
+            "auto_pull_on_merge",
+        ):
             self.assertIn(qkey, defaults_queue, f"[ARCH-008] defaults.queue 缺少字段 `{qkey}`。")
+        for qkey, expected_val in (
+            ("max_concurrent_runs", 4),
+            ("max_concurrent_runs_per_repo", 2),
+            ("max_concurrent_verifications", 2),
+            ("pre_verify_merge_wait_sec", 60),
+        ):
+            qval = defaults_queue.get(qkey)
+            self.assertFalse(
+                isinstance(qval, bool) or not isinstance(qval, int),
+                f"[ARCH-008] defaults.queue.{qkey} 必须为非布尔整数。",
+            )
+            self.assertEqual(
+                qval,
+                expected_val,
+                f"[ARCH-008] defaults.queue.{qkey} 默认须为 {expected_val}。",
+            )
 
         defaults_notifications = defaults["notifications"]
         self.assertIsInstance(

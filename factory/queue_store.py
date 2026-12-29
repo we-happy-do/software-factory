@@ -15,6 +15,12 @@ from pathlib import Path
 
 from factory.models import IntakeSpec, QueueConfig, RepoConfig
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot
+from factory.repo_identity import (
+    repo_git_admin_lock,
+    resolve_repo_identity,
+    resolve_worktree_branch,
+    resolve_worktree_real_path,
+)
 from factory.repo_registry import ConfigError, load_repo_config
 from factory.states import State
 from factory.store import RunStore, StoreCorruptionError
@@ -235,22 +241,23 @@ def fast_forward_main_repo(
     try:
         if not root.is_dir():
             return _finish(False, "skipped: repo root not found")
-        inside = _run_git(root, ["rev-parse", "--is-inside-work-tree"], timeout_sec)
-        if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
-            return _finish(False, "skipped: not a git repo")
-        if _run_git(root, ["remote", "get-url", "origin"], timeout_sec).returncode != 0:
-            return _finish(False, "skipped: no origin remote")
-        branch_proc = _run_git(root, ["symbolic-ref", "--short", "HEAD"], timeout_sec)
-        if branch_proc.returncode != 0:
-            return _finish(False, "skipped: current branch is detached HEAD")
-        current_branch = branch_proc.stdout.strip()
-        if current_branch != base_branch:
-            return _finish(False, f"skipped: current branch {current_branch!r} != {base_branch!r}")
-        status_proc = _run_git(root, ["status", "--porcelain"], timeout_sec)
-        if status_proc.returncode != 0 or status_proc.stdout.strip():
-            return _finish(False, "skipped: dirty working tree")
+        with repo_git_admin_lock(root):
+            inside = _run_git(root, ["rev-parse", "--is-inside-work-tree"], timeout_sec)
+            if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+                return _finish(False, "skipped: not a git repo")
+            if _run_git(root, ["remote", "get-url", "origin"], timeout_sec).returncode != 0:
+                return _finish(False, "skipped: no origin remote")
+            branch_proc = _run_git(root, ["symbolic-ref", "--short", "HEAD"], timeout_sec)
+            if branch_proc.returncode != 0:
+                return _finish(False, "skipped: current branch is detached HEAD")
+            current_branch = branch_proc.stdout.strip()
+            if current_branch != base_branch:
+                return _finish(False, f"skipped: current branch {current_branch!r} != {base_branch!r}")
+            status_proc = _run_git(root, ["status", "--porcelain"], timeout_sec)
+            if status_proc.returncode != 0 or status_proc.stdout.strip():
+                return _finish(False, "skipped: dirty working tree")
 
-        pull_proc = _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
+            pull_proc = _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
         combined = "\n".join(
             part.strip() for part in (pull_proc.stdout, pull_proc.stderr) if part and part.strip()
         )
@@ -354,6 +361,7 @@ class QueueStore:
         repo_configs: Mapping[str, RepoConfig],
         *,
         config_path: Path | None = None,
+        default_max_per_repo: int = 2,
     ) -> tuple[list[QueueRunSnapshot], dict[str, list[str]]]:
         """Discover runs across `registry.json` and all configured repo `.factory/runs/*`."""
         registry = self.load_registry()
@@ -372,9 +380,33 @@ class QueueStore:
                         candidates_by_dir.setdefault(child.resolve(), (child.name, repo_name, None))
 
         fallback_cfg_cache: dict[Path, RepoConfig | None] = {}
+        identity_cache: dict[Path, tuple[str | None, str | None]] = {}
         configs_by_root = {
             Path(rc.root).expanduser().resolve(): rc for rc in repo_configs.values()
         }
+
+        def _resolve_identity(
+            store: RunStore, run_dir: Path, rcfg: RepoConfig | None, repo_label: str
+        ) -> tuple[str, bool, int]:
+            cand_root: Path | None = None
+            if rcfg is not None and rcfg.root:
+                cand_root = Path(rcfg.root).expanduser().resolve()
+            elif store.intake_path.is_file():
+                with contextlib.suppress(StoreCorruptionError, ValueError, OSError):
+                    loaded_intake = store.load_intake()
+                    if loaded_intake.target_repo.root:
+                        cand_root = Path(loaded_intake.target_repo.root).expanduser().resolve()
+            if cand_root is None and run_dir.parent.name == "runs" and run_dir.parent.parent.name == ".factory":
+                cand_root = run_dir.parent.parent.parent.resolve()
+            ident: str | None = None
+            if cand_root is not None:
+                if cand_root not in identity_cache:
+                    identity_cache[cand_root] = resolve_repo_identity(cand_root)
+                ident = identity_cache[cand_root][0]
+            if ident is not None:
+                cap = rcfg.queue.max_concurrent_runs_per_repo if rcfg is not None else default_max_per_repo
+                return ident, True, cap
+            return f"unresolved:{cand_root or repo_label or run_dir}", False, 1
 
         snapshots: list[QueueRunSnapshot] = []
         dirs_by_run_id: dict[str, list[str]] = {}
@@ -398,12 +430,15 @@ class QueueStore:
                     repo_names=(fallback_repo,), config_path=config_path,
                     root_cfg_cache=fallback_cfg_cache, configs_by_root=configs_by_root,
                 )
+                repo_id, id_ok, max_per_repo = _resolve_identity(store, resolved_dir, rcfg, fallback_repo)
                 snap = QueueRunSnapshot(
                     run_id=fallback_id, repo_name=fallback_repo, run_dir=str(resolved_dir),
                     state=State.ESCALATED,
                     weight=rcfg.queue.weight if rcfg is not None else 1,
                     concurrency_group=rcfg.queue.concurrency_group if rcfg is not None else None,
                     is_locked=is_locked, dispatched_pid=dispatched_pid, corrupt_error=str(exc),
+                    repo_identity=repo_id, repo_identity_resolved=id_ok,
+                    max_concurrent_runs_per_repo=max_per_repo,
                 )
             else:
                 repo_name = state.repo_name or fallback_repo
@@ -412,6 +447,9 @@ class QueueStore:
                     repo_names=(repo_name, fallback_repo), config_path=config_path,
                     root_cfg_cache=fallback_cfg_cache, configs_by_root=configs_by_root,
                 )
+                repo_id, id_ok, max_per_repo = _resolve_identity(store, resolved_dir, rcfg, repo_name)
+                wt_real = resolve_worktree_real_path(state.worktree_path)
+                branch = state.branch or (resolve_worktree_branch(wt_real) if wt_real else None)
                 snap = QueueRunSnapshot(
                     run_id=state.run_id, repo_name=repo_name, run_dir=str(resolved_dir),
                     state=state.state, depends_on=list(state.depends_on),
@@ -423,6 +461,9 @@ class QueueStore:
                     is_locked=is_locked, dispatched_pid=dispatched_pid,
                     escalation_code=state.escalation.code if state.escalation else None,
                     escalation_reason=state.escalation.reason if state.escalation else None,
+                    repo_identity=repo_id, repo_identity_resolved=id_ok,
+                    max_concurrent_runs_per_repo=max_per_repo,
+                    worktree_path=wt_real, branch=branch, phase_wait=state.phase_wait,
                 )
             snapshots.append(snap)
             dirs_by_run_id.setdefault(snap.run_id, []).append(snap.run_dir)

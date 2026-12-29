@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 
+from factory.concurrency_models import PhaseWaitState
 from factory.machine import apply_resume, escalate, on_workspace_ready
 from factory.models import RepoConfig, RunState
 from factory.queue_models import QueueRunSnapshot, QueueValidationError
@@ -34,7 +35,19 @@ def _snap(
     escalation_code: str | None = None,
     escalation_reason: str | None = None,
     corrupt_error: str | None = None,
+    repo_identity: str | None = None,
+    repo_identity_resolved: bool = True,
+    max_concurrent_runs_per_repo: int = 2,
+    worktree_path: str | None = None,
+    branch: str | None = None,
+    phase_wait: PhaseWaitState | None = None,
+    resume_target_state: State | None = None,
 ) -> QueueRunSnapshot:
+    resolved_identity = (
+        f"/git/{repo}/.git"
+        if (repo_identity is None and repo_identity_resolved)
+        else (repo_identity or "")
+    )
     return QueueRunSnapshot(
         run_id=run_id,
         repo_name=repo,
@@ -44,6 +57,7 @@ def _snap(
         created_at=created_at,
         updated_at=created_at,
         queued_at=queued_at,
+        resume_target_state=resume_target_state,
         weight=weight,
         concurrency_group=concurrency_group,
         is_locked=is_locked,
@@ -51,6 +65,12 @@ def _snap(
         escalation_code=escalation_code,
         escalation_reason=escalation_reason,
         corrupt_error=corrupt_error,
+        repo_identity=resolved_identity,
+        repo_identity_resolved=repo_identity_resolved,
+        max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
+        worktree_path=worktree_path,
+        branch=branch,
+        phase_wait=phase_wait,
     )
 
 
@@ -193,7 +213,7 @@ class TestQueueScheduler(unittest.TestCase):
     def test_concurrency_invariants_fifo_repo_mutex_group_mutex_and_antistarvation(self) -> None:
         # 1) Same-repo mutex, concurrency_group mutex, FIFO tie-breaking, and non-running states
         runs = [
-            # Running in traceboard (heavy-web, weight=1)
+            # Running in traceboard (heavy-web, weight=1, explicit per-repo cap=1)
             _snap(
                 "run-active",
                 repo="traceboard",
@@ -201,12 +221,13 @@ class TestQueueScheduler(unittest.TestCase):
                 weight=1,
                 concurrency_group="heavy-web",
                 is_locked=True,
+                max_concurrent_runs_per_repo=1,
             ),
             # Non-running states (and idle DESIGN_FROZEN) must NOT consume slots or block repos/groups
-            _snap("run-designing", repo="repo-x", state=State.DESIGNING, is_locked=True),
-            _snap("run-frozen-idle", repo="repo-y", state=State.DESIGN_FROZEN, is_locked=False),
-            _snap("run-paused", repo="repo-z", state=State.WAITING_HUMAN, is_locked=True),
-            _snap("run-merged", repo="repo-m", state=State.MERGED, is_locked=True),
+            _snap("run-designing", repo="repo-x", state=State.DESIGNING, is_locked=True, max_concurrent_runs_per_repo=1),
+            _snap("run-frozen-idle", repo="repo-y", state=State.DESIGN_FROZEN, is_locked=False, max_concurrent_runs_per_repo=1),
+            _snap("run-paused", repo="repo-z", state=State.WAITING_HUMAN, is_locked=True, max_concurrent_runs_per_repo=1),
+            _snap("run-merged", repo="repo-m", state=State.MERGED, is_locked=True, max_concurrent_runs_per_repo=1),
             # QUEUED with dispatched_pid (launching lease) consumes slot and is NOT re-dispatched
             _snap(
                 "run-launching",
@@ -214,18 +235,20 @@ class TestQueueScheduler(unittest.TestCase):
                 state=State.QUEUED,
                 weight=1,
                 dispatched_pid=99999,
+                max_concurrent_runs_per_repo=1,
             ),
             # Queued candidates:
-            _snap("q-same-repo", repo="traceboard", queued_at="2026-12-29T00:01:00Z"),
+            _snap("q-same-repo", repo="traceboard", queued_at="2026-12-29T00:01:00Z", concurrency_group="heavy-web", max_concurrent_runs_per_repo=1),
             _snap(
                 "q-same-group",
                 repo="winwin",
                 concurrency_group="heavy-web",
                 queued_at="2026-12-29T00:01:00Z",
+                max_concurrent_runs_per_repo=1,
             ),
-            _snap("q-ok-b", repo="code-swarm-review", queued_at="2026-12-29T00:02:00Z"),
-            _snap("q-ok-a", repo="repo-x", queued_at="2026-12-29T00:02:00Z"),
-            _snap("q-limit", repo="repo-y", queued_at="2026-12-29T00:03:00Z"),
+            _snap("q-ok-b", repo="code-swarm-review", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=1),
+            _snap("q-ok-a", repo="repo-x", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=1),
+            _snap("q-limit", repo="repo-y", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=1),
         ]
         plan = evaluate_queue_and_plan(runs, max_concurrent_runs=3)
         # used_weight = 2 (run-active + run-launching), remaining capacity = 1
@@ -279,6 +302,7 @@ class TestQueueScheduler(unittest.TestCase):
                         weight=1 + _next_int(2),
                         concurrency_group=grp,
                         is_locked=True,
+                        max_concurrent_runs_per_repo=1,
                     )
                 )
             for j in range(1 + _next_int(8)):
@@ -290,9 +314,12 @@ class TestQueueScheduler(unittest.TestCase):
                         weight=1 + _next_int(4),
                         concurrency_group=groups[_next_int(len(groups))],
                         queued_at=f"2026-12-29T00:0{_next_int(10)}:00Z",
+                        max_concurrent_runs_per_repo=1,
                     )
                 )
-            p = evaluate_queue_and_plan(trial_runs, max_concurrent_runs=max_conc)
+            p = evaluate_queue_and_plan(
+                trial_runs, max_concurrent_runs=max_conc, max_concurrent_runs_per_repo=1
+            )
             by_id = {r.run_id: r for r in trial_runs}
             active_plus_dispatched = [
                 by_id[r["run_id"]] for r in p.status.running
@@ -432,18 +459,21 @@ class TestQueueScheduler(unittest.TestCase):
                 dispatched_pid=None,
                 weight=1,
                 queued_at="2026-12-29T00:01:00Z",
+                max_concurrent_runs_per_repo=1,
             ),
             _snap(
                 "Q-SAME-REPO",
                 repo="repo-a",
                 state=State.QUEUED,
                 queued_at="2026-12-29T00:02:00Z",
+                max_concurrent_runs_per_repo=1,
             ),
             _snap(
                 "Q-OTHER",
                 repo="repo-b",
                 state=State.QUEUED,
                 queued_at="2026-12-29T00:03:00Z",
+                max_concurrent_runs_per_repo=1,
             ),
         ]
         plan = evaluate_queue_and_plan(runs, max_concurrent_runs=1)
@@ -503,11 +533,11 @@ class TestQueueScheduler(unittest.TestCase):
 
     def test_design_frozen_locked_or_dispatched_occupies_running_slot(self) -> None:
         runs = [
-            _snap("DF-LOCKED", repo="repo-a", state=State.DESIGN_FROZEN, is_locked=True, weight=1),
-            _snap("DF-DISPATCHED", repo="repo-b", state=State.DESIGN_FROZEN, dispatched_pid=4242, weight=2),
-            _snap("DF-IDLE", repo="repo-c", state=State.DESIGN_FROZEN, is_locked=False, dispatched_pid=None, weight=1),
-            _snap("Q-SAME-REPO", repo="repo-a", state=State.QUEUED, queued_at="2026-12-29T00:01:00Z"),
-            _snap("Q-OVER-LIMIT", repo="repo-d", state=State.QUEUED, queued_at="2026-12-29T00:02:00Z"),
+            _snap("DF-LOCKED", repo="repo-a", state=State.DESIGN_FROZEN, is_locked=True, weight=1, max_concurrent_runs_per_repo=1),
+            _snap("DF-DISPATCHED", repo="repo-b", state=State.DESIGN_FROZEN, dispatched_pid=4242, weight=2, max_concurrent_runs_per_repo=1),
+            _snap("DF-IDLE", repo="repo-c", state=State.DESIGN_FROZEN, is_locked=False, dispatched_pid=None, weight=1, max_concurrent_runs_per_repo=1),
+            _snap("Q-SAME-REPO", repo="repo-a", state=State.QUEUED, queued_at="2026-12-29T00:01:00Z", max_concurrent_runs_per_repo=1),
+            _snap("Q-OVER-LIMIT", repo="repo-d", state=State.QUEUED, queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=1),
         ]
         plan = evaluate_queue_and_plan(runs, max_concurrent_runs=3)
         running_ids = {r["run_id"] for r in plan.status.running}
@@ -556,6 +586,319 @@ class TestQueueScheduler(unittest.TestCase):
         )
         self.assertEqual(parked.state, State.QUEUED)
         self.assertEqual(parked.resume_target_state, State.VERIFYING)
+
+    def test_same_repo_allows_two_concurrent_blocks_third_and_fills_other_repo(self) -> None:
+        runs = [
+            _snap("A", repo="repo-a", queued_at="2026-12-29T00:01:00Z", max_concurrent_runs_per_repo=2),
+            _snap("B", repo="repo-a", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=2),
+            _snap("C", repo="repo-a", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=2),
+            _snap("D", repo="repo-b", queued_at="2026-12-29T00:04:00Z", max_concurrent_runs_per_repo=2),
+            _snap("E", repo="repo-b", queued_at="2026-12-29T00:05:00Z", max_concurrent_runs_per_repo=2),
+        ]
+        plan = evaluate_queue_and_plan(
+            runs,
+            max_concurrent_runs=4,
+            max_concurrent_runs_per_repo=2,
+            max_concurrent_verifications=2,
+            pre_verify_merge_wait_sec=60,
+        )
+        self.assertEqual(plan.dispatch_run_ids, ["A", "B", "D", "E"])
+        self.assertEqual(plan.blocked_reasons, {"C": "REPO_BUSY"})
+        c_view = next(q for q in plan.status.queued if q.run_id == "C")
+        self.assertEqual(c_view.blocking_runs, ["A", "B"])
+        self.assertEqual(plan.status.max_concurrent_runs_per_repo, 2)
+        self.assertEqual(plan.status.max_concurrent_verifications, 2)
+        self.assertEqual(plan.status.pre_verify_merge_wait_sec, 60)
+        self.assertIn("/git/repo-a/.git", plan.status.repo_usage)
+
+        # heavy-web group still allows at most 1 active run across the group
+        web_runs = [
+            _snap("W1", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:01:00Z", max_concurrent_runs_per_repo=2),
+            _snap("W2", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=2),
+            _snap("W3", repo="winwin", concurrency_group="heavy-web", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=2),
+        ]
+        web_plan = evaluate_queue_and_plan(web_runs, max_concurrent_runs=4, max_concurrent_runs_per_repo=2)
+        self.assertEqual(web_plan.dispatch_run_ids, ["W1"])
+        self.assertEqual(web_plan.blocked_reasons["W2"], "CONCURRENCY_GROUP_BUSY")
+        self.assertEqual(web_plan.blocked_reasons["W3"], "CONCURRENCY_GROUP_BUSY")
+
+        # Running entry carries repo_identity and phase_wait.to_dict() when present
+        pw = PhaseWaitState(kind="verify_slot", started_at="2026-12-29T00:05:00Z", holders=["X"], resource_key="verify")
+        running_plan = evaluate_queue_and_plan(
+            [_snap("R1", repo="repo-a", state=State.VERIFYING, is_locked=True, phase_wait=pw)],
+            max_concurrent_runs=4,
+        )
+        self.assertEqual(running_plan.status.running[0]["repo_identity"], "/git/repo-a/.git")
+        self.assertEqual(running_plan.status.running[0]["phase_wait"]["kind"], "verify_slot")
+
+    def test_repo_identity_alias_conflict_and_unresolved_identity_cap(self) -> None:
+        from factory.queue_policy import RepoPolicyEntry
+
+        shared_id = "/srv/git/shared-repo/.git"
+        # 1) Conflicting max_concurrent_runs_per_repo across aliases sharing repo_identity
+        runs_cap_conflict = [
+            _snap("A1", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, queued_at="2026-12-29T00:01:00Z"),
+            _snap("A2", repo="repo-a-alias", repo_identity=shared_id, max_concurrent_runs_per_repo=1, queued_at="2026-12-29T00:02:00Z"),
+            _snap("OTHER", repo="repo-other", queued_at="2026-12-29T00:03:00Z"),
+        ]
+        plan1 = evaluate_queue_and_plan(runs_cap_conflict, max_concurrent_runs=4)
+        self.assertEqual(plan1.dispatch_run_ids, ["OTHER"])
+        self.assertEqual(plan1.blocked_reasons["A1"], "REPO_CONFIG_CONFLICT")
+        self.assertEqual(plan1.blocked_reasons["A2"], "REPO_CONFIG_CONFLICT")
+        self.assertEqual(len(plan1.status.config_conflicts), 1)
+        self.assertEqual(plan1.status.config_conflicts[0]["repo_identity"], shared_id)
+
+        # 2) Conflicting weight or concurrency_group via registered_policies blocks even a single candidate
+        policies = [
+            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, None),
+            RepoPolicyEntry("repo-a-symlink", shared_id, True, 2, 2, "heavy-web"),
+        ]
+        plan2 = evaluate_queue_and_plan(
+            [_snap("ONLY-ONE", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, weight=1)],
+            max_concurrent_runs=4,
+            registered_policies=policies,
+        )
+        self.assertEqual(plan2.dispatch_run_ids, [])
+        self.assertEqual(plan2.blocked_reasons["ONLY-ONE"], "REPO_CONFIG_CONFLICT")
+        self.assertEqual(len(plan2.status.config_conflicts), 1)
+        self.assertIn("weight", plan2.status.config_conflicts[0]["conflicting_fields"])
+        self.assertIn("concurrency_group", plan2.status.config_conflicts[0]["conflicting_fields"])
+
+        # 2b) Same (repo_name, cap, weight) differing only by concurrency_group None vs non-None must sort cleanly
+        group_only_policies = [
+            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, None),
+            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, "heavy-web"),
+        ]
+        plan2b = evaluate_queue_and_plan(
+            [_snap("GRP-ONLY", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, weight=1)],
+            max_concurrent_runs=4,
+            registered_policies=group_only_policies,
+        )
+        self.assertEqual(plan2b.dispatch_run_ids, [])
+        self.assertEqual(plan2b.blocked_reasons["GRP-ONLY"], "REPO_CONFIG_CONFLICT")
+        self.assertEqual(plan2b.status.config_conflicts[0]["conflicting_fields"], ["concurrency_group"])
+        self.assertEqual(
+            [e["concurrency_group"] for e in plan2b.status.config_conflicts[0]["entries"]],
+            [None, "heavy-web"],
+        )
+
+        # 3) Unresolved repo_identity forces effective cap to 1 even if max_concurrent_runs_per_repo=3
+        unresolved_runs = [
+            _snap(
+                "U1",
+                repo="repo-unres",
+                repo_identity="",
+                repo_identity_resolved=False,
+                max_concurrent_runs_per_repo=3,
+                queued_at="2026-12-29T00:01:00Z",
+            ),
+            _snap(
+                "U2",
+                repo="repo-unres",
+                repo_identity="",
+                repo_identity_resolved=False,
+                max_concurrent_runs_per_repo=3,
+                queued_at="2026-12-29T00:02:00Z",
+            ),
+        ]
+        plan3 = evaluate_queue_and_plan(unresolved_runs, max_concurrent_runs=4)
+        self.assertEqual(plan3.dispatch_run_ids, ["U1"])
+        self.assertEqual(plan3.blocked_reasons["U2"], "REPO_BUSY")
+        self.assertIn("unresolved:repo-unres", plan3.status.repo_usage)
+        self.assertEqual(plan3.status.repo_usage["unresolved:repo-unres"]["max_concurrent_runs_per_repo"], 1)
+
+    def test_workspace_and_branch_conflict_preserves_paused_ownership(self) -> None:
+        # Paused WAITING_HUMAN owns worktree_path="/tmp/wt1"; ESCALATED owns (repo-a, "feat/x")
+        runs_paused = [
+            _snap("P-WT", repo="repo-a", state=State.WAITING_HUMAN, worktree_path="/tmp/wt1"),
+            _snap("P-BR", repo="repo-a", state=State.ESCALATED, branch="feat/x"),
+            _snap("Q-WT", repo="repo-a", state=State.QUEUED, worktree_path="/tmp/wt1/", queued_at="2026-12-29T00:01:00Z"),
+            _snap("Q-BR", repo="repo-a", state=State.QUEUED, branch="feat/x", queued_at="2026-12-29T00:02:00Z"),
+            _snap("Q-OK", repo="repo-a", state=State.QUEUED, worktree_path="/tmp/wt2", branch="feat/y", queued_at="2026-12-29T00:03:00Z"),
+        ]
+        plan_paused = evaluate_queue_and_plan(runs_paused, max_concurrent_runs=4)
+        self.assertEqual(plan_paused.dispatch_run_ids, ["Q-OK"])
+        self.assertEqual(plan_paused.blocked_reasons["Q-WT"], "WORKTREE_CONFLICT")
+        self.assertEqual(plan_paused.blocked_reasons["Q-BR"], "BRANCH_CONFLICT")
+        q_wt_view = next(q for q in plan_paused.status.queued if q.run_id == "Q-WT")
+        q_br_view = next(q for q in plan_paused.status.queued if q.run_id == "Q-BR")
+        self.assertEqual(q_wt_view.blocking_runs, ["P-WT"])
+        self.assertEqual(q_br_view.blocking_runs, ["P-BR"])
+
+        # Once owners reach MERGED / ABORTED, ownership is released and candidates dispatch
+        runs_released = [
+            _snap("P-WT", repo="repo-a", state=State.MERGED, worktree_path="/tmp/wt1"),
+            _snap("P-BR", repo="repo-a", state=State.ABORTED, branch="feat/x"),
+            _snap("Q-WT", repo="repo-a", state=State.QUEUED, worktree_path="/tmp/wt1", queued_at="2026-12-29T00:01:00Z"),
+            _snap("Q-BR", repo="repo-a", state=State.QUEUED, branch="feat/x", queued_at="2026-12-29T00:02:00Z"),
+        ]
+        plan_released = evaluate_queue_and_plan(runs_released, max_concurrent_runs=4)
+        self.assertEqual(plan_released.dispatch_run_ids, ["Q-WT", "Q-BR"])
+
+        # Two unstarted queued runs sharing the same worktree: FIFO first wins, second gets WORKTREE_CONFLICT
+        runs_pair = [
+            _snap("Q1", repo="repo-a", state=State.QUEUED, worktree_path="/tmp/shared-wt", queued_at="2026-12-29T00:01:00Z"),
+            _snap("Q2", repo="repo-a", state=State.QUEUED, worktree_path="/tmp/shared-wt", queued_at="2026-12-29T00:02:00Z"),
+        ]
+        plan_pair = evaluate_queue_and_plan(runs_pair, max_concurrent_runs=4)
+        self.assertEqual(plan_pair.dispatch_run_ids, ["Q1"])
+        self.assertEqual(plan_pair.blocked_reasons["Q2"], "WORKTREE_CONFLICT")
+
+    def test_randomized_phase_aware_scheduling_invariants(self) -> None:
+        from factory.queue_policy import effective_per_repo_cap, effective_repo_key
+
+        seed = 20261229
+
+        def _next_int(mod: int) -> int:
+            nonlocal seed
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            return seed % mod
+
+        identities = [
+            ("r1", "/git/id-1/.git", True),
+            ("r1-alias", "/git/id-1/.git", True),
+            ("r2", "/git/id-2/.git", True),
+            ("r3", "/git/id-3/.git", True),
+            ("r4", "", False),
+        ]
+        groups = [None, None, None, "heavy-web", "db-lock"]
+        worktrees = [None, None, "/tmp/wt-a", "/tmp/wt-b", "/tmp/wt-c"]
+        branches = [None, None, "feat/alpha", "feat/beta"]
+
+        for trial in range(80):
+            max_conc = 1 + _next_int(6)
+            # Choose per-identity canonical policy (and occasionally inject an alias conflict on id-1)
+            inject_conflict = (trial % 7 == 0)
+            id_policy: dict[str, tuple[int, int, str | None]] = {}
+            for _, ident, resolved in identities:
+                key = ident if resolved else "unresolved:r4"
+                if key not in id_policy:
+                    id_policy[key] = (1 + _next_int(3), 1 + _next_int(3), groups[_next_int(len(groups))])
+
+            trial_runs: list[QueueRunSnapshot] = []
+            # Create 0-2 paused runs that own worktrees/branches
+            for p_idx in range(_next_int(3)):
+                rname, ident, resolved = identities[_next_int(len(identities))]
+                key = ident if resolved else f"unresolved:{rname}"
+                cap, w, grp = id_policy[key]
+                trial_runs.append(
+                    _snap(
+                        f"t{trial}-p-{p_idx}",
+                        repo=rname,
+                        repo_identity=ident,
+                        repo_identity_resolved=resolved,
+                        state=State.WAITING_HUMAN if p_idx % 2 == 0 else State.ESCALATED,
+                        max_concurrent_runs_per_repo=cap,
+                        weight=w,
+                        concurrency_group=grp,
+                        worktree_path=worktrees[_next_int(len(worktrees))],
+                        branch=branches[_next_int(len(branches))],
+                    )
+                )
+
+            # Create 0-2 already running runs (respecting valid starting state)
+            running_ids: list[str] = []
+            for r_idx in range(_next_int(3)):
+                rname, ident, resolved = identities[_next_int(len(identities))]
+                key = ident if resolved else f"unresolved:{rname}"
+                cap, w, grp = id_policy[key]
+                trial_runs.append(
+                    _snap(
+                        f"t{trial}-run-{r_idx}",
+                        repo=rname,
+                        repo_identity=ident,
+                        repo_identity_resolved=resolved,
+                        state=State.IMPLEMENTING,
+                        is_locked=True,
+                        max_concurrent_runs_per_repo=cap,
+                        weight=w,
+                        concurrency_group=grp,
+                        worktree_path=f"/tmp/run-wt-{trial}-{r_idx}",
+                        branch=f"factory/run-{trial}-{r_idx}",
+                    )
+                )
+                running_ids.append(f"t{trial}-run-{r_idx}")
+
+            # Create 2-10 queued candidates
+            for q_idx in range(2 + _next_int(9)):
+                rname, ident, resolved = identities[_next_int(len(identities))]
+                key = ident if resolved else f"unresolved:{rname}"
+                cap, w, grp = id_policy[key]
+                if inject_conflict and rname == "r1-alias":
+                    cap = 1 if cap != 1 else 2
+                deps = [running_ids[0]] if (running_ids and _next_int(5) == 0) else []
+                trial_runs.append(
+                    _snap(
+                        f"t{trial}-q-{q_idx}",
+                        repo=rname,
+                        repo_identity=ident,
+                        repo_identity_resolved=resolved,
+                        state=State.QUEUED,
+                        depends_on=deps,
+                        max_concurrent_runs_per_repo=cap,
+                        weight=w,
+                        concurrency_group=grp,
+                        worktree_path=worktrees[_next_int(len(worktrees))],
+                        branch=branches[_next_int(len(branches))],
+                        queued_at=f"2026-12-29T00:0{_next_int(10)}:00Z",
+                    )
+                )
+
+            plan = evaluate_queue_and_plan(trial_runs, max_concurrent_runs=max_conc)
+            by_id = {r.run_id: r for r in trial_runs}
+            conflicted_ids = {c["repo_identity"] for c in plan.status.config_conflicts}
+            running_snaps = [by_id[r["run_id"]] for r in plan.status.running]
+            dispatched_snaps = [by_id[rid] for rid in plan.dispatch_run_ids]
+            combined = running_snaps + dispatched_snaps
+
+            # 1) No conflicted identity is ever dispatched
+            for d in dispatched_snaps:
+                self.assertNotIn(effective_repo_key(d), conflicted_ids)
+
+            # 2) Per-identity cap holds for every dispatched run's identity
+            id_counts: dict[str, int] = {}
+            for s in combined:
+                k = effective_repo_key(s)
+                id_counts[k] = id_counts.get(k, 0) + 1
+            for d in dispatched_snaps:
+                k = effective_repo_key(d)
+                self.assertLessEqual(id_counts[k], effective_per_repo_cap(d))
+
+            # 3) Group mutex holds for every dispatched run's group
+            grp_counts: dict[str, int] = {}
+            for s in combined:
+                if s.concurrency_group:
+                    grp_counts[s.concurrency_group] = grp_counts.get(s.concurrency_group, 0) + 1
+            for d in dispatched_snaps:
+                if d.concurrency_group:
+                    self.assertLessEqual(grp_counts[d.concurrency_group], 1)
+
+            # 4) No duplicate worktree or (repo_identity, branch) among non-terminal owners + dispatched
+            paused_snaps = [r for r in trial_runs if r.state in {State.WAITING_HUMAN, State.ESCALATED}]
+            wt_seen: set[str] = set()
+            br_seen: set[tuple[str, str]] = set()
+            for owner in paused_snaps + running_snaps:
+                if owner.worktree_path:
+                    wt_seen.add(owner.worktree_path.rstrip("/"))
+                if owner.branch:
+                    br_seen.add((effective_repo_key(owner), owner.branch))
+            for d in dispatched_snaps:
+                if d.worktree_path:
+                    wt = d.worktree_path.rstrip("/")
+                    self.assertNotIn(wt, wt_seen)
+                    wt_seen.add(wt)
+                if d.branch:
+                    br_key = (effective_repo_key(d), d.branch)
+                    self.assertNotIn(br_key, br_seen)
+                    br_seen.add(br_key)
+
+            # 5) Total weight <= max_conc unless single anti-starvation dispatch on empty running set
+            total_w = sum(max(1, s.weight) for s in combined)
+            if dispatched_snaps:
+                if len(running_snaps) == 0 and len(dispatched_snaps) == 1:
+                    self.assertGreaterEqual(total_w, 1)
+                else:
+                    self.assertLessEqual(total_w, max_conc)
 
 
 if __name__ == "__main__":

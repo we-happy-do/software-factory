@@ -8,7 +8,7 @@
 
 ## 状态机与编排
 
-- [状态机、预算熔断与合入终检](./state-machine-and-gates.md)：16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+- [状态机、预算熔断与合入终检](./state-machine-and-gates.md)：16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 
 ## 集成与适配
 

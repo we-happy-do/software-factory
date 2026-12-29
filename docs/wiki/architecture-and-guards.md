@@ -20,11 +20,11 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 
 | 层级 | 模块清单 | 允许依赖 | 职责与物理边界 |
 | :--- | :--- | :--- | :--- |
-| **L0 绝对叶子与契约** | `factory` (`__init__`), `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 纯数据模型、16+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
-| **L1 底层边界与基础设施** | `store`, `queue_store`, `repo_registry`, `git_ops`, `cmd_runner`, `notify` | L0 + L1 | 原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、Git/worktree/追加提交/红线/印章、受控子命令日志、桌面通知 |
-| **L2 纯核心引擎** | `machine`, `queue_scheduler`, `csr_bridge`, `context_pack` | L0 + L2 | 100% 离线确定性状态机推进、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
+| **L0 绝对叶子与契约** | `factory` (`__init__`), `model_base`, `concurrency_models`, `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 通用序列化基类、阶段等待与并发指标模型、纯数据模型、16+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
+| **L1 底层边界与基础设施** | `store`, `queue_store`, `repo_registry`, `repo_identity`, `phase_locks`, `git_ops`, `cmd_runner`, `notify` | L0 + L1 | 原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 验证槽与同仓合入锁、Git/worktree/追加提交/红线/印章、受控子命令日志、桌面通知 |
+| **L2 纯核心引擎** | `machine`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
 | **L3 外部平台适配层** | `runner`, `runner.paseo`, `runner.paseo_helpers`, `scm`, `scm.github` | L0 + L1 + L3 | `paseo` CLI 严格收口于 `factory/runner/paseo.py`（`runner.paseo_helpers` 仅含纯 JSON/校验辅助，零 `paseo` CLI 与 `subprocess` 调用，`ARCH-005`），`gh` CLI 严格收口于 `factory/scm/github.py`；禁反向依赖 L2/L4 |
-| **L4 编排入口与 CLI** | `engine`, `engine_stages`, `engine_helpers`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `cli`, `cli_stubs` | L0–L4 | 后台确定性编排循环、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
+| **L4 编排入口与 CLI** | `engine`, `engine_concurrency`, `engine_stages`, `engine_helpers`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs` | L0–L4 | 后台确定性编排循环、阶段感知并发协调与去重指标落盘、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
 
 ## 3. 机器架构守卫（ARCH-001–ARCH-009）
 
@@ -37,5 +37,5 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 - **`ARCH-005` `paseo` CLI 隔离**：`paseo` 子进程调用与探测仅限 `factory/runner/paseo.py`（配置字面量比较与枚举不受影响）。
 - **`ARCH-006` 源文件行数与逃生舱棘轮**：所有 `factory/**/*.py` 默认不超过 500 行，逃生舱注释（`# noqa` / `# type: ignore`）上限为 0；放宽基线必须先征得人工同意。
 - **`ARCH-007` 密钥文件读取红线**：拦截硬编码读取 `.env` / `.env.*`（放行 `.env.example` / `.env.sample`）或 `.config.json`。
-- **`ARCH-008` 配置模板有效性**：校验 [repos.example.json](../../config/repos.example.json) 的 `version`/`defaults`（含 `defaults.queue` 配额字段）/ `repos` 结构与四仓默认配置（含 `traceboard`/`winwin` 的 `heavy-web` 并发组）。
+- **`ARCH-008` 配置模板有效性**：校验 [repos.example.json](../../config/repos.example.json) 的 `version`/`defaults`（含 `defaults.queue` 完整字段与默认值：`max_concurrent_runs=4`、`max_concurrent_runs_per_repo=2`、`max_concurrent_verifications=2`、`pre_verify_merge_wait_sec=60`、`weight`、`concurrency_group`、`auto_pull_on_merge`）/ `repos` 结构与四仓默认配置（含 `traceboard`/`winwin` 的 `heavy-web` 并发组）。
 - **`ARCH-009` Skill Frontmatter 契约**：校验 `skills/*/SKILL.md`（存在时）具备合法 YAML frontmatter 及必填非空 `name` 与 `description`。

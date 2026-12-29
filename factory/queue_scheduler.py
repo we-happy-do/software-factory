@@ -16,20 +16,19 @@ from factory.queue_models import (
     QueueStatusSnapshot,
     QueueValidationError,
 )
+from factory.queue_policy import (
+    CapacityTracker,
+    RepoPolicyEntry,
+    effective_repo_key,
+    fifo_key,
+)
 from factory.states import (
-    ACTIVE_STATES,
     PAUSED_STATES,
     InvalidTransitionError,
     State,
     assert_transition,
 )
 
-_EXECUTION_STATES: frozenset[State] = ACTIVE_STATES - {
-    State.INTAKE,
-    State.DESIGNING,
-    State.DESIGN_FROZEN,
-    State.QUEUED,
-}
 _BLOCK_SEVERITY: dict[str, int] = {
     "WAITING_DEPENDENCY": 1,
     "BLOCKED_UPSTREAM_PAUSED": 2,
@@ -136,7 +135,7 @@ def enqueue_run(
     if state.state != State.QUEUED:
         assert_transition(state.state, State.QUEUED)
     nxt = copy.deepcopy(state)
-    nxt.state, nxt.active_agent = State.QUEUED, None
+    nxt.state, nxt.active_agent, nxt.phase_wait = State.QUEUED, None, None
     if depends_on is not None:
         nxt.depends_on = merge_depends_on(state.depends_on, depends_on)
     nxt.queued_at = state.queued_at if (state.state == State.QUEUED and state.queued_at) else ts
@@ -180,7 +179,7 @@ def park_resumed_in_queue(
     nxt = copy.deepcopy(resumed_state)
     nxt.state = State.QUEUED
     nxt.resume_target_state = target_state
-    nxt.queued_at, nxt.queue_block_reason, nxt.active_agent, nxt.updated_at = ts, block_reason, None, ts
+    nxt.queued_at, nxt.queue_block_reason, nxt.active_agent, nxt.phase_wait, nxt.updated_at = ts, block_reason, None, None, ts
     entry: dict[str, Any] = {
         "from": paused_state.state.value,
         "to": State.QUEUED.value,
@@ -211,25 +210,11 @@ def activate_queued_resume(state: RunState) -> RunState:
     assert_transition(State.QUEUED, target)
     nxt = copy.deepcopy(state)
     nxt.state = target
-    nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = nxt.active_agent = None
+    nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = nxt.active_agent = nxt.phase_wait = None
     nxt.history.append(
         {"from": State.QUEUED.value, "to": target.value, "event": "activate_queued_resume"}
     )
     return nxt
-
-
-def _fifo_key(snap: QueueRunSnapshot) -> tuple[str, str]:
-    return (snap.queued_at or snap.created_at, snap.run_id)
-
-
-def _is_running_slot(snap: QueueRunSnapshot) -> bool:
-    if snap.corrupt_error is not None:
-        return False
-    if snap.state in _EXECUTION_STATES and (snap.is_locked or snap.dispatched_pid is not None):
-        return True
-    return snap.state in {State.QUEUED, State.DESIGN_FROZEN} and (
-        snap.is_locked or snap.dispatched_pid is not None
-    )
 
 
 def trace_dependency_blockers(
@@ -335,45 +320,40 @@ def evaluate_queue_and_plan(
     runs: Sequence[QueueRunSnapshot],
     *,
     max_concurrent_runs: int,
+    max_concurrent_runs_per_repo: int = 2,
+    max_concurrent_verifications: int = 2,
+    pre_verify_merge_wait_sec: int = 60,
+    registered_policies: Sequence[RepoPolicyEntry] = (),
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
     exclude_run_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    phase_resources: Mapping[str, Any] | None = None,
 ) -> DispatchPlan:
     """Evaluate queue state and compute deterministic admission plan."""
-    if isinstance(max_concurrent_runs, bool) or not isinstance(max_concurrent_runs, int) or max_concurrent_runs < 1:
-        raise QueueValidationError(
-            "max_concurrent_runs must be an integer >= 1", code="INVALID_QUEUE_CONFIG"
-        )
-
-    amb_set = set(ambiguous_ids or ())
-    excl_set = set(exclude_run_ids)
+    tracker = CapacityTracker.from_runs(
+        runs, max_concurrent_runs=max_concurrent_runs,
+        registered_policies=registered_policies, exclude_run_ids=exclude_run_ids,
+    )
+    amb_set, excl_set = set(ambiguous_ids or ()), set(exclude_run_ids)
     by_id: dict[str, QueueRunSnapshot] = {r.run_id: r for r in runs}
-    running_runs = sorted((r for r in runs if _is_running_slot(r)), key=_fifo_key)
-    used_weight = sum(max(1, r.weight) for r in running_runs)
-    sim_used_weight = used_weight
-    busy_repos: dict[str, str] = {r.repo_name: r.run_id for r in running_runs}
-    busy_groups: dict[str, str] = {
-        r.concurrency_group: r.run_id for r in running_runs if r.concurrency_group
-    }
 
-    running_views: list[dict[str, Any]] = [
-        {
-            "run_id": r.run_id, "repo": r.repo_name, "state": r.state.value,
-            "weight": max(1, r.weight), "concurrency_group": r.concurrency_group,
-            "run_dir": r.run_dir,
+    running_views: list[dict[str, Any]] = []
+    for r in tracker.running_runs:
+        entry: dict[str, Any] = {
+            "run_id": r.run_id, "repo": r.repo_name, "repo_identity": effective_repo_key(r),
+            "state": r.state.value, "weight": max(1, r.weight),
+            "concurrency_group": r.concurrency_group, "run_dir": r.run_dir,
         }
-        for r in running_runs
-    ]
+        if r.phase_wait is not None:
+            entry["phase_wait"] = r.phase_wait.to_dict()
+        running_views.append(entry)
+
     candidates = sorted(
         (
-            r
-            for r in runs
-            if r.corrupt_error is None
-            and r.state == State.QUEUED
-            and not r.is_locked
-            and r.dispatched_pid is None
-            and r.run_id not in excl_set
+            r for r in runs
+            if r.corrupt_error is None and r.state == State.QUEUED
+            and not r.is_locked and r.dispatched_pid is None and r.run_id not in excl_set
         ),
-        key=_fifo_key,
+        key=fifo_key,
     )
 
     dispatch_run_ids: list[str] = []
@@ -390,39 +370,23 @@ def evaluate_queue_and_plan(
                 blocker_meta.setdefault(rb.run_id, rb)
                 blocker_affected.setdefault(rb.run_id, set()).add(cand.run_id)
 
-        eligible = False
-        blocking_reason: str | None = None
-        blocking_runs: list[str] = []
-
-        if cand.run_id in amb_set:
-            blocking_reason = "AMBIGUOUS_RUN_ID"
-        elif dep_reason is not None:
-            blocking_reason, blocking_runs = dep_reason, dep_blocking_runs
-        elif cand.repo_name in busy_repos:
-            blocking_reason, blocking_runs = "REPO_BUSY", [busy_repos[cand.repo_name]]
-        elif cand.concurrency_group and cand.concurrency_group in busy_groups:
-            blocking_reason, blocking_runs = "CONCURRENCY_GROUP_BUSY", [busy_groups[cand.concurrency_group]]
-        elif (sim_used_weight + cand_weight <= max_concurrent_runs) or (
-            sim_used_weight == 0 and cand_weight > max_concurrent_runs
-        ):
-            eligible = True
+        eligible, blocking_reason, blocking_runs = tracker.check_admission(
+            cand, dep_reason=dep_reason, dep_blockers=dep_blocking_runs, ambiguous=(cand.run_id in amb_set),
+        )
+        if eligible:
             dispatch_run_ids.append(cand.run_id)
-            sim_used_weight += cand_weight
-            busy_repos[cand.repo_name] = cand.run_id
-            if cand.concurrency_group:
-                busy_groups[cand.concurrency_group] = cand.run_id
-        else:
-            blocking_reason = "CONCURRENCY_LIMIT"
-
-        if blocking_reason is not None:
+            tracker.reserve(cand)
+        elif blocking_reason is not None:
             blocked_reasons[cand.run_id] = blocking_reason
+
         queued_views.append(
             QueueItemView(
                 run_id=cand.run_id, repo=cand.repo_name, state=cand.state.value,
                 depends_on=list(cand.depends_on), weight=cand_weight,
                 concurrency_group=cand.concurrency_group, eligible=eligible,
                 blocking_reason=blocking_reason, blocking_runs=blocking_runs,
-                root_blockers=root_blockers, queued_at=cand.queued_at, run_dir=cand.run_dir,
+                root_blockers=root_blockers, queued_at=cand.queued_at,
+                run_dir=cand.run_dir, repo_identity=effective_repo_key(cand),
             )
         )
 
@@ -434,10 +398,16 @@ def evaluate_queue_and_plan(
         for rb in (blocker_meta[rid] for rid in sorted(blocker_meta))
     ]
     status = QueueStatusSnapshot(
-        max_concurrent_runs=max_concurrent_runs, used_weight=used_weight,
+        max_concurrent_runs=max_concurrent_runs, used_weight=tracker.initial_used_weight,
         running_count=len(running_views), queued_count=len(queued_views),
         blocked_count=sum(1 for item in queued_views if not item.eligible),
         running=running_views, queued=queued_views, paused_or_failed_blockers=paused_or_failed,
+        max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
+        max_concurrent_verifications=max_concurrent_verifications,
+        pre_verify_merge_wait_sec=pre_verify_merge_wait_sec,
+        repo_usage=tracker.build_repo_usage(runs),
+        phase_resources=dict(phase_resources or {}),
+        config_conflicts=tracker.config_conflicts_list(),
     )
     return DispatchPlan(dispatch_run_ids=dispatch_run_ids, blocked_reasons=blocked_reasons, status=status)
 
@@ -446,11 +416,23 @@ def build_queue_status(
     runs: Sequence[QueueRunSnapshot],
     *,
     max_concurrent_runs: int,
+    max_concurrent_runs_per_repo: int = 2,
+    max_concurrent_verifications: int = 2,
+    pre_verify_merge_wait_sec: int = 60,
     repo_filter: str | None = None,
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
+    registered_policies: Sequence[RepoPolicyEntry] = (),
+    phase_resources: Mapping[str, Any] | None = None,
 ) -> QueueStatusSnapshot:
     """Build queue status snapshot with optional repo filtering preserving global metrics."""
-    plan = evaluate_queue_and_plan(runs, max_concurrent_runs=max_concurrent_runs, ambiguous_ids=ambiguous_ids)
+    plan = evaluate_queue_and_plan(
+        runs, max_concurrent_runs=max_concurrent_runs,
+        max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
+        max_concurrent_verifications=max_concurrent_verifications,
+        pre_verify_merge_wait_sec=pre_verify_merge_wait_sec,
+        registered_policies=registered_policies, ambiguous_ids=ambiguous_ids,
+        phase_resources=phase_resources,
+    )
     if repo_filter is None or not repo_filter.strip():
         return plan.status
     target = repo_filter.strip()
@@ -466,4 +448,10 @@ def build_queue_status(
         running_count=len(running), queued_count=len(queued),
         blocked_count=sum(1 for item in queued if not item.eligible),
         running=running, queued=queued, paused_or_failed_blockers=blockers,
+        max_concurrent_runs_per_repo=plan.status.max_concurrent_runs_per_repo,
+        max_concurrent_verifications=plan.status.max_concurrent_verifications,
+        pre_verify_merge_wait_sec=plan.status.pre_verify_merge_wait_sec,
+        repo_usage={k: v for k, v in plan.status.repo_usage.items() if target in v.get("repos", [])},
+        phase_resources=dict(plan.status.phase_resources),
+        config_conflicts=[c for c in plan.status.config_conflicts if target in c.get("repos", [])],
     )

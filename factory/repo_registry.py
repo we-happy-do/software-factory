@@ -21,6 +21,16 @@ _SECRET_SEGMENT_RE = re.compile(
 )
 _SAFE_ENV_TEMPLATE_SUFFIXES: tuple[str, ...] = (".example", ".sample")
 _WILDCARD_CHARS = frozenset({"*", "?", "["})
+_GLOBAL_ONLY_NEW_QUEUE_KEYS: tuple[str, ...] = (
+    "max_concurrent_verifications",
+    "pre_verify_merge_wait_sec",
+)
+_POSITIVE_INT_QUEUE_KEYS: tuple[str, ...] = (
+    "max_concurrent_runs",
+    "max_concurrent_runs_per_repo",
+    "max_concurrent_verifications",
+    "weight",
+)
 
 
 class ConfigError(ValueError):
@@ -240,16 +250,33 @@ def list_registered_repo_names(
     return sorted((example_raw.get("repos") or {}).keys())
 
 
+def _reject_misplaced_global_queue_keys(raw_queue: Any, label: str, source: str) -> None:
+    if not isinstance(raw_queue, Mapping):
+        return
+    for key in _GLOBAL_ONLY_NEW_QUEUE_KEYS:
+        if key in raw_queue:
+            raise ConfigError(
+                f"Invalid queue.{key} in {source} for {label!r}: "
+                f"{key!r} is global-only and must be configured under defaults.queue"
+            )
+
+
 def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(raw_queue, Mapping):
         raise ConfigError(f"Invalid queue config for {label!r}: 'queue' must be a JSON object")
-    for int_field in ("max_concurrent_runs", "weight"):
+    for int_field in _POSITIVE_INT_QUEUE_KEYS:
         if int_field in raw_queue:
             val = raw_queue[int_field]
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ConfigError(
                     f"Invalid queue.{int_field} for {label!r}: expected int >= 1, got {val!r}"
                 )
+    if "pre_verify_merge_wait_sec" in raw_queue:
+        val = raw_queue["pre_verify_merge_wait_sec"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ConfigError(
+                f"Invalid queue.pre_verify_merge_wait_sec for {label!r}: expected int >= 0, got {val!r}"
+            )
     if "concurrency_group" in raw_queue and raw_queue["concurrency_group"] is not None:
         val = raw_queue["concurrency_group"]
         if not isinstance(val, str):
@@ -271,21 +298,20 @@ def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]
 
 
 def _validate_queue_config(qcfg: QueueConfig, label: str) -> None:
+    for int_field in _POSITIVE_INT_QUEUE_KEYS:
+        val = getattr(qcfg, int_field)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ConfigError(
+                f"Invalid queue.{int_field} for {label!r}: expected int >= 1, got {val!r}"
+            )
     if (
-        isinstance(qcfg.max_concurrent_runs, bool)
-        or not isinstance(qcfg.max_concurrent_runs, int)
-        or qcfg.max_concurrent_runs < 1
+        isinstance(qcfg.pre_verify_merge_wait_sec, bool)
+        or not isinstance(qcfg.pre_verify_merge_wait_sec, int)
+        or qcfg.pre_verify_merge_wait_sec < 0
     ):
         raise ConfigError(
-            f"Invalid queue.max_concurrent_runs for {label!r}: expected int >= 1, got {qcfg.max_concurrent_runs!r}"
-        )
-    if (
-        isinstance(qcfg.weight, bool)
-        or not isinstance(qcfg.weight, int)
-        or qcfg.weight < 1
-    ):
-        raise ConfigError(
-            f"Invalid queue.weight for {label!r}: expected int >= 1, got {qcfg.weight!r}"
+            f"Invalid queue.pre_verify_merge_wait_sec for {label!r}: "
+            f"expected int >= 0, got {qcfg.pre_verify_merge_wait_sec!r}"
         )
     if qcfg.concurrency_group is not None:
         if not isinstance(qcfg.concurrency_group, str) or not qcfg.concurrency_group.strip():
@@ -303,6 +329,19 @@ def _validate_queue_config(qcfg: QueueConfig, label: str) -> None:
                 f"Invalid queue.state_dir for {label!r}: must be a non-empty string or null"
             )
         qcfg.state_dir = str(Path(qcfg.state_dir.strip()).expanduser())
+
+
+def _parse_defaults_queue(merged_defaults: dict[str, Any]) -> QueueConfig:
+    if "queue" in merged_defaults:
+        raw_defaults_queue = _validate_raw_queue_mapping(merged_defaults["queue"], "defaults")
+        try:
+            defaults_queue = QueueConfig.from_dict(raw_defaults_queue)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ConfigError(f"Invalid defaults.queue: {exc}") from exc
+    else:
+        defaults_queue = QueueConfig()
+    _validate_queue_config(defaults_queue, "defaults")
+    return defaults_queue
 
 
 def _load_merged_layers(
@@ -344,12 +383,19 @@ def _build_repo_config(
     repo_entry: dict[str, Any],
     repo_root: Path,
     merged_defaults: dict[str, Any],
+    defaults_queue: QueueConfig,
 ) -> RepoConfig:
+    _reject_misplaced_global_queue_keys(
+        repo_entry.get("queue"), repo_name, f"repos.{repo_name}.queue"
+    )
     merged = _deep_merge(merged_defaults, repo_entry)
 
     repo_override_path = repo_root / ".factory" / "repo.json"
     if repo_override_path.is_file():
         repo_override_raw = _read_json_config(repo_override_path, required=True)
+        _reject_misplaced_global_queue_keys(
+            repo_override_raw.get("queue"), repo_name, str(repo_override_path)
+        )
         merged = _deep_merge(merged, _normalize_repo_layer(repo_override_raw))
 
     merged["name"] = str(merged.get("name") or repo_name)
@@ -383,6 +429,9 @@ def _build_repo_config(
         )
 
     _validate_queue_config(cfg.queue, cfg.name)
+    cfg.queue.max_concurrent_runs = defaults_queue.max_concurrent_runs
+    cfg.queue.max_concurrent_verifications = defaults_queue.max_concurrent_verifications
+    cfg.queue.pre_verify_merge_wait_sec = defaults_queue.pre_verify_merge_wait_sec
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
 
@@ -403,8 +452,9 @@ def load_repo_config(
         user_config_path=user_config_path,
         example_config_path=example_config_path,
     )
+    defaults_queue = _parse_defaults_queue(merged_defaults)
     repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
-    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults)
+    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults, defaults_queue)
 
 
 def load_all_repo_configs(
@@ -416,16 +466,7 @@ def load_all_repo_configs(
         user_config_path=user_config_path,
         example_config_path=example_config_path,
     )
-
-    if "queue" in merged_defaults:
-        raw_defaults_queue = _validate_raw_queue_mapping(merged_defaults["queue"], "defaults")
-        try:
-            defaults_queue = QueueConfig.from_dict(raw_defaults_queue)
-        except (ValueError, TypeError, KeyError) as exc:
-            raise ConfigError(f"Invalid defaults.queue: {exc}") from exc
-    else:
-        defaults_queue = QueueConfig()
-    _validate_queue_config(defaults_queue, "defaults")
+    defaults_queue = _parse_defaults_queue(merged_defaults)
 
     repo_configs: dict[str, RepoConfig] = {}
     for repo_name in list_registered_repo_names(
@@ -434,6 +475,6 @@ def load_all_repo_configs(
     ):
         resolved_name, repo_entry, repo_root = _resolve_repo_entry(repo_name, merged_repos)
         repo_configs[resolved_name] = _build_repo_config(
-            resolved_name, repo_entry, repo_root, merged_defaults
+            resolved_name, repo_entry, repo_root, merged_defaults, defaults_queue
         )
     return defaults_queue, repo_configs

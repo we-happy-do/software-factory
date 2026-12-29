@@ -1807,6 +1807,69 @@ Placeholder builder notes.
         self.assertEqual(re_resumed.state, State.REVIEWING)
         self.assertEqual(re_resumed.extra_budgets.review_rounds, 2)
 
+    def test_transitions_clear_phase_wait_and_fixes_clear_awaiting_baseline_rereview(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+
+        cfg = _make_repo_cfg()
+        pw = PhaseWaitState(kind="merge_lock", started_at="2026-12-29T00:00:00Z", holders=["other"], resource_key="k")
+
+        # escalate, on_aborted, on_merged, apply_resume all clear phase_wait
+        merging = RunState(run_id="r-pw", repo_name="traceboard", state=State.MERGING, phase_wait=pw)
+        esc = escalate(merging, "MERGE_CONFLICT", "conflict", [])
+        self.assertIsNone(esc.phase_wait)
+
+        aborted = on_aborted(merging, reason="user abort")
+        self.assertIsNone(aborted.phase_wait)
+
+        merged = on_merged(merging, merge_commit_sha="msha")
+        self.assertIsNone(merged.phase_wait)
+
+        esc_with_pw = copy.deepcopy(esc)
+        esc_with_pw.phase_wait = pw
+        resumed = apply_resume(esc_with_pw, cfg)
+        self.assertIsNone(resumed.phase_wait)
+
+        # on_resolve_done(resolved), on_ci_fix_done, and on_local_fix_done clear awaiting_baseline_rereview
+        resolving = RunState(
+            run_id="r-abr",
+            repo_name="traceboard",
+            state=State.RESOLVING,
+            last_stage_tree_fp="fp-1",
+            phase_wait=pw,
+        )
+        resolving.concurrency_metrics.awaiting_baseline_rereview = True
+        resolved = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(status="resolved", modified_working_tree=True),
+            tree_fp="fp-2",
+            repo_cfg=cfg,
+        )
+        self.assertEqual(resolved.state, State.REVERIFYING)
+        self.assertFalse(resolved.concurrency_metrics.awaiting_baseline_rereview)
+        self.assertIsNone(resolved.phase_wait)
+
+        ci_fixing = RunState(
+            run_id="r-ci-abr",
+            repo_name="traceboard",
+            state=State.CI_FIXING,
+            last_stage_tree_fp="fp-1",
+        )
+        ci_fixing.concurrency_metrics.awaiting_baseline_rereview = True
+        ci_fixed = on_ci_fix_done(ci_fixing, tree_fp="fp-2")
+        self.assertEqual(ci_fixed.state, State.REVERIFYING)
+        self.assertFalse(ci_fixed.concurrency_metrics.awaiting_baseline_rereview)
+
+        local_fixing = RunState(
+            run_id="r-lf-abr",
+            repo_name="traceboard",
+            state=State.LOCAL_FIXING,
+            last_stage_tree_fp="fp-1",
+        )
+        local_fixing.concurrency_metrics.awaiting_baseline_rereview = True
+        local_fixed = on_local_fix_done(local_fixing, tree_fp="fp-2")
+        self.assertEqual(local_fixed.state, State.REVERIFYING)
+        self.assertFalse(local_fixed.concurrency_metrics.awaiting_baseline_rereview)
+
 
 if __name__ == "__main__":
     unittest.main()

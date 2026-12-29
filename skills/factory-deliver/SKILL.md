@@ -73,7 +73,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 ```
 
 可选参数（按需附加，勿盲目启用）：
-- `--after`：声明跨仓前置依赖（可重复传入 `<run_id>` 或 `<run_dir>`，前置全部 `MERGED` 后才自动解锁启动；拒绝自依赖、环依赖与未知依赖）。
+- `--after`：声明跨仓或同仓前置依赖（可重复传入 `<run_id>` 或 `<run_dir>`，前置全部 `MERGED` 后才自动解锁启动；拒绝自依赖、环依赖与未知依赖）。**仅当下游确实依赖上游产出的具体产物、代码变更或接口契约时才使用，且须在 `design.md` 或投递说明中明确写出依赖的具体前置产物/代码/契约；严禁仅因属于同一批次、命中同一仓库或为了人工错峰而串联 `--after`**。
 - `--ui-touched`：显式标记本次需求涉及 UI 变更，强制触发截图采集与视觉巡检。
 - `--use-existing-worktree`：复用外部已存在的干净特性分支 worktree（合入或中止时不会删除该目录）。
 - `--intake`：直接导入外部生成的 `IntakeSpec v1` JSON 文件。
@@ -142,7 +142,10 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <downstre
 PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <downstream_run_dir> --detach
 ```
 
-   - **解锁与排队前置条件**：**仅上游进入 `MERGED` 才会解锁下游**；若上游处于 `WAITING_HUMAN`、`ESCALATED` 或 `ABORTED`，下游将保持 `QUEUED`，可通过 `queue status` 查看 `blocking_runs` 与 `root_blockers` 定位直接与根因阻塞源；同仓多个 run 会由队列自动互斥串行，无需手工错峰。
+   - **解锁、并发与 `--after` 使用纪律**：
+     - **仅上游进入 `MERGED` 才会解锁下游**；若上游处于 `WAITING_HUMAN`、`ESCALATED` 或 `ABORTED`，下游将保持 `QUEUED`，可通过 `queue status` 查看 `blocking_runs` 与 `root_blockers` 定位直接与根因阻塞源。
+     - **显式依赖原则**：使用 `--after` 时必须明确说明下游依赖上游的**具体产物、代码变更或接口契约**；**严禁**仅因任务属于同一批次、指向同一仓库或为了错峰执行而添加 `--after` 串联。
+     - **阶段感知并发（Plan B+）**：同仓两个无真实依赖的独立任务可直接并发投递，无需用 `--after` 串行化——默认全局权重配额 `max_concurrent_runs=4`、同规范仓库最多并发 `max_concurrent_runs_per_repo=2` 个独立 run、全局重验证并发槽 `max_concurrent_verifications=2`、同仓 `MERGING` 严格单并发串行（配合默认 `pre_verify_merge_wait_sec=60` 秒验证前合并等待窗口），`heavy-web` 并发组互斥策略保持不变。
    - **默认阶段超时与优先级规则**：共享模板 `config/repos.example.json` 默认设置 `defaults.runner.stage_overrides.implementing.timeout_sec=5400`（90 分钟），其余阶段沿用全局 `defaults.runner.stage_timeout_sec=1800`（30 分钟），同时保持 `defaults.csr.max_review_rounds=3` 与 `defaults.runner.stage_overrides.planning.thinking="high"`。注意：**只修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`**；用户配置（`~/.config/software-factory/repos.json`）或仓级 `.factory/repo.json` 中已有的更高优先级阶段值继续生效（若要在更高层回退使用全局超时，需显式配置 `timeout_sec: null`）。
 
 6. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
@@ -161,7 +164,9 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_name_or_path>
 ```
 
-- 汇报 `state`、`pr_url`、`head_sha`、`budgets`、`active_agent` 与 `escalation`。
+- 汇报 `state`、`pr_url`、`head_sha`、`budgets`、`active_agent`、`phase_wait`、`concurrency_metrics` 与 `escalation`。
+  - 当任务处于阶段资源等待时，重点关注 `phase_wait`（`PRE_VERIFY_MERGE_WAIT`、`WAITING_VERIFY_SLOT`、`WAITING_MERGE_LOCK` 及其 `holders` / `resource_key` / `started_at`）。
+  - 复盘排队与返工成本时，可查看 `concurrency_metrics`（含 `queued_wait_sec`、`pre_verify_merge_wait_sec`、`verify_slot_wait_sec`、`merge_lock_wait_sec`、`auto_rebase_count`、`baseline_reverify_count`、`baseline_rereview_count`、`conflict_escalation_count`）。
 - 若状态为 `MERGED`，可读取 `<run_dir>/delivery-report.md` 向用户总结交付结果。
 - 若状态为 `WAITING_HUMAN` 或 `ESCALATED`，先读取 `<run_dir>/escalation-report.md` 及 `escalation.evidence_paths` 指向的报告/日志，向用户清晰说明暂停原因并征求决策。
 
@@ -244,7 +249,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_
 
 ### 5. 跨仓 DAG 队列巡检与接力管理（`queue`）
 
-查看全局或单仓并发占用、排队任务、直接/根因阻塞源（`paused_or_failed_blockers`），或批量入队与手动触发接力调度：
+查看全局或单仓并发占用（`repo_usage`）、阶段资源占用与等待队列（`phase_resources`）、配置冲突（`config_conflicts`）、排队任务及直接/根因阻塞源（`paused_or_failed_blockers`），或批量入队与手动触发接力调度：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status

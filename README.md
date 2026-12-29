@@ -8,7 +8,7 @@
 
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
 - **后台顶层编排**：按 16 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
-- **跨仓 DAG 队列与零守护进程接力**：支持 `--after <run_id>` 声明跨仓前置依赖、全局并发权重配额（`max_concurrent_runs`）、同仓强制单并发互斥、并发组互斥（如 `heavy-web`）、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
+- **跨仓 DAG 队列、阶段感知并发（Plan B+）与零守护进程接力**：支持 `--after <run_id>` 声明前置依赖、全局并发权重配额（`max_concurrent_runs=4`）、同规范仓库双并发（`max_concurrent_runs_per_repo=2`）、全局重验证槽上限（`max_concurrent_verifications=2`）、验证前同仓合入等待（`pre_verify_merge_wait_sec=60`）、同仓 `MERGING` 严格单并发串行、并发组互斥（如 `heavy-web`）、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
 - **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
 核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
@@ -31,6 +31,13 @@ cp config/repos.example.json ~/.config/software-factory/repos.json
 # 2. 安装仓库受管 Git 双钩子（pre-commit + pre-push）
 python3 scripts/install_hooks.py
 ```
+
+#### 阶段感知并发配置、升级与仓库标识边界
+
+- **默认队列配置（`defaults.queue`）**：`max_concurrent_runs: 4`、`max_concurrent_runs_per_repo: 2`、`max_concurrent_verifications: 2`、`pre_verify_merge_wait_sec: 60`；`traceboard` 与 `winwin` 的 `heavy-web` 并发组互斥保持不变。
+- **显式旧配置保留**：若用户配置 `~/.config/software-factory/repos.json` 已显式声明 `max_concurrent_runs: 2` 等旧值，三层合并会原样保留、不会静默覆写；如需回退旧版单仓串行语义，只需显式配置 `max_concurrent_runs: 2` 与 `max_concurrent_runs_per_repo: 1`。
+- **升级检查清单**：启用新版阶段并发策略前，先排空（drain）正在运行的旧版 worker，再更新配置并投递新任务，避免新旧并发策略混跑。
+- **规范仓库标识边界**：同仓配额与同仓 `MERGING` 串行锁基于规范化 Git `--git-common-dir` 识别，天然覆盖同一本地 clone 下的所有 worktree、符号链接与配置别名（别名间配置冲突直接报 `REPO_CONFIG_CONFLICT`）；不同本地 clone 或不同宿主机之间**不共享**同仓配额与合入锁。
 
 ### 标准调用入口
 

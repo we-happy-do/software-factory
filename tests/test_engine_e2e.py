@@ -2572,7 +2572,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 stage = spec.labels["factory_stage"]
                 if stage == "reviewing":
                     head = current_head_sha(Path(spec.cwd))
-                    csr_dir = result_path.parent / "csr-r1"
+                    round_num = spec.labels.get("factory_round", "1")
+                    csr_dir = result_path.parent / f"csr-r{round_num}"
                     _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
                     return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
                 raise AssertionError(f"Unexpected stage: {stage}")
@@ -2581,19 +2582,39 @@ class TestFactoryEngineE2E(unittest.TestCase):
             runner = StubRunner(handle_agent)
             engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
-            with mock.patch("factory.git_ops.rebase_onto_base") as mock_rebase:
+            rebase_states: list[State] = []
+            orig_rebase = git_ops.rebase_onto_base
+
+            def _spy_rebase(wt: Path, base: str) -> tuple[bool, str]:
+                rebase_states.append(store.load_state().state)
+                return orig_rebase(wt, base)
+
+            # Spy on pre-PR_OPENING HEAD ancestry before MERGING's fresh-baseline rebase runs
+            published_ancestor_at_pr_open: list[int] = []
+            orig_create_pr = scm.create_or_update_pr
+
+            def _spy_create_pr(repo_root: Path, base_branch: str, head_branch: str, title: str, body: str) -> PRSnapshot:
+                if scm.pr_create_calls == 0:
+                    anc = subprocess.run(
+                        ["git", "-C", str(ws.worktree_path), "merge-base", "--is-ancestor", published_sha, "HEAD"],
+                        capture_output=True,
+                        check=False,
+                    )
+                    published_ancestor_at_pr_open.append(anc.returncode)
+                return orig_create_pr(repo_root, base_branch, head_branch, title, body)
+
+            scm.create_or_update_pr = _spy_create_pr  # type: ignore[method-assign]
+            with mock.patch("factory.git_ops.rebase_onto_base", side_effect=_spy_rebase):
                 final_state = engine.run_until_pause()
 
-            mock_rebase.assert_not_called()
+            # Pre-verify rebase was skipped (never called in VERIFYING); MERGING caught upstream advance via RF-4
+            self.assertEqual(rebase_states, [State.MERGING])
+            self.assertEqual(published_ancestor_at_pr_open, [0])
+            skip_log = (store.logs_dir / "pre-verify-rebase-r1.log").read_text(encoding="utf-8")
+            self.assertIn("Skipped pre-verify rebase", skip_log)
             self.assertEqual(final_state.state, State.MERGED)
             self.assertEqual(scm.pr_create_calls, 1)
-            # Published commit must still be an ancestor of HEAD (no history rewrite)
-            anc = subprocess.run(
-                ["git", "-C", str(ws.worktree_path), "merge-base", "--is-ancestor", published_sha, "HEAD"],
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(anc.returncode, 0)
+            self.assertEqual(final_state.budgets.rebase_rounds, 1)
 
     def test_pre_review_pr_head_sha_retry_recovers_and_persistent_mismatch_escalates(self) -> None:
         # Subtest A: transient stale head_sha with stale CONFLICTING/DIRTY recovers on retry

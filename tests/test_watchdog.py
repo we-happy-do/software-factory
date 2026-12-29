@@ -589,6 +589,53 @@ class TestWatchdog(unittest.TestCase):
             self.assertFalse(w_pid.exists())
             self.assertFalse(s_pid.exists())
 
+    def test_watchdog_clears_phase_wait_on_dead_worker_and_treats_waiting_worker_as_alive(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "demo-repo"
+            repo_dir.mkdir()
+            store_alive = _make_run(repo_dir, "run-waiting-alive", State.VERIFYING)
+            st_alive = store_alive.load_state()
+            st_alive.phase_wait = PhaseWaitState(
+                kind="WAITING_VERIFY_SLOT",
+                started_at="2026-12-29T10:00:00Z",
+                holders=["run-other"],
+                resource_key="verify-slot",
+            )
+            store_alive.save_state(st_alive)
+
+            store_dead = _make_run(repo_dir, "run-waiting-dead", State.VERIFYING)
+            st_dead = store_dead.load_state()
+            st_dead.phase_wait = PhaseWaitState(
+                kind="WAITING_VERIFY_SLOT",
+                started_at="2026-12-29T10:00:00Z",
+                holders=["run-other"],
+                resource_key="verify-slot",
+            )
+            store_dead.save_state(st_dead)
+
+            locker = _spawn_lock_holder(store_alive.lock_path)
+            runner = StubRunner()
+            try:
+                with mock.patch("factory.reporting.send_desktop_notification"):
+                    res = run_watchdog(
+                        repo=str(repo_dir),
+                        runner_factory=lambda _cfg: runner,
+                    )
+            finally:
+                _stop_proc(locker)
+
+            self.assertEqual(res["errors"], [])
+            self.assertEqual([a["run_id"] for a in res["alive"]], ["run-waiting-alive"])
+            self.assertEqual([e["run_id"] for e in res["escalated"]], ["run-waiting-dead"])
+            self.assertEqual(res["escalated"][0]["code"], "WORKER_DEAD")
+            self.assertIsNotNone(store_alive.load_state().phase_wait)
+            self.assertEqual(store_alive.load_state().phase_wait.kind, "WAITING_VERIFY_SLOT")
+            dead_after = store_dead.load_state()
+            self.assertEqual(dead_after.state, State.ESCALATED)
+            self.assertIsNone(dead_after.phase_wait)
+
 
 if __name__ == "__main__":
     unittest.main()

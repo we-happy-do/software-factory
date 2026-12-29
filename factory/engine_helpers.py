@@ -16,11 +16,19 @@ from urllib.parse import urlsplit
 
 from factory import git_ops, machine
 from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
+from factory.engine_concurrency import (
+    hold_verify_slot,
+    record_auto_rebase,
+    record_baseline_reverify,
+    record_conflict_escalation,
+    run_pre_verify_merge_wait,
+)
 from factory.models import IntakeSpec, RepoConfig, RunState, UploadedAsset
+from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter, SCMError
-from factory.states import State
+from factory.states import ReverifyOrigin, State
 from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
@@ -47,6 +55,7 @@ class StageContext:
     sync_skills_script: Path | None
     dispatch_agent: Callable[..., tuple[Any, Path] | RunState]
     save_state: Callable[[RunState], None]
+    phase_locks: PhaseLockManager | None = None
 
 
 def stage_attempt_num(state: RunState, stage: State) -> int:
@@ -235,43 +244,54 @@ def commit_and_verify(
         git_ops.commit_changes(wt, base, commit_msg)
     except git_ops.GitError as exc:
         return False, commit_msg, str(exc), [], None
+    published = False
+    rlog = rebase_log_name or f"pre-verify-rebase-{log_name}"
+    branch = ""
     if rebase_before_verify:
-        rlog = rebase_log_name or f"pre-verify-rebase-{log_name}"
         branch = (state.branch or "").strip()
         if not branch:
             rc_br, cur_br = git_stdout(wt, "rev-parse", "--abbrev-ref", "HEAD")
             branch = cur_br if rc_br == 0 and cur_br and cur_br != "HEAD" else ""
-        published = False
         if branch:
             try:
                 published = _remote_branch_exists(wt, branch)
             except git_ops.GitError as exc:
                 log_p = ctx.store.write_log(rlog, str(exc))
                 return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
-        if published:
-            ctx.store.write_log(
-                rlog, f"Skipped pre-verify rebase: remote branch origin/{branch} already exists\n"
-            )
-        else:
-            try:
-                rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
-            except git_ops.GitError as exc:
-                log_p = ctx.store.write_log(rlog, str(exc))
-                return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
-            if not rebased_ok:
-                log_p = ctx.store.write_log(rlog, detail)
-                return False, commit_msg, detail, [str(log_p)], "MERGE_CONFLICT"
-            try:
-                changed = git_ops.changed_files_from_base(wt, base)
-            except git_ops.GitError as exc:
-                log_p = ctx.store.write_log(rlog, str(exc))
-                return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
-            if not changed:
-                msg = f"Rebase onto {base!r} left no net changes relative to base branch"
-                log_p = ctx.store.write_log(rlog, msg)
-                return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
-    ok, err, log_p = run_cmd(ctx, wt, "verify", log_name)
-    return ok, commit_msg, err, ([log_p] if log_p else []), None
+        if not published:
+            run_pre_verify_merge_wait(ctx, wt, base, state)
+    with hold_verify_slot(ctx, wt, state):
+        if rebase_before_verify:
+            if published:
+                ctx.store.write_log(
+                    rlog, f"Skipped pre-verify rebase: remote branch origin/{branch} already exists\n"
+                )
+            else:
+                head_before = git_ops.current_head_sha(wt)
+                try:
+                    rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
+                except git_ops.GitError as exc:
+                    log_p = ctx.store.write_log(rlog, str(exc))
+                    return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
+                if not rebased_ok:
+                    record_conflict_escalation(state, key=f"pre_verify:{head_before}:{base}")
+                    log_p = ctx.store.write_log(rlog, detail)
+                    return False, commit_msg, detail, [str(log_p)], "MERGE_CONFLICT"
+                head_after = git_ops.current_head_sha(wt)
+                record_auto_rebase(state, old_sha=head_before, new_sha=head_after, kind="pre_verify")
+                try:
+                    changed = git_ops.changed_files_from_base(wt, base)
+                except git_ops.GitError as exc:
+                    log_p = ctx.store.write_log(rlog, str(exc))
+                    return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
+                if not changed:
+                    msg = f"Rebase onto {base!r} left no net changes relative to base branch"
+                    log_p = ctx.store.write_log(rlog, msg)
+                    return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
+        elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
+            record_baseline_reverify(state, head_sha=git_ops.current_head_sha(wt))
+        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name)
+        return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 
 def render_pr_body(intake: IntakeSpec, state: RunState, assets: list[UploadedAsset]) -> str:

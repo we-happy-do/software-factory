@@ -63,6 +63,22 @@ def write_report(path: Path, content: str) -> Path:
     return path
 
 
+def _render_concurrency_metrics_lines(state: RunState) -> list[str]:
+    m = state.concurrency_metrics.to_public_dict()
+    return [
+        "## 并发与返工统计",
+        f"- `queued_wait_sec`: {m['queued_wait_sec']}s",
+        f"- `pre_verify_merge_wait_sec`: {m['pre_verify_merge_wait_sec']}s"
+        f" (waited={m['pre_verify_merge_waited']}, reason={m['pre_verify_merge_wait_reason'] or 'none'})",
+        f"- `verify_slot_wait_sec`: {m['verify_slot_wait_sec']}s",
+        f"- `merge_lock_wait_sec`: {m['merge_lock_wait_sec']}s",
+        f"- `auto_rebase_count`: {m['auto_rebase_count']}",
+        f"- `baseline_reverify_count`: {m['baseline_reverify_count']}",
+        f"- `baseline_rereview_count`: {m['baseline_rereview_count']}",
+        f"- `conflict_escalation_count`: {m['conflict_escalation_count']}",
+    ]
+
+
 def render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
     merge_sha = next(
         (
@@ -95,6 +111,8 @@ def render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
             f"{i}. `{e.get('from')}` -> `{e.get('to')}` ({e.get('event')})"
             for i, e in enumerate(state.history, 1)
         ],
+        "",
+        *_render_concurrency_metrics_lines(state),
     ]
     return "\n".join(lines) + "\n"
 
@@ -129,6 +147,8 @@ def render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path)
         "",
         "## 建议恢复操作",
         *[f"- {act}" for act in rendered_actions],
+        "",
+        *_render_concurrency_metrics_lines(state),
     ]
     return "\n".join(lines) + "\n"
 

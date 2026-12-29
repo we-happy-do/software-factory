@@ -24,6 +24,8 @@ from factory import (
     machine,
     models,
     queue_relay,
+    queue_relay_helpers,
+    repo_identity,
     repo_registry,
     watchdog,
 )
@@ -54,10 +56,6 @@ def _emit_json(payload: dict[str, Any]) -> None:
     pretty = json.dumps(payload, ensure_ascii=False, indent=2)
     sys.stdout.write((pretty if len(pretty.splitlines()) <= 25 else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + "\n")
     sys.stdout.flush()
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _resolve_config_path(raw: str | None) -> Path | None:
@@ -200,7 +198,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     title = args.title if args.title is not None else raw.get("title")
     if not isinstance(title, str) or not title.strip():
         raise _CliError("MISSING_TITLE", "Specify --title or provide title in --intake")
-    now = _utc_now_iso()
+    now = queue_relay_helpers.utc_now_iso()
     run_id, run_dir = _validate_run_id(raw.get("run_id"), title, repo_root / ".factory" / "runs")
     created_at, store = str(raw.get("created_at") or now), RunStore(run_dir)
     if store.intake_path.exists() or store.state_path.exists():
@@ -233,7 +231,10 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         wt = Path(args.use_existing_worktree).expanduser().resolve()
         if not wt.is_dir():
             raise _CliError("WORKTREE_NOT_FOUND", f"Existing worktree directory not found: {wt}")
+        queue_relay_helpers.assert_external_worktree_available(wt, repo_root, config_path=cfg_path, self_run_id=run_id)
         wt_to_exclude, state.worktree_path, state.created_worktree_by_factory = wt, str(wt), False
+        if (wt_branch := repo_identity.resolve_worktree_branch(wt)) is not None:
+            state.branch = wt_branch
     if wt_to_exclude is not None:
         _ensure_excluded_or_error(wt_to_exclude)
     _ensure_excluded_or_error(repo_root)
@@ -269,7 +270,7 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
         read_path = src if src is not None else design_dest
         if not read_path.is_file() or not (design_text := read_path.read_text(encoding="utf-8")).strip():
             raise _CliError("DESIGN_EMPTY_OR_MISSING", f"Design file missing or empty: {read_path}")
-        now = _utc_now_iso()
+        now = queue_relay_helpers.utc_now_iso()
         next_state = machine.freeze_design(state, intake, frozen_at=now, frozen_by=args.frozen_by, design_text=design_text)
         if src is not None:
             _copy_if_distinct(src, design_dest)
@@ -297,17 +298,13 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     if len(run_dirs) > 1:
         raise _CliError("BATCH_REQUIRES_DETACH", "Multiple --run arguments require --detach (or use 'queue enqueue')")
     store = RunStore(run_dirs[0])
+    if (pre := store.load_state()).state in {State.INTAKE, State.DESIGNING}:
+        raise _CliError("DESIGN_NOT_FROZEN", f"Cannot run in state {pre.state.value}; run freeze first")
     if after_refs:
-        if (pre := store.load_state()).state in {State.INTAKE, State.DESIGNING}:
-            raise _CliError("DESIGN_NOT_FROZEN", f"Cannot run in state {pre.state.value}; run freeze first")
         queue_relay.attach_dependencies_locked(store, after_refs, config_path=cfg_path, expected_states=set(ACTIVE_STATES - {State.INTAKE, State.DESIGNING}), require_satisfied=True)
-        intake, state = store.load_intake(), store.load_state()
-    else:
-        intake, state = store.load_intake(), store.load_state()
-        queue_relay.assert_foreground_dependencies_satisfied(store.run_dir, state, config_path=cfg_path)
-    if state.state in {State.INTAKE, State.DESIGNING}:
-        raise _CliError("DESIGN_NOT_FROZEN", f"Cannot run in state {state.state.value}; run freeze first")
+    intake, state = store.load_intake(), store.load_state()
     repo_cfg = _load_run_repo_config(intake, cfg_path)
+    queue_dir = queue_relay_helpers.assert_foreground_admission_allowed(store.run_dir, state, config_path=cfg_path)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
@@ -317,7 +314,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     final_state: models.RunState | None = None
     lock_failed = False
     try:
-        final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script()).run_until_pause()
+        final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script(), queue_dir=queue_dir).run_until_pause()
     except RunLockError:
         lock_failed = True
         raise
@@ -340,10 +337,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
     if args.run:
-        st = RunStore(Path(args.run).expanduser().resolve()).load_state()
-        esc = {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions} if st.escalation else None
-        act = {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num} if st.active_agent else None
-        return {"ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value, "pr_url": st.pr_url, "head_sha": st.head_sha, "depends_on": st.depends_on, "queued_at": st.queued_at, "queue_block_reason": st.queue_block_reason, "resume_target_state": st.resume_target_state.value if st.resume_target_state else None, "budgets": st.budgets.to_dict(), "escalation": esc, "active_agent": act, "caller_agent_id": st.caller_agent_id, "updated_at": st.updated_at}
+        return queue_relay_helpers.build_run_status_payload(RunStore(Path(args.run).expanduser().resolve()).load_state())
     repo_cfg = repo_registry.load_repo_config(args.repo, user_config_path=_resolve_config_path(args.config))
     runs_root = Path(repo_cfg.root).resolve() / ".factory" / "runs"
     items: list[dict[str, Any]] = []
@@ -381,7 +375,7 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
             allow_ratchet_fp = hit.fingerprint
         resumed = machine.apply_resume(paused_state, repo_cfg, decision_note=args.note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify)
         resumed.caller_agent_id = _resolve_caller_agent_id(args, existing=resumed.caller_agent_id)
-        resumed.updated_at = _utc_now_iso()
+        resumed.updated_at = queue_relay_helpers.utc_now_iso()
         if not args.detach:
             store.save_state(resumed)
     result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "caller_agent_id": resumed.caller_agent_id}
