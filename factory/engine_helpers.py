@@ -152,20 +152,35 @@ def run_cmd(
     )
 
 
+def _png_versions(source: Path) -> dict[Path, tuple[int, ...]]:
+    versions = {}
+    for path in source.rglob("*.png"):
+        if path.is_symlink():
+            raise OSError(f"Invalid screenshot symlink: {path}")
+        if path.is_file():
+            stat = path.stat()
+            versions[path] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return versions
+
+
 def capture_ui(ctx: StageContext, wt: Path, state: RunState, log_name: str) -> tuple[bool, str, str | None]:
     state.ui_snapshot = {}
     cfg = ctx.repo_cfg.ui_evidence
     if not cfg or not ctx.repo_cfg.commands.get("ui_evidence"):
         return True, "", None
     with hold_operation(ctx, wt, state, "ui_evidence") as fds:
-        ok, err, log = run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
-        if not ok:
-            return ok, err, log
         source = wt / cfg.output_dir
         root = ctx.store.results_dir
         manifest = {}
+        log = None
         try:
-            shots = sorted(p for p in source.rglob("*.png") if p.is_file())
+            before = _png_versions(source)
+            ok, err, log = run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
+            if not ok:
+                return ok, err, log
+            shots = sorted(p for p, version in _png_versions(source).items() if before.get(p) != version)
+            if not shots:
+                return False, "ui_evidence produced no new or rewritten PNG screenshots", log
             snapshot = Path(tempfile.mkdtemp(prefix=Path(log_name).stem + "-", dir=root))
             for shot in shots:
                 if shot.is_symlink():

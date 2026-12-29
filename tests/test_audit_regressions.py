@@ -466,7 +466,6 @@ class TestAuditRegressions(unittest.TestCase):
             repo = _init_repo(tmp_p / "repo")
             shots = repo / "shots"
             shots.mkdir()
-            (shots / "home.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             intake = _make_intake(repo, ui_touched=True)
             store = RunStore(repo / ".factory" / "runs" / intake.run_id)
             store.ensure_layout()
@@ -484,7 +483,7 @@ class TestAuditRegressions(unittest.TestCase):
             )
             cfg = _make_repo_cfg(
                 repo,
-                commands={"ui_evidence": [sys.executable, "-c", "print('ok')"]},
+                commands={"ui_evidence": [sys.executable, "-c", "from pathlib import Path; Path('shots/home.png').write_bytes(b'PNG')"]},
                 ui_evidence=UIEvidenceConfig(output_dir="shots", embed_in_pr_body=False),
             )
             captured_prompts: list[str] = []

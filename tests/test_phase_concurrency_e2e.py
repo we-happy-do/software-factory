@@ -391,6 +391,32 @@ class TestOperationStages(unittest.TestCase):
         prompt = self.runner.launches[-1][1].prompt
         return Path(prompt.split("待检查截图路径：\n- ")[1].splitlines()[0])
 
+    def test_shared_output_excludes_untouched_peer_screenshots(self):
+        peer = self.shot.with_name("peer.png")
+        peer.write_text("peer")
+        self.shot.write_text("old")
+        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"; echo new > "$1.new.png"'
+        uploaded = []
+
+        def upload(files, **kwargs):
+            uploaded.extend((p.name, p.read_text()) for p in files)
+            return "gist", []
+
+        with mock.patch.object(self.scm, "upload_evidence", upload):
+            final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.MERGED, final.escalation)
+        self.assertCountEqual(uploaded, [("screen.png", "ours\n"), ("screen.png.new.png", "new\n")])
+        self.assertEqual(peer.read_text(), "peer")
+
+    def test_shared_output_without_fresh_screenshots_fails_verification(self):
+        self.shot.write_text("peer")
+        self.cfg.commands["ui_evidence"] = ["true"]
+        self.cfg.budgets.max_dev_fix_rounds = 0
+        final = self._engine().run_until_pause()
+        self.assertEqual(final.state, State.ESCALATED)
+        self.assertIn("PNG", final.escalation.reason)
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 0)
+
     def test_shared_output_overwritten_immediately_after_unlock(self):
         uploaded = []
         self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"'
