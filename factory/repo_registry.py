@@ -156,6 +156,8 @@ def _normalize_repo_layer(layer: Mapping[str, Any]) -> dict[str, Any]:
             out["desktop_notify"] = notifications["desktop_notify"]
         if "paseo_events" in notifications and "paseo_notify_events" not in out:
             out["paseo_notify_events"] = copy.deepcopy(notifications["paseo_events"])
+        if "heartbeat_interval_sec" in notifications and "heartbeat_interval_sec" not in out:
+            out["heartbeat_interval_sec"] = copy.deepcopy(notifications["heartbeat_interval_sec"])
 
     return out
 
@@ -370,6 +372,15 @@ def _build_repo_config(
     for ev in cfg.paseo_notify_events:
         if ev not in VALID_PASEO_NOTIFY_EVENTS:
             raise ConfigError(f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}")
+    if (
+        isinstance(cfg.heartbeat_interval_sec, bool)
+        or not isinstance(cfg.heartbeat_interval_sec, int)
+        or cfg.heartbeat_interval_sec < 0
+    ):
+        raise ConfigError(
+            f"Invalid notifications.heartbeat_interval_sec for {cfg.name!r}: "
+            f"expected int >= 0, got {cfg.heartbeat_interval_sec!r}"
+        )
 
     _validate_queue_config(cfg.queue, cfg.name)
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
