@@ -1081,6 +1081,156 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertFalse(out_f["ok"])
             self.assertEqual(dest_design.read_text(encoding="utf-8"), valid_content)
 
+    def test_cli_init_status_and_resume_caller_agent_id_binding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-caller-agent-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "caller-repo")
+            clean_env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
+
+            # 1. init with PASEO_AGENT_ID="agt-env-1" -> captured in JSON, state.json, and status --run
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+                rc, out, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Env capture"])
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.get("caller_agent_id"), "agt-env-1")
+            run_dir = Path(str(out["run_dir"]))
+            store = RunStore(run_dir)
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-1")
+
+            rc_st, out_st, _ = _invoke_cli(["status", "--run", str(run_dir)])
+            self.assertEqual(rc_st, 0, out_st)
+            self.assertEqual(out_st.get("caller_agent_id"), "agt-env-1")
+
+            # 2. init with whitespace PASEO_AGENT_ID="   " -> treated as unset (None)
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
+                rc_ws, out_ws, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Whitespace env"])
+            self.assertEqual(rc_ws, 0, out_ws)
+            self.assertIsNone(out_ws.get("caller_agent_id"))
+            self.assertIsNone(RunStore(Path(str(out_ws["run_dir"]))).load_state().caller_agent_id)
+
+            # 3. init with PASEO_AGENT_ID + --notify-agent agt-explicit -> explicit wins
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+                rc_exp, out_exp, _ = _invoke_cli(
+                    ["init", "--repo", str(repo_dir), "--title", "Explicit agent", "--notify-agent", "agt-explicit"]
+                )
+            self.assertEqual(rc_exp, 0, out_exp)
+            self.assertEqual(out_exp.get("caller_agent_id"), "agt-explicit")
+            self.assertEqual(RunStore(Path(str(out_exp["run_dir"]))).load_state().caller_agent_id, "agt-explicit")
+
+            # 4. init with PASEO_AGENT_ID + --no-notify-agent -> disabled (None)
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+                rc_no, out_no, _ = _invoke_cli(
+                    ["init", "--repo", str(repo_dir), "--title", "No notify", "--no-notify-agent"]
+                )
+            self.assertEqual(rc_no, 0, out_no)
+            self.assertIsNone(out_no.get("caller_agent_id"))
+            self.assertIsNone(RunStore(Path(str(out_no["run_dir"]))).load_state().caller_agent_id)
+
+            # 5. init with blank --notify-agent "   " -> rc=2 INVALID_ARGUMENTS, no run dir created
+            blank_repo = _init_git_repo(tmp_path / "blank-arg-repo")
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_blk, out_blk, _ = _invoke_cli(
+                    ["init", "--repo", str(blank_repo), "--title", "Blank agent", "--notify-agent", "   "]
+                )
+            self.assertEqual(rc_blk, 2, out_blk)
+            self.assertFalse(out_blk["ok"])
+            self.assertEqual(out_blk.get("error_code"), "INVALID_ARGUMENTS")
+            self.assertFalse((blank_repo / ".factory").exists())
+
+            # 6. init with both --notify-agent x --no-notify-agent -> rc=2 INVALID_ARGUMENTS
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_mx, out_mx, _ = _invoke_cli(
+                    [
+                        "init",
+                        "--repo",
+                        str(blank_repo),
+                        "--title",
+                        "Mutex conflict",
+                        "--notify-agent",
+                        "x",
+                        "--no-notify-agent",
+                    ]
+                )
+            self.assertEqual(rc_mx, 2, out_mx)
+            self.assertFalse(out_mx["ok"])
+            self.assertEqual(out_mx.get("error_code"), "INVALID_ARGUMENTS")
+            self.assertFalse((blank_repo / ".factory").exists())
+
+            # Helper to pause run_dir in WAITING_HUMAN while preserving caller_agent_id
+            def _pause_run() -> None:
+                st = store.load_state()
+                st.state = State.WAITING_HUMAN
+                st.escalation = EscalationInfo(
+                    code="NEEDS_HUMAN",
+                    reason="awaiting human confirmation",
+                    paused_from_state=State.IMPLEMENTING,
+                )
+                store.save_state(st)
+
+            # 7a. resume with PASEO_AGENT_ID="agt-env-2" -> refreshes caller_agent_id
+            _pause_run()
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-2"}, clear=True):
+                rc_r1, out_r1, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go"])
+            self.assertEqual(rc_r1, 0, out_r1)
+            self.assertEqual(out_r1.get("caller_agent_id"), "agt-env-2")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+
+            # 7b. resume with PASEO_AGENT_ID unset -> preserves "agt-env-2"
+            _pause_run()
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_r2, out_r2, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go unset"])
+            self.assertEqual(rc_r2, 0, out_r2)
+            self.assertEqual(out_r2.get("caller_agent_id"), "agt-env-2")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+
+            # 7c. resume with whitespace PASEO_AGENT_ID="   " -> preserves "agt-env-2"
+            _pause_run()
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
+                rc_r2b, out_r2b, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go ws"])
+            self.assertEqual(rc_r2b, 0, out_r2b)
+            self.assertEqual(out_r2b.get("caller_agent_id"), "agt-env-2")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-env-2")
+
+            # 7d. resume with --notify-agent agt-manual -> overwrites to "agt-manual"
+            _pause_run()
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
+                rc_r3, out_r3, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "manual", "--notify-agent", "agt-manual"]
+                )
+            self.assertEqual(rc_r3, 0, out_r3)
+            self.assertEqual(out_r3.get("caller_agent_id"), "agt-manual")
+            self.assertEqual(store.load_state().caller_agent_id, "agt-manual")
+
+            # 7e. resume with --no-notify-agent (even when PASEO_AGENT_ID="agt-env-3") -> clears to None
+            _pause_run()
+            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
+                rc_r4, out_r4, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "clear", "--no-notify-agent"]
+                )
+            self.assertEqual(rc_r4, 0, out_r4)
+            self.assertIsNone(out_r4.get("caller_agent_id"))
+            self.assertIsNone(store.load_state().caller_agent_id)
+
+            # 7f. resume with --notify-agent "   " -> rc=2 INVALID_ARGUMENTS without modifying state.json
+            st_before = store.load_state()
+            st_before.caller_agent_id = "agt-keep"
+            st_before.state = State.WAITING_HUMAN
+            st_before.escalation = EscalationInfo(
+                code="NEEDS_HUMAN",
+                reason="awaiting human confirmation",
+                paused_from_state=State.IMPLEMENTING,
+            )
+            store.save_state(st_before)
+            raw_state_before = store.state_path.read_text(encoding="utf-8")
+
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_r5, out_r5, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "bad", "--notify-agent", "   "]
+                )
+            self.assertEqual(rc_r5, 2, out_r5)
+            self.assertFalse(out_r5["ok"])
+            self.assertEqual(out_r5.get("error_code"), "INVALID_ARGUMENTS")
+            self.assertEqual(store.state_path.read_text(encoding="utf-8"), raw_state_before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,9 @@ from factory import models
 class StubRunner:
     """Offline stub runner activated solely by FACTORY_TEST_STUB_MODE=1."""
 
+    def __init__(self) -> None:
+        self.sent_messages: list[tuple[str, str, str]] = []
+
     def launch(self, spec: models.AgentLaunchSpec) -> str:
         return "stub-agent-1" if spec.prompt else "stub-agent-0"
 
@@ -27,6 +30,9 @@ class StubRunner:
 
     def archive(self, agent_id: str) -> None:
         return None
+
+    def send_message(self, agent_id: str, message: str, *, behavior: str = "queue") -> None:
+        self.sent_messages.append((agent_id, message, behavior))
 
 
 class StubSCM:

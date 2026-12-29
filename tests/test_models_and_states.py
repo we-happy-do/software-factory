@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from factory.models import (
+    VALID_PASEO_NOTIFY_EVENTS,
     ActiveAgentRef,
     AgentLaunchSpec,
     AgentStatus,
@@ -548,6 +549,24 @@ class TestModelsAndProtocols(unittest.TestCase):
                 bad_direct.overrides = IntakeOverrides(csr_auto_resolve=bad_any)
                 with self.assertRaises(ValueError):
                     bad_direct.validate()
+
+    def test_paseo_notify_models_and_legacy_state_compat(self) -> None:
+        self.assertEqual(
+            VALID_PASEO_NOTIFY_EVENTS,
+            frozenset({"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED"}),
+        )
+        self.assertEqual(
+            RepoConfig(name="demo", root="/tmp/demo").paseo_notify_events,
+            ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+        )
+
+        state = RunState(run_id="r1", repo_name="demo", caller_agent_id="agt-123")
+        encoded = json.loads(json.dumps(state.to_dict()))
+        restored = RunState.from_dict(encoded)
+        self.assertEqual(restored.caller_agent_id, "agt-123")
+
+        legacy = RunState.from_dict({"run_id": "r1", "repo_name": "demo"})
+        self.assertIsNone(legacy.caller_agent_id)
 
 
 if __name__ == "__main__":

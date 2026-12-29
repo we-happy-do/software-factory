@@ -589,6 +589,76 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             example_config_path=EXAMPLE_CONFIG_PATH,
                         )
 
+    def test_paseo_notify_events_config_merge_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nonexistent = tmp_path / "nonexistent-repos.json"
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                default_cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(
+                default_cfg.paseo_notify_events,
+                ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+            )
+
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "notifications": {
+                                "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED"]
+                            }
+                        },
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            user_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(
+                user_cfg.paseo_notify_events,
+                ["WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED"],
+            )
+
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+            repo_override_path.write_text(
+                json.dumps({"notifications": {"paseo_events": []}}),
+                encoding="utf-8",
+            )
+            empty_override_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(empty_override_cfg.paseo_notify_events, [])
+
+            invalid_values: list[object] = [None, "MERGED", ["PLANNING"], ["merged"], [123], [""]]
+            for bad in invalid_values:
+                with self.subTest(bad_paseo_events=bad):
+                    repo_override_path.write_text(
+                        json.dumps({"notifications": {"paseo_events": bad}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
 
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:

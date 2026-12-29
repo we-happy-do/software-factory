@@ -18,6 +18,9 @@ VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
 )
 VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
+VALID_PASEO_NOTIFY_EVENTS: frozenset[str] = frozenset(
+    {"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED"}
+)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> None:
@@ -315,6 +318,9 @@ class RepoConfig(SerializableModel):
         default_factory=lambda: [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     )
     desktop_notify: bool = True
+    paseo_notify_events: list[str] = field(
+        default_factory=lambda: ["WAITING_HUMAN", "ESCALATED", "MERGED"]
+    )
 
 
 @dataclass
@@ -355,6 +361,7 @@ class RunState(SerializableModel):
     created_at: str = ""
     updated_at: str = ""
     base_branch: str = "main"
+    caller_agent_id: str | None = None
     worktree_path: str | None = None
     branch: str | None = None
     created_worktree_by_factory: bool = False

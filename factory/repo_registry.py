@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from factory.models import VALID_MERGE_METHODS, RepoConfig
+from factory.models import VALID_MERGE_METHODS, VALID_PASEO_NOTIFY_EVENTS, RepoConfig
 
 DEFAULT_EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "repos.example.json"
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "software-factory" / "repos.json"
@@ -151,8 +151,11 @@ def _normalize_repo_layer(layer: Mapping[str, Any]) -> dict[str, Any]:
             out["forbidden_path_globs"] = copy.deepcopy(redlines["forbidden_path_globs"])
 
     notifications = layer.get("notifications")
-    if isinstance(notifications, Mapping) and "desktop_notify" in notifications and "desktop_notify" not in out:
-        out["desktop_notify"] = notifications["desktop_notify"]
+    if isinstance(notifications, Mapping):
+        if "desktop_notify" in notifications and "desktop_notify" not in out:
+            out["desktop_notify"] = notifications["desktop_notify"]
+        if "paseo_events" in notifications and "paseo_notify_events" not in out:
+            out["paseo_notify_events"] = copy.deepcopy(notifications["paseo_events"])
 
     return out
 
@@ -272,6 +275,9 @@ def load_repo_config(
         raise ConfigError("RepoConfig.name and RepoConfig.root must be non-empty")
     if cfg.merge_method not in VALID_MERGE_METHODS:
         raise ConfigError(f"Unsupported merge_method {cfg.merge_method!r} for {cfg.name!r}")
+    for ev in cfg.paseo_notify_events:
+        if ev not in VALID_PASEO_NOTIFY_EVENTS:
+            raise ConfigError(f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}")
 
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg

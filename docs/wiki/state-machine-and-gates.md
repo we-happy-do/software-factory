@@ -65,4 +65,12 @@ summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGR
   - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`。
   - `ESCALATED`：预算耗尽默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；棘轮拦截需显式 `--allow-ratchet-once` 计算当前变更指纹并授予单次豁免；线下已手修时传 `--reverify` 直接跳入 `REVERIFYING`。
 
+## 6. 交付/熔断报告与 Paseo 异步回调通知
+
+L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和面向发起会话的尽力而为（best-effort）Paseo 异步回调：
+
+- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）以及 `PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events` 且 runner 提供可调用的 `send_message` 时派发。
+- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保 `run_dir`、`state`、`report_path` 以及末尾只读操作护栏（要求仅只读阅读报告向用户汇报并等待决策，严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码）完整保留。
+- **容错与失败日志**：回调过程中 `send_message` 抛出 `RunnerError` 或 `OSError` 时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
+
 相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。

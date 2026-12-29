@@ -41,11 +41,14 @@ MODULE_LAYERS: dict[str, str] = {
     # L3: External tool/platform adapters (paseo confined to runner.paseo, gh confined to scm.github)
     "factory.runner": "L3",
     "factory.runner.paseo": "L3",
+    "factory.runner.paseo_helpers": "L3",
     "factory.scm": "L3",
     "factory.scm.github": "L3",
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
     "factory.engine_stages": "L4",
+    "factory.reporting": "L4",
+    "factory.doctor": "L4",
     "factory.cli": "L4",
     "factory.cli_stubs": "L4",
 }

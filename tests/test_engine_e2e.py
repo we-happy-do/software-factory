@@ -86,6 +86,8 @@ class StubRunner:
         self.agents: dict[str, AgentStatus] = {}
         self.agent_logs: dict[str, str] = {}
         self.wait_hooks: dict[str, Callable[[], AgentStatus]] = {}
+        self.sent_messages: list[tuple[str, str, str]] = []
+        self.send_error: Exception | None = None
         self._seq = 0
 
     def launch(self, spec: AgentLaunchSpec) -> str:
@@ -131,6 +133,11 @@ class StubRunner:
 
     def archive(self, agent_id: str) -> None:
         self.archived.append(agent_id)
+
+    def send_message(self, agent_id: str, message: str, *, behavior: str = "queue") -> None:
+        self.sent_messages.append((agent_id, message, behavior))
+        if self.send_error is not None:
+            raise self.send_error
 
     def launch_count_for_stage(self, stage_label: str) -> int:
         return sum(1 for _, spec in self.launches if spec.labels.get("factory_stage") == stage_label)
@@ -1303,6 +1310,198 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(review_calls, 3)  # fail -> dismissed pass -> post-ci-fix pass
             self.assertIsNotNone(resolve_marker)
             self.assertFalse(resolve_marker.exists(), "resolve-comments must NOT leak into CI_FIXING REVERIFYING")
+
+    def test_e2e_paseo_callbacks_for_merged_pr_opened_and_paused_states(self) -> None:
+        def _happy_handler(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+            del agent_id
+            wt = Path(spec.cwd)
+            stage = spec.labels["factory_stage"]
+            if stage == "planning":
+                return {"status": "completed", "commit_message": "feat(demo): callback test"}
+            if stage == "implementing":
+                (wt / "README.md").write_text("# Demo Repo\ncallback change\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True}
+            if stage == "verifying_audit":
+                return {"status": "passed", "commit_message": "feat(demo): callback test"}
+            if stage == "reviewing":
+                head = current_head_sha(wt)
+                csr_dir = result_path.parent / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        # Subcase A: MERGED with default paseo_notify_events (PR_OPENED not enabled)
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-cb-merged-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261229-010000-cb-merged", ui_touched=False)
+            state.caller_agent_id = "agt-caller-1"
+            store.save_state(state)
+
+            runner = StubRunner(_happy_handler)
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(len(runner.sent_messages), 1)
+            caller_id, msg, behavior = runner.sent_messages[0]
+            self.assertEqual(caller_id, "agt-caller-1")
+            self.assertEqual(behavior, "queue")
+            self.assertTrue(msg.startswith("[factory-notify] MERGED"))
+            self.assertIn(str(store.run_dir / "delivery-report.md"), msg)
+            self.assertIn(final_state.pr_url or "", msg)
+            self.assertIn("操作纪律（只读汇报）", msg)
+            self.assertIn("严禁未经用户确认自动执行", msg)
+
+        # Subcase B: PR_OPENED enabled -> 2 callbacks in order (PR_OPENED then MERGED)
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-cb-pr-opened-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.paseo_notify_events = [*repo_cfg.paseo_notify_events, "PR_OPENED"]
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261229-010100-cb-pr", ui_touched=False)
+            state.caller_agent_id = "agt-caller-2"
+            store.save_state(state)
+
+            runner = StubRunner(_happy_handler)
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(len(runner.sent_messages), 2)
+            pr_caller, pr_msg, pr_beh = runner.sent_messages[0]
+            merge_caller, merge_msg, merge_beh = runner.sent_messages[1]
+            self.assertEqual((pr_caller, pr_beh), ("agt-caller-2", "queue"))
+            self.assertEqual((merge_caller, merge_beh), ("agt-caller-2", "queue"))
+            self.assertTrue(pr_msg.startswith("[factory-notify] PR_OPENED"))
+            self.assertIn(final_state.pr_url or "", pr_msg)
+            self.assertTrue(merge_msg.startswith("[factory-notify] MERGED"))
+            self.assertIn(str(store.run_dir / "delivery-report.md"), merge_msg)
+
+        # Subcase C: WAITING_HUMAN & ESCALATED fire after escalation-report.md is written
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-cb-paused-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+
+            # C1: WAITING_HUMAN
+            store_wh, _, state_wh = _seed_frozen_run(target_repo, run_id="20261229-010200-cb-wh", ui_touched=False)
+            state_wh.caller_agent_id = "agt-caller-wh"
+            store_wh.save_state(state_wh)
+            report_exists_at_send_wh: list[bool] = []
+
+            class ReportCheckingRunner(StubRunner):
+                def __init__(self, handler: Callable[[AgentLaunchSpec, Path, str], dict[str, Any] | str | None], report_p: Path, sink: list[bool]) -> None:
+                    super().__init__(handler)
+                    self._report_p = report_p
+                    self._sink = sink
+
+                def send_message(self, agent_id: str, message: str, *, behavior: str = "queue") -> None:
+                    self._sink.append(self._report_p.is_file())
+                    super().send_message(agent_id, message, behavior=behavior)
+
+            wh_report = store_wh.run_dir / "escalation-report.md"
+            runner_wh = ReportCheckingRunner(
+                lambda spec, res_p, aid: {
+                    "status": "needs_human",
+                    "needs_human_reason": "Need product decision on scope",
+                    "summary": "Ambiguous scope",
+                },
+                wh_report,
+                report_exists_at_send_wh,
+            )
+            eng_wh = FactoryEngine(store_wh, repo_cfg, runner_wh, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            paused_wh = eng_wh.run_until_pause()
+            self.assertEqual(paused_wh.state, State.WAITING_HUMAN)
+            self.assertEqual(report_exists_at_send_wh, [True])
+            self.assertEqual(len(runner_wh.sent_messages), 1)
+            wh_caller, wh_msg, _ = runner_wh.sent_messages[0]
+            self.assertEqual(wh_caller, "agt-caller-wh")
+            self.assertTrue(wh_msg.startswith("[factory-notify] WAITING_HUMAN"))
+            self.assertIn(str(wh_report), wh_msg)
+            eng_wh.abort("cleanup")
+
+            # C2: ESCALATED
+            store_esc, _, state_esc = _seed_frozen_run(target_repo, run_id="20261229-010300-cb-esc", ui_touched=False)
+            state_esc.caller_agent_id = "agt-caller-esc"
+            store_esc.save_state(state_esc)
+            report_exists_at_send_esc: list[bool] = []
+            esc_report = store_esc.run_dir / "escalation-report.md"
+            runner_esc = ReportCheckingRunner(
+                lambda spec, res_p, aid: "missing_result",
+                esc_report,
+                report_exists_at_send_esc,
+            )
+            eng_esc = FactoryEngine(store_esc, repo_cfg, runner_esc, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            paused_esc = eng_esc.run_until_pause()
+            self.assertEqual(paused_esc.state, State.ESCALATED)
+            self.assertEqual(report_exists_at_send_esc, [True])
+            self.assertEqual(len(runner_esc.sent_messages), 1)
+            esc_caller, esc_msg, _ = runner_esc.sent_messages[0]
+            self.assertEqual(esc_caller, "agt-caller-esc")
+            self.assertTrue(esc_msg.startswith("[factory-notify] ESCALATED"))
+            self.assertIn(str(esc_report), esc_msg)
+            eng_esc.abort("cleanup")
+
+    def test_e2e_paseo_callback_skipped_when_no_caller_and_tolerates_send_failure(self) -> None:
+        def _happy_handler(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+            del agent_id
+            wt = Path(spec.cwd)
+            stage = spec.labels["factory_stage"]
+            if stage == "planning":
+                return {"status": "completed", "commit_message": "feat(demo): notify resilience"}
+            if stage == "implementing":
+                (wt / "README.md").write_text("# Demo Repo\nnotify resilience\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True}
+            if stage == "verifying_audit":
+                return {"status": "passed", "commit_message": "feat(demo): notify resilience"}
+            if stage == "reviewing":
+                head = current_head_sha(wt)
+                csr_dir = result_path.parent / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        # Case 1: caller_agent_id=None -> zero send_message calls
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-cb-nocaller-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261229-010400-nocaller", ui_touched=False)
+            self.assertIsNone(state.caller_agent_id)
+
+            runner = StubRunner(_happy_handler)
+            engine = FactoryEngine(store, repo_cfg, runner, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(runner.sent_messages, [])
+
+        # Case 2: send_message raises RunnerError -> state machine completes normally & logs/notify.log records error
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-cb-err-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(target_repo, run_id="20261229-010500-senderr", ui_touched=False)
+            state.caller_agent_id = "agt-caller-err"
+            store.save_state(state)
+
+            runner = StubRunner(_happy_handler)
+            runner.send_error = RunnerError("paseo offline", code="RUNNER_UNAVAILABLE")
+            engine = FactoryEngine(store, repo_cfg, runner, StubSCM(origin_bare), sleep_fn=lambda _: None)
+            final_state = engine.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertTrue((store.run_dir / "delivery-report.md").is_file())
+            self.assertEqual(len(runner.sent_messages), 1)
+            notify_log = store.logs_dir / "notify.log"
+            self.assertTrue(notify_log.is_file())
+            log_text = notify_log.read_text(encoding="utf-8")
+            self.assertIn("event=MERGED", log_text)
+            self.assertIn("caller_agent_id=agt-caller-err", log_text)
+            self.assertIn("paseo offline", log_text)
 
 
 if __name__ == "__main__":
