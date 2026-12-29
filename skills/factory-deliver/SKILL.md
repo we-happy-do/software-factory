@@ -232,33 +232,14 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_name_or_path> --dry-run
 ```
 
-如需在宿主机定期自动兜底，可选配置 `cron` 或 systemd --user timer（每 5 分钟执行一次）：
+如需在宿主机定期自动兜底，可选使用仓内受版本管理的 systemd 用户级单元，或在非 systemd 环境改用 `cron`（二者切勿同时启用）：
+
+- **systemd 用户级单元（推荐）**：直接复用仓内模板 `scripts/systemd/software-factory-watchdog.service` 与 `scripts/systemd/software-factory-watchdog.timer`，按操作手册 `scripts/systemd/README.md` 完成 `--dry-run` 安装前预检、拷贝安装、计时说明（`OnStartupSec=2min` + `OnUnitActiveSec=5min`）、日志 JSON `errors` 核查、停用卸载，以及用户管理器未启动/无人登录不保证运行等限制确认。
+- **非 systemd 环境可选 `cron` 示例**：
 
 ```text
 # cron 示例（crontab -e）
 */5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
-```
-
-```ini
-# ~/.config/systemd/user/software-factory-watchdog.service
-[Unit]
-Description=Software Factory Dead-Worker Watchdog
-
-[Service]
-Type=oneshot
-Environment=PYTHONPATH=%h/code/software-factory
-ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
-
-# ~/.config/systemd/user/software-factory-watchdog.timer
-[Unit]
-Description=Run Software Factory Watchdog every 5 minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
-
-[Install]
-WantedBy=timers.target
 ```
 
 ### 5. 跨仓 DAG 队列巡检与接力管理（`queue`）

@@ -41,33 +41,12 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双�
 
 ## 4. 宿主机定期死进程巡检（可选 `watchdog` 集成）
 
-如需在宿主机重启或极端异常后自动发现并熔断失联任务，可将零 LLM 的 `factory.cli watchdog --all` 接入宿主机定时器（幂等安全，可随时通过 `--dry-run` 预演）：
+如需在宿主机重启或极端异常后自动发现并熔断失联任务，可将零 LLM 的 `factory.cli watchdog --all` 接入宿主机定时器（幂等安全，安装前建议先运行 `watchdog --all --dry-run` 预演）：
+
+- **受版本管理的 systemd 用户级单元（推荐）**：仓内直接提供 [software-factory-watchdog.service](../../scripts/systemd/software-factory-watchdog.service) 与 [software-factory-watchdog.timer](../../scripts/systemd/software-factory-watchdog.timer)（默认 `OnStartupSec=2min` + `OnUnitActiveSec=5min`、`AccuracySec=1min`）。完整安装与拷贝步骤、自定义路径（drop-in）、`--all --dry-run` 安装前核查、退出码 `0` 时核对日志 JSON `errors` 字段、卸载方式及用户管理器未启动/无人登录不保证运行等限制，均详见 [scripts/systemd/README.md](../../scripts/systemd/README.md)。
+- **非 systemd 环境可选 `cron` 方案**（切勿与 systemd timer 同时启用，避免并发重复触发）：
 
 ```text
 # cron 示例（每 5 分钟巡检全部已注册仓库）
 */5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
 ```
-
-```ini
-# ~/.config/systemd/user/software-factory-watchdog.service
-[Unit]
-Description=Software Factory Dead-Worker Watchdog
-
-[Service]
-Type=oneshot
-Environment=PYTHONPATH=%h/code/software-factory
-ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
-
-# ~/.config/systemd/user/software-factory-watchdog.timer
-[Unit]
-Description=Run Software Factory Watchdog every 5 minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
-
-[Install]
-WantedBy=timers.target
-```
-
-启用 systemd --user 定时器后可通过 `systemctl --user enable --now software-factory-watchdog.timer` 生效。
