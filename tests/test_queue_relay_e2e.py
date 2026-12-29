@@ -1905,6 +1905,166 @@ class TestQueueRelayE2E(unittest.TestCase):
                 wd = watchdog.run_watchdog(repo="repo-a", config_path=cfg_path, dry_run=True)
                 self.assertEqual(wd["escalated"], [])
 
+    def test_single_mode_enqueue_reraises_spawn_failure_instead_of_silently_queuing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-single-spawn-err-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_b, _ = _init_git_repo(tmp_path / "repo-b")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "repo-a": {"root": str(repo_a), "base_branch": "main"},
+                    "repo-b": {"root": str(repo_b), "base_branch": "main"},
+                },
+                max_concurrent_runs=2,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            _id_a, dir_a = _init_and_freeze("repo-a", "Spawn Fail Validation", design, cfg_path, env)
+            _id_b, dir_b = _init_and_freeze("repo-b", "Spawn Fail OS", design, cfg_path, env)
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch(
+                    "factory.queue_relay.spawn_detached_worker",
+                    side_effect=QueueValidationError("detach failed", code="DETACH_FAILED"),
+                ),
+                self.assertRaises(QueueValidationError) as ctx_a,
+            ):
+                queue_relay.enqueue_and_dispatch([dir_a], after_refs=[], config_path=cfg_path, single_mode=True)
+            self.assertEqual(ctx_a.exception.code, "DETACH_FAILED")
+            self.assertTrue((dir_a / "logs" / "relay-error.log").is_file())
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch(
+                    "factory.queue_relay.spawn_detached_worker",
+                    side_effect=OSError("exec failed"),
+                ),
+                self.assertRaises(OSError) as ctx_b,
+            ):
+                queue_relay.enqueue_and_dispatch([dir_b], after_refs=[], config_path=cfg_path, single_mode=True)
+            self.assertIn("exec failed", str(ctx_b.exception))
+            self.assertTrue((dir_b / "logs" / "relay-error.log").is_file())
+
+    def test_unregistered_repo_colliding_with_registered_name_uses_actual_root_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-name-collide-") as tmp:
+            tmp_path = Path(tmp)
+            reg_demo, _ = _init_git_repo(tmp_path / "registered" / "demo")
+            heavy_peer, _ = _init_git_repo(tmp_path / "heavy-peer")
+            unreg_demo, _ = _init_git_repo(tmp_path / "unregistered" / "demo")
+
+            (unreg_demo / ".factory").mkdir(parents=True, exist_ok=True)
+            (unreg_demo / ".factory" / "repo.json").write_text(
+                json.dumps({"queue": {"weight": 5, "concurrency_group": "heavy"}}),
+                encoding="utf-8",
+            )
+
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "demo": {"root": str(reg_demo), "base_branch": "main"},
+                    "heavy-peer": {
+                        "root": str(heavy_peer),
+                        "base_branch": "main",
+                        "queue": {"weight": 1, "concurrency_group": "heavy"},
+                    },
+                },
+                max_concurrent_runs=4,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            # Running peer occupying concurrency_group="heavy"
+            peer_id, peer_dir = _init_and_freeze("heavy-peer", "Running Heavy Peer", design, cfg_path, env)
+            st_peer = RunStore(peer_dir).load_state()
+            st_peer.state = State.IMPLEMENTING
+            RunStore(peer_dir).save_state(st_peer)
+            from factory.queue_models import QueueRegistryEntry
+
+            QueueStore(queue_dir).upsert_entry(
+                QueueRegistryEntry(
+                    run_id=peer_id,
+                    repo_name="heavy-peer",
+                    run_dir=str(peer_dir.resolve()),
+                    registered_at="2026-12-29T00:01:00Z",
+                    dispatched_pid=os.getpid(),
+                    dispatched_at="2026-12-29T00:01:01Z",
+                )
+            )
+
+            # Initialize unregistered repo with same basename "demo"
+            rc_u, out_u = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(unreg_demo),
+                    "--title",
+                    "Unreg Colliding Demo",
+                    "--summary",
+                    "Unregistered demo repo with heavy weight",
+                    "--ac",
+                    "Must use actual root config",
+                    "--design",
+                    str(design),
+                    "--config",
+                    str(cfg_path),
+                ],
+                env,
+            )
+            self.assertEqual(rc_u, 0, out_u)
+            dir_u = Path(out_u["run_dir"])
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(dir_u), "--config", str(cfg_path)], env)[0], 0)
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("factory.queue_relay.spawn_detached_worker") as mock_spawn,
+            ):
+                # 1. Enqueue must NOT dispatch; must block on CONCURRENCY_GROUP_BUSY
+                res_enq = queue_relay.enqueue_and_dispatch(
+                    [dir_u], after_refs=[], config_path=cfg_path, single_mode=True
+                )
+                self.assertTrue(res_enq["queued"])
+                self.assertEqual(res_enq["blocking_reason"], "CONCURRENCY_GROUP_BUSY")
+                mock_spawn.assert_not_called()
+
+                # 2. Queue status must reflect unregistered repo's actual weight=5 & group="heavy"
+                qstatus = queue_relay.get_queue_status(config_path=cfg_path)
+                queued_entry = next(q for q in qstatus["queued"] if q["run_id"] == out_u["run_id"])
+                self.assertEqual(queued_entry["weight"], 5)
+                self.assertEqual(queued_entry["concurrency_group"], "heavy")
+                self.assertEqual(queued_entry["blocking_reason"], "CONCURRENCY_GROUP_BUSY")
+                self.assertEqual(queued_entry["blocking_runs"], [peer_id])
+
+                # 3. handle_resume_dispatch must also resolve unregistered repo's actual resources
+                paused_st = RunStore(dir_u).load_state()
+                paused_st.state = State.ESCALATED
+                RunStore(dir_u).save_state(paused_st)
+                resumed_st = RunStore(dir_u).load_state()
+                resumed_st.state = State.IMPLEMENTING
+                res_resume = queue_relay.handle_resume_dispatch(
+                    paused_st, resumed_st, dir_u, config_path=cfg_path
+                )
+                self.assertTrue(res_resume["queued"])
+                self.assertEqual(res_resume["blocking_reason"], "CONCURRENCY_GROUP_BUSY")
+                mock_spawn.assert_not_called()
+
+                # 4. Direct recovery via enqueue_and_dispatch on IMPLEMENTING must reject with CONCURRENCY_GROUP_BUSY
+                st_u_impl = RunStore(dir_u).load_state()
+                st_u_impl.state = State.IMPLEMENTING
+                RunStore(dir_u).save_state(st_u_impl)
+                with self.assertRaises(QueueValidationError) as ctx_rec:
+                    queue_relay.enqueue_and_dispatch(
+                        [dir_u], after_refs=[], config_path=cfg_path, single_mode=True
+                    )
+                self.assertEqual(ctx_rec.exception.code, "CONCURRENCY_GROUP_BUSY")
+                mock_spawn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

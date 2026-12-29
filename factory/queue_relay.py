@@ -22,7 +22,7 @@ from factory.queue_models import (
     QueueValidationError,
 )
 from factory.queue_store import QueueStore, resolve_queue_dir
-from factory.repo_registry import ConfigError, load_all_repo_configs, load_repo_config
+from factory.repo_registry import load_all_repo_configs
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 from factory.store import RunLockError, RunStore, StoreCorruptionError
 
@@ -167,21 +167,14 @@ def _resolve_run_resources(
     repo_name: str, run_id: str, run_dir: Path, repo_configs: dict[str, RepoConfig],
     by_id: dict[str, QueueRunSnapshot], config_path: Path | None, intake: IntakeSpec | None = None,
 ) -> tuple[int, str | None]:
-    if (rcfg := repo_configs.get(repo_name)) is not None:
+    rcfg = _qst.resolve_run_repo_config(
+        RunStore(run_dir), run_dir, repo_configs, repo_names=(repo_name,), config_path=config_path, intake=intake,
+    )
+    if rcfg is not None:
         return max(1, rcfg.queue.weight), rcfg.queue.concurrency_group
     if (snap := by_id.get(run_id)) is not None:
         return max(1, snap.weight), snap.concurrency_group
-    target: str | Path = repo_name
-    try:
-        spec = intake or RunStore(run_dir).load_intake()
-        target = spec.target_repo.root or repo_name
-    except (StoreCorruptionError, ValueError, OSError):
-        pass
-    try:
-        loaded = load_repo_config(target, user_config_path=config_path)
-        return max(1, loaded.queue.weight), loaded.queue.concurrency_group
-    except (ConfigError, ValueError, OSError):
-        return 1, None
+    return 1, None
 
 
 def register_and_validate_dependencies(
@@ -208,13 +201,14 @@ def register_and_validate_dependencies(
 def _dispatch_locked(
     qstore: QueueStore, defaults_queue: QueueConfig, repo_configs: dict[str, RepoConfig], config_path: Path | None,
     *, exclude_run_ids: frozenset[str] = frozenset(),
-) -> tuple[list[dict[str, Any]], DispatchPlan]:
+) -> tuple[list[dict[str, Any]], DispatchPlan, dict[str, Exception]]:
     """Evaluate queue and spawn eligible workers while holding `scheduler.lock`."""
     snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path)
     _mark_live_supervisors(snapshots, exclude_run_ids=exclude_run_ids)
     plan = _qs.evaluate_queue_and_plan(snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs, ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids)
     by_id = {snap.run_id: snap for snap in snapshots if snap.run_id not in ambiguous_ids}
     dispatched: list[dict[str, Any]] = []
+    dispatch_errors: dict[str, Exception] = {}
     for run_id in dict.fromkeys(plan.dispatch_run_ids):
         if run_id in ambiguous_ids or run_id not in by_id:
             continue
@@ -225,9 +219,10 @@ def _dispatch_locked(
             qstore.mark_dispatched(run_id, pid, _utc_now_iso())
             dispatched.append({"run_id": snap.run_id, "repo": snap.repo_name, "pid": pid, "log_path": str(log_path), "run_dir": snap.run_dir})
         except (QueueValidationError, OSError) as exc:
+            dispatch_errors[run_id] = exc
             with contextlib.suppress(OSError):
                 RunStore(run_dir).write_log("relay-error.log", f"dispatch spawn failed: {type(exc).__name__}: {exc}\n")
-    return dispatched, plan
+    return dispatched, plan, dispatch_errors
 
 
 def _validate_enqueue_target(
@@ -324,7 +319,7 @@ def enqueue_and_dispatch(
             qstore.mark_dispatched(item.state.run_id, pid, _utc_now_iso())
             dispatched.append({"run_id": item.state.run_id, "repo": item.state.repo_name, "pid": pid, "log_path": str(log_path), "run_dir": str(item.store.run_dir)})
 
-        queued_dispatched, plan = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
+        queued_dispatched, plan, dispatch_errors = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
         dispatched.extend(queued_dispatched)
         dispatched_by_id = {d["run_id"]: d for d in dispatched}
 
@@ -343,6 +338,8 @@ def enqueue_and_dispatch(
         queued_by_id = {q.run_id: q for q in plan.status.queued}
         if single_mode and len(prepared) == 1:
             target, rid = prepared[0], prepared[0].state.run_id
+            if (dispatch_exc := dispatch_errors.get(rid)) is not None:
+                raise dispatch_exc
             if (rec := dispatched_by_id.get(rid)) is not None:
                 return {"ok": True, "run_id": rid, "run_dir": str(target.store.run_dir), "pid": rec["pid"], "log_path": rec["log_path"], "state": target.state.state.value, "queued": False}
             qv = queued_by_id.get(rid)
@@ -427,7 +424,7 @@ def on_worker_exit(run_dir: Path, final_state: RunState, repo_cfg: RepoConfig, *
     defaults_queue, repo_configs, qstore = _load_queue_context(config_path)
     with qstore.acquire_scheduler_lock():
         qstore.clear_dispatched(final_state.run_id)
-        dispatched, _ = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
+        dispatched, _, _ = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
     return {"auto_pull": auto_pull, "dispatched": dispatched}
 
 
@@ -438,7 +435,7 @@ def trigger_dispatch(*, config_path: Path | None, clear_run_id: str | None = Non
     with qstore.acquire_scheduler_lock():
         for rid in clear_ids:
             qstore.clear_dispatched(rid)
-        dispatched, plan = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path, exclude_run_ids=frozenset(clear_ids))
+        dispatched, plan, _ = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path, exclude_run_ids=frozenset(clear_ids))
         return {"ok": True, "dispatched": dispatched, "queued_count": max(0, plan.status.queued_count - len(dispatched)), "running_count": plan.status.running_count + len(dispatched)}
 
 

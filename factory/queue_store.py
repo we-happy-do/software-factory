@@ -13,7 +13,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from factory.models import QueueConfig, RepoConfig
+from factory.models import IntakeSpec, QueueConfig, RepoConfig
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot
 from factory.repo_registry import ConfigError, load_repo_config
 from factory.states import State
@@ -27,6 +27,7 @@ __all__ = [
     "parse_other_pid",
     "probe_worker_lock",
     "resolve_queue_dir",
+    "resolve_run_repo_config",
     "terminate_worker_if_alive",
 ]
 
@@ -47,6 +48,53 @@ def resolve_queue_dir(
         if resolved_cfg != (default_home_dir / "repos.json"):
             return (resolved_cfg.parent / ".factory-queue").resolve()
     return (default_home_dir / "queue").resolve()
+
+
+def resolve_run_repo_config(
+    store: RunStore,
+    run_dir: Path,
+    repo_configs: Mapping[str, RepoConfig],
+    *,
+    repo_names: Sequence[str] = (),
+    config_path: Path | None = None,
+    intake: IntakeSpec | None = None,
+    root_cfg_cache: dict[Path, RepoConfig | None] | None = None,
+    configs_by_root: Mapping[Path, RepoConfig] | None = None,
+) -> RepoConfig | None:
+    """Resolve a run's RepoConfig by actual repo root first, falling back to name only if root is unknown."""
+    cand_root: Path | None = None
+    if intake is not None and intake.target_repo.root:
+        cand_root = Path(intake.target_repo.root).expanduser().resolve()
+    elif store.intake_path.is_file():
+        with contextlib.suppress(StoreCorruptionError, ValueError, OSError):
+            loaded_intake = store.load_intake()
+            if loaded_intake.target_repo.root:
+                cand_root = Path(loaded_intake.target_repo.root).expanduser().resolve()
+    if cand_root is None and run_dir.parent.name == "runs" and run_dir.parent.parent.name == ".factory":
+        cand_root = run_dir.parent.parent.parent.resolve()
+    if cand_root is not None:
+        by_root = (
+            configs_by_root
+            if configs_by_root is not None
+            else {Path(rc.root).expanduser().resolve(): rc for rc in repo_configs.values()}
+        )
+        if (matched := by_root.get(cand_root)) is not None:
+            return matched
+        if not cand_root.is_dir():
+            return None
+        if root_cfg_cache is not None and cand_root in root_cfg_cache:
+            return root_cfg_cache[cand_root]
+        try:
+            loaded = load_repo_config(cand_root, user_config_path=config_path)
+        except (ConfigError, ValueError, OSError):
+            loaded = None
+        if root_cfg_cache is not None:
+            root_cfg_cache[cand_root] = loaded
+        return loaded
+    for name in repo_names:
+        if name and (rcfg := repo_configs.get(name)) is not None:
+            return rcfg
+    return None
 
 
 def parse_other_pid(raw: str) -> int | None:
@@ -324,24 +372,9 @@ class QueueStore:
                         candidates_by_dir.setdefault(child.resolve(), (child.name, repo_name, None))
 
         fallback_cfg_cache: dict[Path, RepoConfig | None] = {}
-
-        def _resolve_unregistered_cfg(store: RunStore, run_dir: Path) -> RepoConfig | None:
-            cand_root: Path | None = None
-            if store.intake_path.is_file():
-                with contextlib.suppress(StoreCorruptionError, ValueError, OSError):
-                    intake = store.load_intake()
-                    if intake.target_repo.root:
-                        cand_root = Path(intake.target_repo.root).expanduser().resolve()
-            if cand_root is None and run_dir.parent.name == "runs" and run_dir.parent.parent.name == ".factory":
-                cand_root = run_dir.parent.parent.parent.resolve()
-            if cand_root is None or not cand_root.is_dir():
-                return None
-            if cand_root not in fallback_cfg_cache:
-                try:
-                    fallback_cfg_cache[cand_root] = load_repo_config(cand_root, user_config_path=config_path)
-                except (ConfigError, ValueError, OSError):
-                    fallback_cfg_cache[cand_root] = None
-            return fallback_cfg_cache[cand_root]
+        configs_by_root = {
+            Path(rc.root).expanduser().resolve(): rc for rc in repo_configs.values()
+        }
 
         snapshots: list[QueueRunSnapshot] = []
         dirs_by_run_id: dict[str, list[str]] = {}
@@ -360,7 +393,11 @@ class QueueStore:
             try:
                 state = store.load_state()
             except (StoreCorruptionError, ValueError, OSError) as exc:
-                rcfg = repo_configs.get(fallback_repo) or _resolve_unregistered_cfg(store, resolved_dir)
+                rcfg = resolve_run_repo_config(
+                    store, resolved_dir, repo_configs,
+                    repo_names=(fallback_repo,), config_path=config_path,
+                    root_cfg_cache=fallback_cfg_cache, configs_by_root=configs_by_root,
+                )
                 snap = QueueRunSnapshot(
                     run_id=fallback_id, repo_name=fallback_repo, run_dir=str(resolved_dir),
                     state=State.ESCALATED,
@@ -370,10 +407,10 @@ class QueueStore:
                 )
             else:
                 repo_name = state.repo_name or fallback_repo
-                rcfg = (
-                    repo_configs.get(repo_name)
-                    or repo_configs.get(fallback_repo)
-                    or _resolve_unregistered_cfg(store, resolved_dir)
+                rcfg = resolve_run_repo_config(
+                    store, resolved_dir, repo_configs,
+                    repo_names=(repo_name, fallback_repo), config_path=config_path,
+                    root_cfg_cache=fallback_cfg_cache, configs_by_root=configs_by_root,
                 )
                 snap = QueueRunSnapshot(
                     run_id=state.run_id, repo_name=repo_name, run_dir=str(resolved_dir),
