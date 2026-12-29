@@ -1,0 +1,18 @@
+# Software Factory 死进程巡检（systemd user oneshot service）
+# 默认布局：仓库位于 ~/code/software-factory（单元内写作 %h/code/software-factory），
+# 使用 /usr/bin/python3（要求 Python 3.10+）与默认用户配置 ~/.config/software-factory/repos.json。
+# PATH 默认包含 %h/.local/bin:/usr/local/bin:/usr/bin:/bin，用于解析 paseo 等 CLI 工具。
+# 如需自定义仓库路径、Python 解释器、--config 或 PATH，请通过 systemd drop-in 覆盖，详见 scripts/systemd/README.md。
+# 注意：watchdog 命令在单个仓库缺失或状态损坏时仍可能以退出码 0 返回，排查时请查看 journal 日志中的 JSON `errors` 字段。
+
+[Unit]
+Description=Software Factory Dead-Worker Watchdog
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/code/software-factory
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=software-factory-watchdog

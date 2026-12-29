@@ -58,7 +58,10 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --note "<instruction>" --detach
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<reason>"
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
+PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-run
 ```
+
+- 可选宿主机定时巡检（用户级 systemd 定时器）：参见 [scripts/systemd/software-factory-watchdog.service](./scripts/systemd/software-factory-watchdog.service)、[scripts/systemd/software-factory-watchdog.timer](./scripts/systemd/software-factory-watchdog.timer) 与安装排障手册 [scripts/systemd/README.md](./scripts/systemd/README.md)。
 
 ## 开发与验证命令
 
