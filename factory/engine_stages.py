@@ -276,7 +276,14 @@ def _validate_pr_merge_snapshot(
     mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
     if mergeable == "CONFLICTING" or merge_st == "DIRTY":
         record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
-        return machine.escalate(state, "MERGE_CONFLICT", f"PR #{pr.number} has merge conflicts", [])
+        return machine.escalate(
+            state,
+            "MERGE_CONFLICT",
+            f"PR #{pr.number} has merge conflicts",
+            [],
+            conflict_source="merging_pr_conflict",
+            conflict_head_sha=local_head,
+        )
     return None
 
 

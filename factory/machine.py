@@ -6,6 +6,7 @@ import copy
 import re
 from typing import Any
 
+from factory import review_budget as rb
 from factory.context_pack import validate_design_doc
 from factory.models import (
     CIStatus,
@@ -30,7 +31,6 @@ _PROCESS_PREFIX_RE = re.compile(r"^(?:(?:wip|tmp|temp)(?=$|[:\s(-])|(?:fixup!|sq
 _MERGE_SUBJECT_RE = re.compile(r"^Merge\s+(?:branch|remote-tracking branch|pull request)\b", re.I)
 _SCOPE_CLEAN_RE = re.compile(r"[^a-z0-9._/-]+")
 _SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "ok", "passed"})
-_BUDGET_KEYS = ("dev_fix_rounds", "review_rounds", "local_fix_rounds", "ci_fix_rounds", "rebase_rounds")
 _RESUME_EXTRA_HINT = ["Run factory.cli resume --extra-rounds 1 --detach"]
 _RESUME_NOTE_HINT = ["Run factory.cli resume --note '<instruction>' --detach"]
 _NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {VerifySubstep.AUDIT_AND_WIKI: VerifySubstep.COMMIT_AND_VERIFY, VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES, VerifySubstep.GATES: None}
@@ -48,12 +48,14 @@ def _require_state(state: RunState, expected: State, fn_name: str) -> None:
         raise InvalidTransitionError(state.state, expected, f"{fn_name} requires {expected.value}")
 
 
-def _transition(state: RunState, dst: State, event: str, *, expected: State | None = None, **extra: Any) -> RunState:
+def _transition(state: RunState, dst: State, event: str, *, expected: State | None = None, keep_pending_compensation: bool = False, **extra: Any) -> RunState:
     if expected is not None:
         _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
     nxt.state, nxt.active_agent, nxt.phase_wait = dst, None, None
+    if not keep_pending_compensation:
+        rb.clear_pending_conflict_compensation(nxt)
     return _record(nxt, state.state, dst, event, **extra)
 
 
@@ -64,10 +66,6 @@ def _apply_refs(nxt: RunState, *, head_sha: str | None = None, tree_sha: str | N
         nxt.last_verified_tree_sha = tree_sha
     if tree_fp is not None:
         nxt.last_stage_tree_fp = tree_fp
-
-
-def _effective_max(state: RunState, repo_cfg: RepoConfig, counter: str, max_attr: str) -> int:
-    return int(getattr(repo_cfg.budgets, max_attr)) + int(getattr(state.extra_budgets, counter))
 
 
 def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
@@ -81,7 +79,7 @@ def _route_retry(
     event: str, failure_summary: str, tree_fp: str | None = None,
     evidence_paths: list[str] | None = None, **record_extra: Any,
 ) -> RunState:
-    used, limit = int(getattr(state.budgets, counter)), _effective_max(state, repo_cfg, counter, max_attr)
+    used, limit = int(getattr(state.budgets, counter)), rb.effective_budget_limit(state, repo_cfg, counter, max_attr)
     if used >= limit:
         return escalate(state, "BUDGET_EXHAUSTED", f"{counter} budget exhausted ({used}/{limit}): {failure_summary}", list(evidence_paths or []), suggested_actions=_RESUME_EXTRA_HINT)
     nxt = _transition(state, target, event, **{counter: used + 1, **record_extra})
@@ -188,9 +186,16 @@ def on_planning_done(
     return nxt
 
 
-def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None) -> RunState:
+def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None, conflict_source: str | None = None, conflict_head_sha: str | None = None) -> RunState:
     """Transition any active state -> ESCALATED while recording paused_from_state."""
-    nxt = _transition(state, State.ESCALATED, "escalate", code=code)
+    armed = rb.arm_conflict_review_compensation(state, source=conflict_source or "merging_conflict", head_sha=conflict_head_sha) if (state.state == State.MERGING and code == "MERGE_CONFLICT") else None
+    keep_pending = state.reverify_origin == ReverifyOrigin.MERGING_REBASE and (state.state == State.REVERIFYING or (state.state == State.QUEUED and state.resume_target_state == State.REVERIFYING))
+    extra: dict[str, Any] = {"code": code}
+    if armed is not None:
+        extra.update(conflict_compensation_armed=True, conflict_compensation_source=armed.source, invalidated_review_head_sha=armed.invalidated_head_sha)
+    nxt = _transition(state, State.ESCALATED, "escalate", keep_pending_compensation=keep_pending, **extra)
+    if not keep_pending:
+        nxt.pending_conflict_review_compensation = armed
     nxt.escalation = EscalationInfo(code=code, reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(suggested_actions or []))
     nxt.last_error_summary = reason
     return nxt
@@ -292,7 +297,7 @@ def on_review_done(
     if state.last_review_head_sha is not None and sha == state.last_review_head_sha and fps and fps == state.last_review_blocking_fps:
         return escalate(state, "NO_PROGRESS", "Consecutive CSR reviews produced identical (head_sha, open_blocking_fps)", paths)
 
-    max_reviews = _effective_max(state, repo_cfg, "review_rounds", "max_review_rounds")
+    max_reviews = rb.effective_budget_limit(state, repo_cfg, "review_rounds", "max_review_rounds")
     if state.budgets.review_rounds >= max_reviews:
         esc = escalate(state, "BUDGET_EXHAUSTED", f"review_rounds budget exhausted ({state.budgets.review_rounds}/{max_reviews})", paths, suggested_actions=_RESUME_EXTRA_HINT)
         esc.last_review_merge_allowed = False
@@ -353,10 +358,15 @@ def on_reverify_done(
         raise ValueError("REVERIFYING state is missing reverify_origin")
     paths = list(evidence_paths or [])
     if passed:
-        nxt = _transition(state, State.REVIEWING, "reverify_passed")
+        assert_transition(state.state, State.REVIEWING)
+        nxt = copy.deepcopy(state)
+        nxt.state, nxt.active_agent, nxt.phase_wait = State.REVIEWING, None, None
+        _, comp_extra = rb.settle_conflict_review_compensation(nxt, repo_cfg=repo_cfg, new_head_sha=head_sha)
+        if state.reverify_origin == ReverifyOrigin.MERGING_REBASE or (head_sha and head_sha.strip() != (nxt.last_review_head_sha or "").strip()):
+            nxt.last_review_merge_allowed = False
         nxt.reverify_origin = nxt.csr_post_push_resolve = nxt.last_error_summary = None
         _apply_refs(nxt, head_sha=head_sha, tree_sha=tree_sha, tree_fp=tree_fp)
-        return nxt
+        return _record(nxt, state.state, State.REVIEWING, "reverify_passed", **comp_extra)
     if escalation_code:
         return escalate(state, escalation_code, failure_summary or f"REVERIFYING {escalation_code}", paths)
     if state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
@@ -401,7 +411,7 @@ def on_merge_behind_rebased(
     _require_state(state, State.MERGING, "on_merge_behind_rebased")
     paths = list(evidence_paths or [])
     if conflict:
-        return escalate(state, "MERGE_CONFLICT", "Rebase onto base branch had conflicts", paths)
+        return escalate(state, "MERGE_CONFLICT", "Rebase onto base branch had conflicts", paths, conflict_source="merging_rebase_conflict")
     nxt = _route_retry(state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds", target=State.REVERIFYING, event="merge_behind_rebased", failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths)
     if nxt.state == State.REVERIFYING:
         nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
@@ -420,20 +430,6 @@ def on_merged(state: RunState, *, merge_commit_sha: str | None = None) -> RunSta
 def on_aborted(state: RunState, *, reason: str = "Aborted by user") -> RunState:
     """Transition any non-terminal state -> ABORTED (terminal)."""
     return _transition(state, State.ABORTED, "aborted", reason=reason)
-
-
-def _infer_budget_key(state: RunState, escalation: EscalationInfo, target: State | None = None) -> str | None:
-    first_tok = escalation.reason.split(None, 1)[0] if escalation.reason.strip() else ""
-    if first_tok in _BUDGET_KEYS:
-        return first_tok
-    mapping = {
-        State.VERIFYING: "dev_fix_rounds", State.REVIEWING: "review_rounds",
-        State.CI_WAITING: "ci_fix_rounds", State.MERGING: "rebase_rounds",
-    }
-    src = target if (escalation.paused_from_state == State.QUEUED and target is not None) else escalation.paused_from_state
-    if src in mapping:
-        return mapping[src]
-    return ("ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds") if src == State.REVERIFYING else None
 
 
 def apply_resume(
@@ -464,11 +460,11 @@ def apply_resume(
     granted_key, granted_rounds = None, 0
     if state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":
-            granted_key, granted_rounds = _infer_budget_key(state, esc, target=target), (extra_rounds if extra_rounds > 0 else 1)
+            granted_key, granted_rounds = rb.infer_budget_key(state, esc, target=target), (extra_rounds if extra_rounds > 0 else 1)
         elif extra_rounds > 0:
-            granted_key, granted_rounds = _infer_budget_key(state, esc, target=target), extra_rounds
+            granted_key, granted_rounds = rb.infer_budget_key(state, esc, target=target), extra_rounds
 
-    nxt = _transition(state, target, "resume", extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
+    nxt = _transition(state, target, "resume", keep_pending_compensation=(target == State.REVERIFYING), extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
     nxt.escalation = None
     if target != State.QUEUED:
         nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = None
@@ -488,6 +484,8 @@ def apply_resume(
             nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
     elif target == State.VERIFYING:
         nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.AUDIT_AND_WIKI)
+    if not (target == State.REVERIFYING and nxt.reverify_origin == ReverifyOrigin.MERGING_REBASE):
+        rb.clear_pending_conflict_compensation(nxt)
     if granted_key is not None and granted_rounds > 0:
         setattr(nxt.extra_budgets, granted_key, getattr(nxt.extra_budgets, granted_key) + granted_rounds)
     if state.state == State.ESCALATED and target == State.REVIEWING:

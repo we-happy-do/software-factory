@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,16 +28,18 @@ from factory.repo_identity import (
     resolve_worktree_branch,
     resolve_worktree_real_path,
 )
-from factory.repo_registry import load_all_repo_configs
+from factory.repo_registry import ConfigError, load_all_repo_configs, load_repo_config
+from factory.review_budget import build_review_budget_summary
 from factory.states import TERMINAL_STATES, State
-from factory.store import RunStore
+from factory.store import RunStore, StoreCorruptionError
 
 __all__ = [
     "assert_external_worktree_available", "assert_external_worktree_available_locked",
     "assert_foreground_admission_allowed", "build_candidate_snapshot",
     "build_run_status_payload", "claim_external_worktree_lock", "collect_phase_resources",
     "collect_registered_repo_policies", "is_run_actively_locked", "load_queue_context",
-    "mark_live_supervisors", "upsert_registry_preserving_dispatch", "utc_now_iso",
+    "load_run_status", "mark_live_supervisors", "upsert_registry_preserving_dispatch",
+    "utc_now_iso",
 ]
 
 
@@ -318,8 +320,8 @@ def collect_phase_resources(qstore: QueueStore, defaults_queue: QueueConfig, sna
     ).to_dict()
 
 
-def build_run_status_payload(st: RunState) -> dict[str, Any]:
-    """Build single-run CLI status payload including phase_wait and public concurrency metrics."""
+def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -> dict[str, Any]:
+    """Build single-run CLI status payload including phase_wait, concurrency metrics, and review_budget."""
     esc = (
         {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions}
         if st.escalation else None
@@ -335,6 +337,39 @@ def build_run_status_payload(st: RunState) -> dict[str, Any]:
         "resume_target_state": st.resume_target_state.value if st.resume_target_state else None,
         "phase_wait": st.phase_wait.to_dict() if st.phase_wait else None,
         "concurrency_metrics": st.concurrency_metrics.to_public_dict(),
-        "budgets": st.budgets.to_dict(), "escalation": esc, "active_agent": act,
+        "budgets": st.budgets.to_dict(),
+        "review_budget": build_review_budget_summary(st, repo_cfg),
+        "escalation": esc, "active_agent": act,
         "caller_agent_id": st.caller_agent_id, "updated_at": st.updated_at,
     }
+
+
+def load_run_status(run_dir: Path, *, config_path: Path | None = None) -> dict[str, Any]:
+    """Load state.json, resolve RepoConfig when available, and return the status payload."""
+    store = RunStore(run_dir)
+    st = store.load_state()
+    intake: IntakeSpec | None = None
+    if store.intake_path.is_file():
+        with suppress(StoreCorruptionError, OSError, ValueError):
+            intake = store.load_intake()
+    candidates: list[str] = []
+    if intake is not None:
+        if intake.target_repo.root:
+            candidates.append(intake.target_repo.root)
+        if intake.target_repo.name:
+            candidates.append(intake.target_repo.name)
+    if st.repo_name:
+        candidates.append(st.repo_name)
+    repo_cfg: RepoConfig | None = None
+    seen: set[str] = set()
+    for target in candidates:
+        if target in seen:
+            continue
+        seen.add(target)
+        try:
+            repo_cfg = load_repo_config(target, user_config_path=config_path)
+            break
+        except ConfigError as exc:
+            if not str(exc).startswith("Unknown repository or non-existent directory:"):
+                raise
+    return build_run_status_payload(st, repo_cfg)

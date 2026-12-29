@@ -51,6 +51,12 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、V
 - **代码树停滞**：`IMPLEMENTING` 重试、`RESOLVING(status="resolved")`、`LOCAL_FIXING` 或 `CI_FIXING` 完成后，若工作区内容树指纹（含暂存与未暂存）与进入前一致，立即熔断 `ESCALATED (NO_PROGRESS)`；`RESOLVING(status="no_actionable_changes")` 同样直接熔断。
 - **审查指纹停滞**：`RESOLVING(status="dismissed_only")` 允许无改码直通 `REVIEWING`；但若连续两轮 `REVIEWING` 针对同一 `head_sha` 产出完全相同的非空 `open_blocking_fps`，立即熔断 `ESCALATED (NO_PROGRESS)`。
 
+**合入冲突动态检视额度补偿（`factory/review_budget.py`）**：
+
+- **配置与有效上限公式**：新增配置键 `budgets.max_conflict_review_compensations`（非负整数，默认 `3`，`0` 表示关闭；旧配置缺省回退 `3`）。`review_rounds` 有效上限为 `effective_limit = base_limit (max_review_rounds) + manual_extra (extra_budgets.review_rounds) + conflict_compensated (conflict_review_compensations)`，已用计数 `budgets.review_rounds` 永不回滚；自动补偿与人工 `--extra-rounds` 独立记账、互不重复计算，且其余四路正交预算完全不受影响。
+- **挂起装配与幂等结算**：仅当 `MERGING` 阶段遇到真实 `MERGE_CONFLICT` 且使当前已获 CSR 放行的 PR HEAD（`last_review_merge_allowed == True` 且 `last_review_head_sha == head_sha`）失效时，才装配 `pending_conflict_review_compensation`；在人工解决冲突并经 `resume --reverify` 完成全量 `verify`、门禁与推送、以同 PR 的非空新 HEAD（`new_head != invalidated_head`）完成 `REVERIFYING(MERGING_REBASE) -> REVIEWING` 时，原子结算 `+1` 并按 `(pr_number, invalidated_head_sha)` 去重（受 `max_conflict_review_compensations` 上限约束，重跑、重试失败或排队停泊绝不重复发放）。未改 HEAD 或走非冲突路径（如无冲突 `BEHIND` rebase、其他错误或直接 `MERGED`）时自动清空 `pending`，杜绝泄漏。
+- **安全不变量与兼容边界**：重入 `REVIEWING` 时强制清除旧审批标记（`last_review_merge_allowed = False`），绝不复用旧 HEAD 的审查放行；`NO_PROGRESS` 熔断优先级保持不变；加载缺少新字段的旧版 `state.json` 平滑回退为 `0` / `None` / `[]`，绝不追溯补发历史冲突额度。
+
 ## 4. 合入前 6 项 fail-closed 终检
 
 `factory/engine_stages.py` 的 `handle_merging` 在调用 `SCMAdapter.merge_pr` 前逐项执行 fail-closed 终检，任一项不满足即拒绝合入：
@@ -76,6 +82,8 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与 Plan B+ 阶段感知并发、V
 ## 6. 交付/熔断报告与 Paseo 异步回调通知
 
 L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和面向发起会话的尽力而为（best-effort）Paseo 异步回调：
+
+- **检视额度明细与可观测性**：`factory.cli status --run` 同步输出结构化 `review_budget` 拆解（`base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining`、`pending_compensation`）；`delivery-report.md` 与 `escalation-report.md` 均包含 `## 检视额度明细` 章节及冲突补偿触发原因与新旧 HEAD SHA 追踪记录（含跳过原因），便于审计每次额度变化。
 
 - **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
 - **长阶段只读心跳（`HEARTBEAT`）机制**：仅包围 `factory/engine.py` 中新派与续接运行中阶段 Agent 的 `runner.wait`（覆盖 `IMPLEMENTING`、`REVIEWING` 等全部 LLM 阶段）。必须满一个 `heartbeat_interval_sec` 间隔才发出首次心跳（短阶段不发），按单调时钟计算本次等待耗时并在消息中标明口径（`本次等待耗时（单调时钟）`），崩溃续接重新计时且不补发错过节拍；单次等待期间最多只有一个发送在途，若发送耗时较长则跳过已经错过的时间点；`runner.wait` 退出或抛错时立即取消后续调度且不阻塞在途发送。心跳仅使用只读状态快照发送，**不改变原等待超时、停止、预算或状态流转，不写 `RunState`，也不发送桌面心跳**。

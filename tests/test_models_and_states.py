@@ -27,6 +27,7 @@ from factory.models import (
     IntakeOverrides,
     IntakeSource,
     IntakeSpec,
+    PendingConflictReviewCompensation,
     PRSnapshot,
     QueueConfig,
     RepoConfig,
@@ -897,6 +898,41 @@ class TestModelsAndProtocols(unittest.TestCase):
             QueueStatusSnapshot.from_dict(json.loads(json.dumps(status.to_dict()))),
             status,
         )
+
+    def test_budgets_config_conflict_compensation_validation(self) -> None:
+        self.assertEqual(BudgetsConfig().max_conflict_review_compensations, 3)
+        self.assertEqual(BudgetsConfig.from_dict({}).max_conflict_review_compensations, 3)
+        self.assertEqual(
+            BudgetsConfig.from_dict({"max_conflict_review_compensations": 0}).max_conflict_review_compensations,
+            0,
+        )
+        for bad in (-1, -5, True, False, "3", 1.5, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                BudgetsConfig.from_dict({"max_conflict_review_compensations": bad})
+
+    def test_run_state_legacy_deserialization_defaults_compensation_fields(self) -> None:
+        legacy = {
+            "run_id": "run-legacy",
+            "repo_name": "software-factory",
+            "state": "ESCALATED",
+            "history": [
+                {"from": "MERGING", "to": "ESCALATED", "event": "escalate", "code": "MERGE_CONFLICT"}
+            ],
+        }
+        loaded = RunState.from_dict(legacy)
+        self.assertEqual(loaded.conflict_review_compensations, 0)
+        self.assertIsNone(loaded.pending_conflict_review_compensation)
+        self.assertEqual(loaded.compensated_review_keys, [])
+
+        loaded.conflict_review_compensations = 2
+        loaded.pending_conflict_review_compensation = PendingConflictReviewCompensation(
+            pr_number=12, invalidated_head_sha="sha-old", source="merging_pr_conflict"
+        )
+        loaded.compensated_review_keys = ["pr:12:head:sha-a", "pr:12:head:sha-b"]
+        rt = RunState.from_dict(loaded.to_dict())
+        self.assertEqual(rt.conflict_review_compensations, 2)
+        self.assertEqual(rt.pending_conflict_review_compensation, loaded.pending_conflict_review_compensation)
+        self.assertEqual(rt.compensated_review_keys, ["pr:12:head:sha-a", "pr:12:head:sha-b"])
 
 
 if __name__ == "__main__":

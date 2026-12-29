@@ -1632,6 +1632,144 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertNotIn("counted_event_keys", metrics)
             self.assertNotIn("awaiting_baseline_rereview", metrics)
 
+    def test_status_run_reports_review_budget_breakdown_custom_config_and_legacy_compat(self) -> None:
+        from factory.models import PendingConflictReviewCompensation
+
+        with tempfile.TemporaryDirectory(prefix="sf-cli-status-rb-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "rb-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            custom_cfg = tmp_path / "repos-custom.json"
+            custom_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "budgets": {
+                                "max_review_rounds": 4,
+                                "max_conflict_review_compensations": 2,
+                            }
+                        },
+                        "repos": {
+                            "rb-repo": {"root": str(repo_dir)},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rc_init, init_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Review budget status test",
+                    "--design-file",
+                    str(design_src),
+                    "--config",
+                    str(custom_cfg),
+                ]
+            )
+            self.assertEqual(rc_init, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            store = RunStore(run_dir)
+            st = store.load_state()
+            st.state = State.ESCALATED
+            st.pr_number = 42
+            st.budgets.review_rounds = 2
+            st.extra_budgets.review_rounds = 1
+            st.conflict_review_compensations = 2
+            st.pending_conflict_review_compensation = PendingConflictReviewCompensation(
+                pr_number=42,
+                invalidated_head_sha="sha-old-42",
+                source="merging_pr_conflict",
+            )
+            store.save_state(st)
+
+            # 1. Custom config breakdown + existing keys preserved + compact stdout <= 30 lines
+            rc_st, st_run, raw_st = _invoke_cli(
+                ["status", "--run", str(run_dir), "--config", str(custom_cfg)]
+            )
+            self.assertEqual(rc_st, 0, st_run)
+            self.assertLessEqual(len(raw_st.splitlines()), 30)
+            self.assertEqual(st_run["budgets"]["review_rounds"], 2)
+            for key in ("ok", "run_id", "repo", "state", "pr_url", "head_sha", "budgets", "escalation", "active_agent", "updated_at"):
+                self.assertIn(key, st_run)
+            self.assertEqual(
+                st_run["review_budget"],
+                {
+                    "base_limit": 4,
+                    "used": 2,
+                    "manual_extra": 1,
+                    "conflict_compensated": 2,
+                    "compensation_cap": 2,
+                    "effective_limit": 7,
+                    "remaining": 5,
+                    "pending_compensation": {
+                        "pr_number": 42,
+                        "invalidated_head_sha": "sha-old-42",
+                        "source": "merging_pr_conflict",
+                    },
+                },
+            )
+
+            # 2. Legacy state.json missing the 3 new fields (with past MERGE_CONFLICT in history)
+            legacy_run_dir = repo_dir / ".factory" / "runs" / "legacy-run-01"
+            legacy_run_dir.mkdir(parents=True, exist_ok=True)
+            raw_legacy = st.to_dict()
+            raw_legacy["run_id"] = "legacy-run-01"
+            raw_legacy["budgets"]["review_rounds"] = 1
+            raw_legacy["extra_budgets"]["review_rounds"] = 0
+            raw_legacy["history"] = [
+                {"from": "MERGING", "to": "ESCALATED", "event": "escalated", "code": "MERGE_CONFLICT"}
+            ]
+            for new_key in (
+                "conflict_review_compensations",
+                "pending_conflict_review_compensation",
+                "compensated_review_keys",
+            ):
+                raw_legacy.pop(new_key, None)
+            (legacy_run_dir / "state.json").write_text(
+                json.dumps(raw_legacy, indent=2), encoding="utf-8"
+            )
+            rc_leg, leg_out, _ = _invoke_cli(
+                ["status", "--run", str(legacy_run_dir), "--config", str(custom_cfg)]
+            )
+            self.assertEqual(rc_leg, 0, leg_out)
+            rb_leg = leg_out["review_budget"]
+            self.assertEqual(rb_leg["conflict_compensated"], 0)
+            self.assertIsNone(rb_leg["pending_compensation"])
+            self.assertEqual(rb_leg["effective_limit"], rb_leg["base_limit"])
+            self.assertEqual(rb_leg["base_limit"], 4)
+
+            # 3. Invalid config (max_conflict_review_compensations = -1) -> non-zero exit & CONFIGERROR
+            bad_cfg = tmp_path / "repos-bad.json"
+            bad_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "budgets": {
+                                "max_conflict_review_compensations": -1,
+                            }
+                        },
+                        "repos": {
+                            "rb-repo": {"root": str(repo_dir)},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_bad, bad_out, _ = _invoke_cli(
+                ["status", "--run", str(run_dir), "--config", str(bad_cfg)]
+            )
+            self.assertNotEqual(rc_bad, 0)
+            self.assertFalse(bad_out["ok"])
+            self.assertEqual(bad_out["error_code"], "CONFIGERROR")
+
 
 if __name__ == "__main__":
     unittest.main()
