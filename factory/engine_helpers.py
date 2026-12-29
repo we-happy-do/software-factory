@@ -26,6 +26,8 @@ from factory.store import RunStore
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
 _CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
 _HTTP_CRED_URL_RE = re.compile(r"^https?://[^/\s@]+@", re.IGNORECASE)
+_REMOTE_HELPER_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+._-]*)::(.*)$")
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
 _PR_SHA_SYNC_MAX_ATTEMPTS = 4
 _PR_SHA_SYNC_RETRY_DELAY_SEC = 2.0
@@ -144,11 +146,17 @@ def _redact_url_credentials(text: str) -> str:
 
 
 def _has_embedded_http_credentials(url: str) -> bool:
-    stripped = url.strip()
+    candidate = url.strip()
+    helper: str | None = None
+    while match := _REMOTE_HELPER_PREFIX_RE.match(candidate):
+        helper = match.group(1).lower()
+        candidate = match.group(2).strip()
+    if helper in {"http", "https"} and not _URL_SCHEME_RE.match(candidate):
+        candidate = f"{helper}:{candidate}" if candidate.startswith("//") else f"{helper}://{candidate}"
     try:
-        parsed = urlsplit(stripped)
+        parsed = urlsplit(candidate)
     except ValueError:
-        return bool(_HTTP_CRED_URL_RE.match(stripped))
+        return bool(_HTTP_CRED_URL_RE.match(candidate))
     return parsed.scheme.lower() in {"http", "https"} and (
         parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
     )

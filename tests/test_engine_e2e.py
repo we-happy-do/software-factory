@@ -2711,18 +2711,38 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(fetch_heads, "")
             self.assertTrue(engine_helpers._remote_branch_exists(wt, ws.branch))
 
-            # T-001 (F-008): HTTP(S) pushurl with embedded credentials must be rejected BEFORE invoking ls-remote
-            _git(wt, "remote", "set-url", "--push", "origin", "https://user:s3cr3t-token@127.0.0.1:1/repo.git")
-            with (
-                mock.patch.object(engine_helpers.subprocess, "run", wraps=subprocess.run) as run_spy,
-                self.assertRaises(git_ops.GitError) as ctx,
+            # T-001 (F-008): HTTP(S) pushurl with embedded credentials (including explicit Git remote-helper
+            # syntax such as https::https://... or https::user:token@...) must be rejected BEFORE invoking ls-remote
+            for cred_url in (
+                "https://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "https::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "http::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "https:://user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "https::user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "custom-helper::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
             ):
-                engine_helpers._remote_branch_exists(wt, ws.branch)
-            err_msg = str(ctx.exception)
-            self.assertNotIn("s3cr3t-token", err_msg)
-            self.assertNotIn("127.0.0.1:1", err_msg)
-            self.assertIn("credential helper", err_msg.lower())
-            self.assertFalse(any("ls-remote" in call.args[0] for call in run_spy.call_args_list))
+                with self.subTest(cred_url=cred_url):
+                    _git(wt, "remote", "set-url", "--push", "origin", cred_url)
+                    with (
+                        mock.patch.object(engine_helpers.subprocess, "run", wraps=subprocess.run) as run_spy,
+                        self.assertRaises(git_ops.GitError) as ctx,
+                    ):
+                        engine_helpers._remote_branch_exists(wt, ws.branch)
+                    err_msg = str(ctx.exception)
+                    self.assertNotIn("s3cr3t-token", err_msg)
+                    self.assertNotIn("127.0.0.1:1", err_msg)
+                    self.assertIn("credential helper", err_msg.lower())
+                    self.assertFalse(any("ls-remote" in call.args[0] for call in run_spy.call_args_list))
+
+            self.assertFalse(
+                engine_helpers._has_embedded_http_credentials("https::https://example.com/org/@team/repo.git")
+            )
+            self.assertFalse(
+                engine_helpers._has_embedded_http_credentials("https::example.com/org/@team/repo.git")
+            )
+            self.assertFalse(
+                engine_helpers._has_embedded_http_credentials("ssh://git@github.com/org/repo.git")
+            )
 
             # T-002 (F-009): secondary insteadOf rewrite mismatch must fail closed without leaking URLs or probing
             _git(wt, "config", "--unset-all", "remote.origin.pushurl")
