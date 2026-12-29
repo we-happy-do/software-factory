@@ -32,6 +32,10 @@ cp config/repos.example.json ~/.config/software-factory/repos.json
 python3 scripts/install_hooks.py
 ```
 
+#### 业务仓 UI 验收
+
+显式要求 UI 或变更命中路径规则时，业务仓按本次需求选择场景和视口，工厂逐图验收，仅按批准清单交付。旧截图命令须先接入定向协议 v1，缺少能力时会停止交付。默认关闭 PR 嵌入，仍执行本地验收。配置、补拍与恢复示例见[业务仓定向 UI 视觉验收与交付](./docs/wiki/ui-evidence.md)。
+
 #### 阶段感知并发配置、升级与仓库标识边界
 
 - **默认配额**　`defaults.queue.max_concurrent_runs` 限制运行中任务的权重总和，默认 6。每项 `weight` 默认为 1。空载时允许单个超重任务启动。同规范仓库默认最多 2 个任务，全局默认 2 个验证槽，同仓合入一次 1 个。初验前最多等当前同仓合入 60 秒。

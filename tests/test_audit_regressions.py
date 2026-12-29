@@ -49,6 +49,7 @@ from factory.scm.github import GitHubAdapter
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore, ensure_factory_excluded
 from scripts import check as check_script
+from tests import ui_fixtures
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -464,9 +465,8 @@ class TestAuditRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             repo = _init_repo(tmp_p / "repo")
-            shots = repo / "shots"
-            shots.mkdir()
             intake = _make_intake(repo, ui_touched=True)
+            intake.acceptance_criteria = ["panel"]
             store = RunStore(repo / ".factory" / "runs" / intake.run_id)
             store.ensure_layout()
             store.save_intake(intake)
@@ -479,12 +479,15 @@ class TestAuditRegressions(unittest.TestCase):
                     worktree_path=str(repo),
                     branch="factory/demo",
                     pending_human_decision="Approve slightly taller header",
+                    last_verified_head_sha=git_ops.current_head_sha(repo),
+                    last_verified_tree_sha=git_ops.current_head_tree(repo),
+                    ui_scope=ui_fixtures.scope(),
                 )
             )
             cfg = _make_repo_cfg(
                 repo,
-                commands={"ui_evidence": [sys.executable, "-c", "from pathlib import Path; Path('shots/home.png').write_bytes(b'PNG')"]},
-                ui_evidence=UIEvidenceConfig(output_dir="shots", embed_in_pr_body=False),
+                commands={"ui_evidence": [sys.executable, ui_fixtures.__file__, "ok"]},
+                ui_evidence=UIEvidenceConfig(protocol_version=1, embed_in_pr_body=False),
             )
             captured_prompts: list[str] = []
 

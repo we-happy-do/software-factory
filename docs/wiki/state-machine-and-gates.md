@@ -23,10 +23,10 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
 
 1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
 2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
-3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
+3. **`CAPTURE_AND_CHECK_UI`** 在显式要求或变更命中路径规则时执行。缺少定向能力则阻断。业务仓依验收范围先选后拍，工厂逐图核验，缺口在同一周期内最多补拍一次，恢复保留次数。可见缺陷回退 `IMPLEMENTING`，人工判断进入 `WAITING_HUMAN`。详见[定向 UI 协议](./ui-evidence.md)。
 4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
-进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按需重拍并复用同一 Gist 刷新 UI 证据 → 门禁与红线 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
+进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按当前 HEAD 重算触发并共用初验的采集、补拍与逐图审查 → 门禁与红线 → 按批准清单按需复用 Gist 上传 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 按需更新或清理原 PR 的证据段 → 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
 
 - `RESOLVING` 触发的本地验证失败 → 转入 `LOCAL_FIXING`（携带失败日志尾部，走 `systematic-debugging` 本地修完再回 `REVERIFYING`，避免重入 CSR 分诊）；
 - `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；

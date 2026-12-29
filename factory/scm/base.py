@@ -31,8 +31,10 @@ class SCMAdapter(Protocol):
         head_branch: str,
         title: str,
         body: str,
+        *,
+        expected_pr: PRSnapshot | None = None, create_only: bool = False,
     ) -> PRSnapshot:
-        """Create a new PR or update an existing open PR for head_branch."""
+        """Guard updates by snapshot (including head and body), or require absence with create_only."""
         ...
 
     def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:

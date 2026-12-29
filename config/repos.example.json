@@ -96,7 +96,9 @@
       "ui_evidence": {
         "path_globs": ["src/ui/**", "src/components/ui/**", "src/app/**/*.tsx", "src/app/**/*.css", "**/*.css"],
         "output_dir": "test-results/evidence",
-        "embed_in_pr_body": true,
+        "protocol_version": null,
+        "supports_retake": false,
+        "embed_in_pr_body": false,
         "upload_strategy": "gist_git"
       }
     },

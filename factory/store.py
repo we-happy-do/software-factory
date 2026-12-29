@@ -7,8 +7,8 @@ import errno
 import fcntl
 import json
 import os
+import secrets
 import subprocess
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -70,28 +70,30 @@ def probe_lock(lock_path: Path) -> tuple[bool, int | None]:
         os.close(fd)
 
 
-def _write_text_atomic(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
+def _write_at(dir_fd: int, name: str, content: str) -> None:
+    if not name or name in {".", ".."} or "/" in name:
+        raise ValueError("Atomic write requires a single filename")
+    temp = f".{secrets.token_hex(16)}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
+        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=dir_fd)
+        raise
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _write_at(parent, path.name, content)
     finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+        os.close(parent)
 
 
 def _resolve_git_common_dir(repo_root: Path) -> Path:
@@ -223,10 +225,13 @@ class RunStore:
         self.results_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    def write_json_atomic(path: Path, data: dict[str, Any], *, dir_fd: int | None = None) -> None:
         """Atomically serialize a JSON object to `path` via temp file + `os.replace`."""
         serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        _write_text_atomic(Path(path), serialized)
+        if dir_fd is None:
+            _write_text_atomic(Path(path), serialized)
+        else:
+            _write_at(dir_fd, str(path), serialized)
 
     @staticmethod
     def read_json_strict(path: Path) -> dict[str, Any]:

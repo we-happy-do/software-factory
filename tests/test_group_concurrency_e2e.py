@@ -20,6 +20,7 @@ from factory.phase_locks import PhaseLockManager
 from factory.queue_store import QueueStore
 from factory.states import State
 from factory.store import RunStore
+from tests import ui_fixtures
 from tests.test_phase_concurrency_e2e import (
     _create_git_env,
     _git,
@@ -38,7 +39,7 @@ _COMMAND = """
 import fcntl, os, sys, time
 from pathlib import Path
 
-root, rid, op, web = sys.argv[1:]
+root, rid, op, web, fixture = sys.argv[1:]
 root = Path(root)
 prefix = root / (rid + "." + op)
 if web == "True":
@@ -47,7 +48,8 @@ if web == "True":
 attempt = len(list(root.glob(prefix.name + ".*.entered"))) + 1
 name = prefix.name + "." + str(attempt)
 if op == "ui_evidence":
-    (root / rid / "screen.png").touch()
+    import runpy
+    runpy.run_path(fixture)["main"]("ok")
 marker = root / (name + ".tmp")
 marker.write_text(str(os.getpid()))
 marker.rename(root / (name + ".entered"))
@@ -102,8 +104,11 @@ def _worker(root, path, cfg, stages=None):
                 (root / f"{rid}.rework.entered").touch()
                 _until(lambda: not (root / f"{rid}.rework.hold").exists(), "rework release")
         if stage == "verifying_visual":
-            return {"status": "passed", "summary": "ok"}
-        return _make_standard_handler(f"{rid}.txt", f"feature v{implementation}")(spec, result, aid)
+            return ui_fixtures.visual_result(spec.prompt)
+        response = _make_standard_handler(f"{rid}.txt", f"feature v{implementation}")(spec, result, aid)
+        if stage == "verifying_audit" and cfg.ui_evidence:
+            response["ui_scope"] = ui_fixtures.scope()
+        return response
 
     def check_ci(*args):
         rendezvous()
@@ -193,6 +198,8 @@ class TestGroupConcurrency(unittest.TestCase):
         store, intake, state = _seed_run(repo, rid)
         intake.target_repo.name = state.repo_name = name
         intake.ui_touched = ui
+        if ui:
+            intake.acceptance_criteria = ["panel"]
         store.save_intake(intake)
         store.save_state(state)
         queue = QueueConfig(pre_verify_merge_wait_sec=0, **self.repos[name]["queue"])
@@ -200,11 +207,11 @@ class TestGroupConcurrency(unittest.TestCase):
         cfg.name = name
 
         def command(operation):
-            return [sys.executable, "-c", _COMMAND, str(self.root), rid, operation, str(web)]
+            return [sys.executable, "-c", _COMMAND, str(self.root), rid, operation, str(web), ui_fixtures.__file__]
 
         cfg.commands["verify"] = command("verify") if verify else None
         if ui:
-            cfg.ui_evidence = UIEvidenceConfig(output_dir=str(self.root / rid))
+            cfg.ui_evidence = UIEvidenceConfig(protocol_version=1)
             cfg.commands["ui_evidence"] = command("ui_evidence")
         if setup:
             cfg.workspace_setup = [command("workspace_setup")]

@@ -36,8 +36,8 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 | :--- | :--- | :--- |
 | `planning` | `writing-plans` | 读冻结 `design.md`、`AGENTS.md` 与 `docs/wiki/`，产出 `plan.md` / `plan.json` 与常规 `commit_message`；禁止询问执行方式 |
 | `implementing` | `subagent-driven-development`, `test-driven-development` | 顶层会话按计划自由派发子代理 TDD 实施并跑 `check`；禁 `git commit`/`git push`/`finishing-a-development-branch` |
-| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`；禁擅改棘轮与提交 |
-| `verifying_visual` | `verification-before-completion` | 只读巡检 `1280x800` / `1920x1080` PNG 截图布局与交互态；禁改代码，缺陷写 `status: "failed"` |
+| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`，按设计、条款与差异提炼 `ui_scope`；禁擅改棘轮与提交 |
+| `verifying_visual` | `verification-before-completion` | 初复验共用只读巡检，按仓库计划检查实际 PNG 的区域、状态与可读性，返回逐图事实与逐项覆盖，见[定向协议](./ui-evidence.md) |
 | `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
 | `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
@@ -50,7 +50,7 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 - **幂等 PR 打开与更新**：`create_or_update_pr` 先经 `find_open_pr(head_branch)` 查询已有打开 PR，存在则 `gh pr edit` 更新标题与正文，否则 `gh pr create`，彻底消除崩溃重试时的重复创建错误。
 - **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，汇总 `statusCheckRollup`，对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
-- **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。私有仓默认 `ui_evidence: null`。
+- **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。仅发布批准清单中的快照。私有仓默认关闭发布。自定义 SCM 适配器需支持首次发布时的 `create_only` 及重试与复验时的 `expected_pr` 关键字参数。
 
 ## 4. 外循环输入契约、三层配置合并与工作区引导
 
@@ -84,4 +84,4 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。
   - **子进程 `PYTHONPATH` 隔离**：L1 `cmd_runner.clean_subprocess_env`（复用于 `git_ops` 与目标仓命令执行）在调用目标仓外部命令前自动剥离 `PYTHONPATH` 中指向 `software-factory` 仓库的条目（若剥离后为空则移除该键），防止工厂模块污染目标仓脚本与测试环境；后台守护进程自举 `_spawn_detached_worker` 则显式保留 `PYTHONPATH`。
   - `factory/store.py` 自动将 `.factory/` 写入目标仓 `<git-common-dir>/info/exclude` 的受管区块，保证 `git status` 干净。
-- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（启用 `ui_evidence` 时按当前活跃账号校验 `gist` scope 并探测 `gist.github.com` 的 `git credential fill` 就绪度）、`paseo_daemon`、`paseo_config`（由 L3 `PaseoRunner.check_runner_configs` 对照 `paseo provider ls --json` 与 `paseo provider models <provider> --json` 交叉校验配置中的 provider、model、mode ID 与 thinking 选项；优先读取结构化 `modeIds`/`modes[].id`，对展示名清单归一化为合法 slug/alias mode ID 并执行大小写精确匹配，且对无 mode 支持的 provider 拦截显式 mode 配置）与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。
+- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（具备定向能力且开启 PR 嵌入时按当前活跃账号校验 `gist` scope 并探测 `gist.github.com` 的 `git credential fill` 就绪度）、`paseo_daemon`、`paseo_config`（由 L3 `PaseoRunner.check_runner_configs` 对照 `paseo provider ls --json` 与 `paseo provider models <provider> --json` 交叉校验配置中的 provider、model、mode ID 与 thinking 选项；优先读取结构化 `modeIds`/`modes[].id`，对展示名清单归一化为合法 slug/alias mode ID 并执行大小写精确匹配，且对无 mode 支持的 provider 拦截显式 mode 配置）与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。

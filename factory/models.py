@@ -186,8 +186,14 @@ class RunnerConfig(SerializableModel):
 class UIEvidenceConfig(SerializableModel):
     path_globs: list[str] = field(default_factory=list)
     output_dir: str = "test-results/evidence"
-    embed_in_pr_body: bool = True
+    embed_in_pr_body: bool = False
     upload_strategy: str = "gist_git"
+    protocol_version: int | None = None
+    supports_retake: bool = False
+
+    def validate(self) -> None:
+        for glob in self.path_globs:
+            _require_non_empty_str(glob, "ui_evidence.path_globs[]")
 
 
 _DEFAULT_GROUP_POLICIES = {"heavy-web": "operation"}
@@ -328,6 +334,9 @@ class RunState(SerializableModel):
     phase_wait: PhaseWaitState | None = None
     concurrency_metrics: ConcurrencyMetrics = field(default_factory=ConcurrencyMetrics)
     history: list[dict[str, Any]] = field(default_factory=list)
+    ui_scope: dict[str, Any] | None = None
+    ui_checkpoint: dict[str, Any] | None = None
+    ui_scope_baseline: dict[str, Any] | None = None
 
 
 @dataclass
@@ -344,6 +353,7 @@ class StageResult(SerializableModel):
     artifacts: list[str] = field(default_factory=list)
     defects: list[str] = field(default_factory=list)
     needs_human_reason: str | None = None
+    ui_scope: dict[str, Any] | None = None
 
 
 @dataclass

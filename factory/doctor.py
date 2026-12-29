@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from factory import repo_registry
+from factory.engine_helpers import ui_publishable
 from factory.runner import RunnerError, create_runner
 from factory.scm import SCMError, create_scm_adapter
 
@@ -47,7 +48,7 @@ def run_doctor(
     except (OSError, subprocess.TimeoutExpired) as exc:
         checks.append({"name": "git", "ok": False, "detail": str(exc)})
 
-    any_ui_evidence, csr_homes, runner_type, repo_configs = False, [], "paseo", []
+    require_gist, csr_homes, runner_type, repo_configs = False, [], "paseo", []
     try:
         user_cfg = _resolve_user_config(raw_config)
         ex_raw = json.loads(repo_registry.DEFAULT_EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
@@ -65,7 +66,7 @@ def run_doctor(
         for name in repo_names:
             rcfg = repo_registry.load_repo_config(name, user_config_path=user_cfg)
             repo_configs.append(rcfg)
-            any_ui_evidence = any_ui_evidence or bool(rcfg.ui_evidence is not None and rcfg.commands.get("ui_evidence"))
+            require_gist = require_gist or ui_publishable(rcfg)
             runner_type = rcfg.runner.type or runner_type
             ch = Path(rcfg.csr_home).expanduser().resolve()
             if ch not in csr_homes:
@@ -76,7 +77,7 @@ def run_doctor(
 
     config_ok, runner = bool(checks[-1]["ok"]), None
     for name, attr, pargs, kw in (
-        ("gh_auth", "check_auth_health", (), {"require_gist_push": any_ui_evidence}),
+        ("gh_auth", "check_auth_health", (), {"require_gist_push": require_gist}),
         ("paseo_daemon", "check_daemon_health", (), {}),
         ("paseo_config", "check_runner_configs", (repo_configs,), {}),
     ):

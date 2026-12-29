@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import fnmatch
-import hashlib
 import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -26,7 +24,7 @@ from factory.engine_concurrency import (
     record_conflict_escalation,
     run_pre_verify_merge_wait,
 )
-from factory.models import IntakeSpec, RepoConfig, RunState, UploadedAsset
+from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
@@ -95,31 +93,31 @@ def matches_glob(rel_path: str, pattern: str) -> bool:
 
 
 def ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> bool:
-    if cfg.ui_evidence is None or not cfg.commands.get("ui_evidence"):
-        return False
     if intake.ui_touched:
         return True
-    if not cfg.ui_evidence.path_globs:
+    if cfg.ui_evidence is None or not cfg.ui_evidence.path_globs:
         return False
     changed = git_ops.changed_files_from_base(wt, base)
     return any(matches_glob(p, g) for p in changed for g in cfg.ui_evidence.path_globs)
 
 
-def snapshot_pngs(ctx: StageContext, state: RunState) -> list[Path]:
-    """Accept only the complete set of files saved with this run's visual check."""
-    root = ctx.store.results_dir.resolve()
-    files = []
-    try:
-        for name, digest in state.ui_snapshot.items():
-            path = root / name
-            if path.resolve() != path or not path.is_relative_to(root) or path.suffix != ".png":
-                return []
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                return []
-            files.append(path)
-    except OSError:
-        return []
-    return files
+def ui_capability_error(cfg: RepoConfig) -> str | None:
+    ui = cfg.ui_evidence
+    if ui is None or type(ui.protocol_version) is not int or ui.protocol_version != 1:
+        return "请将 UI 采集命令迁移至定向协议，并声明 ui_evidence.protocol_version=1"
+    argv = cfg.commands.get("ui_evidence")
+    if not isinstance(argv, list) or not argv or not all(
+        isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in argv
+    ):
+        return "请为定向协议 v1 配置有效的非空 commands.ui_evidence 参数列表"
+    if ui.embed_in_pr_body and ui.upload_strategy != "gist_git":
+        return "UI 嵌入仅支持 ui_evidence.upload_strategy=gist_git"
+    return None
+
+
+def ui_publishable(cfg: RepoConfig) -> bool:
+    ui = cfg.ui_evidence
+    return ui is not None and ui.embed_in_pr_body is True and ui_capability_error(cfg) is None
 
 
 def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> str | None:
@@ -133,7 +131,8 @@ def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> 
 
 
 def run_cmd(
-    ctx: StageContext, wt: Path, key: str, log_name: str, *, guard_fds: tuple[int, ...] = (),
+    ctx: StageContext, wt: Path, key: str, log_name: str, *,
+    guard_fds: tuple[int, ...] = (), env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str, str | None]:
     cmd = ctx.repo_cfg.commands.get(key)
     if not cmd:
@@ -143,6 +142,7 @@ def run_cmd(
         env = load_safe_env_template(wt, tpl, ctx.repo_cfg.forbidden_path_globs) if tpl else {}
     except (ConfigError, FileNotFoundError) as exc:
         return False, f"Failed loading env template before {key}: {exc}", None
+    env.update(env_overrides or {})
     res = run_logged_command(
         list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
         timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec, guard_fds=guard_fds,
@@ -150,50 +150,6 @@ def run_cmd(
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
         False, f"{key} failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
     )
-
-
-def _png_versions(source: Path) -> dict[Path, tuple[int, ...]]:
-    versions = {}
-    for path in source.rglob("*.png"):
-        if path.is_symlink():
-            raise OSError(f"Invalid screenshot symlink: {path}")
-        if path.is_file():
-            stat = path.stat()
-            versions[path] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    return versions
-
-
-def capture_ui(ctx: StageContext, wt: Path, state: RunState, log_name: str) -> tuple[bool, str, str | None]:
-    state.ui_snapshot = {}
-    cfg = ctx.repo_cfg.ui_evidence
-    if not cfg or not ctx.repo_cfg.commands.get("ui_evidence"):
-        return True, "", None
-    with hold_operation(ctx, wt, state, "ui_evidence") as fds:
-        source = wt / cfg.output_dir
-        root = ctx.store.results_dir
-        manifest = {}
-        log = None
-        try:
-            before = _png_versions(source)
-            ok, err, log = run_cmd(ctx, wt, "ui_evidence", log_name, guard_fds=fds)
-            if not ok:
-                return ok, err, log
-            shots = sorted(p for p, version in _png_versions(source).items() if before.get(p) != version)
-            if not shots:
-                return False, "ui_evidence produced no new or rewritten PNG screenshots", log
-            snapshot = Path(tempfile.mkdtemp(prefix=Path(log_name).stem + "-", dir=root))
-            for shot in shots:
-                if shot.is_symlink():
-                    return False, f"Invalid screenshot symlink: {shot}", log
-                target = snapshot / shot.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                data = shot.read_bytes()
-                target.write_bytes(data)
-                manifest[str(target.relative_to(root))] = hashlib.sha256(data).hexdigest()
-        except OSError as exc:
-            return False, f"Failed to snapshot UI evidence: {exc}", log
-        state.ui_snapshot = manifest
-        return True, "", log
 
 
 def run_gates_and_redlines(
@@ -355,7 +311,7 @@ def commit_and_verify(
         return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 
-def render_pr_body(intake: IntakeSpec, state: RunState, assets: list[UploadedAsset]) -> str:
+def render_pr_body(intake: IntakeSpec, state: RunState, section: str) -> str:
     criteria = "\n".join(f"- {item}" for item in intake.acceptance_criteria) or "- 见冻结设计文档"
     lines = [
         "## Summary", intake.summary or intake.title, "",
@@ -363,28 +319,9 @@ def render_pr_body(intake: IntakeSpec, state: RunState, assets: list[UploadedAss
         "## Factory Metadata",
         f"- Run ID: `{intake.run_id}`", f"- Risk Tier: `{intake.risk_tier}`", f"- Branch: `{state.branch or ''}`",
     ]
-    if assets:
-        lines.extend(["", "## UI 视觉验证证据", ""])
-        for asset in assets:
-            lines.extend([f"### `{asset.filename}`", f'<img src="{asset.raw_url}" alt="{asset.filename}" />', ""])
+    if section:
+        lines.extend(["", section])
     return "\n".join(lines).rstrip() + "\n"
-
-
-def upload_ui_assets(
-    ctx: StageContext, state: RunState, pngs: list[Path]
-) -> tuple[str, list[UploadedAsset]] | tuple[str, str]:
-    desc = f"{ctx.repo_cfg.name} UI evidence ({ctx.intake.run_id})"
-    try:
-        gid, assets = ctx.scm.upload_evidence(pngs, gist_id=state.ui_evidence_gist_id, description=desc)
-    except SCMError as exc:
-        partial_gid = getattr(exc, "gist_id", None)
-        if isinstance(partial_gid, str) and partial_gid.strip():
-            state.ui_evidence_gist_id = partial_gid.strip()
-            ctx.save_state(state)
-        return exc.code, str(exc)
-    state.ui_evidence_gist_id = gid
-    ctx.save_state(state)
-    return gid, assets
 
 
 def git_stdout(wt: Path, *args: str) -> tuple[int, str]:

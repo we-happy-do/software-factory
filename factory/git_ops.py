@@ -363,14 +363,18 @@ def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
 
 def changed_files_from_base(worktree: Path, base_branch: str) -> list[str]:
     """Return sorted unique paths changed relative to `base_branch` (committed + working tree)."""
-    wt = Path(worktree)
+    return change_scope(worktree, base_branch)[1]
+
+
+def change_scope(wt: Path, base: str) -> tuple[str, list[str]]:
+    sha = _merge_base(wt, base)
     paths: set[str] = set(_list_untracked_files(wt))
-    for _, path1, path2 in _collect_diff_entries(wt, _merge_base(wt, base_branch)):
+    for _, path1, path2 in _collect_diff_entries(wt, sha):
         if path1:
             paths.add(path1)
         if path2:
             paths.add(path2)
-    return sorted(paths)
+    return sha, sorted(paths)
 
 
 def _compute_ratchet_fingerprint(worktree: Path, merge_base: str, ratchet_paths: list[str]) -> str:
@@ -441,15 +445,17 @@ def scan_redlines(
     return violations
 
 
-def check_verify_stamp(worktree: Path) -> tuple[bool, str]:
+def check_verify_stamp(worktree: Path, *, required: bool = True) -> tuple[bool, str]:
     """Verify `verify-pass-tree` stamp matches `HEAD^{tree}` on a clean working tree."""
     wt = Path(worktree).resolve()
     raw_stamp = _run_git_text(wt, ["rev-parse", "--git-path", "verify-pass-tree"])
     stamp_path = Path(raw_stamp) if Path(raw_stamp).is_absolute() else (wt / raw_stamp).resolve()
-    if not stamp_path.is_file():
-        return False, f"Verify stamp missing: {stamp_path}"
     if _run_git_text(wt, ["status", "--porcelain"]):
         return False, "Working tree has uncommitted changes; verify stamp is stale"
+    if not required and not stamp_path.exists():
+        return True, "No optional verify stamp"
+    if not stamp_path.is_file():
+        return False, f"Verify stamp missing: {stamp_path}"
     stamped = stamp_path.read_text(encoding="utf-8", errors="replace").strip()
     head_tree = current_head_tree(wt)
     if stamped != head_tree:

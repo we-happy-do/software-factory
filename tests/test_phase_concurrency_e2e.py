@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -30,6 +31,7 @@ from factory.engine_concurrency import (
 )
 from factory.engine_stages import StageContext, handle_merging
 from factory.git_ops import current_head_sha, current_head_tree
+from factory.machine import apply_resume
 from factory.models import (
     ActiveAgentRef,
     AgentLaunchSpec,
@@ -46,12 +48,14 @@ from factory.models import (
     RunState,
     TargetRepoRef,
     UIEvidenceConfig,
+    UploadedAsset,
 )
 from factory.operation_locks import acquire_operation, probe_operation_locks
 from factory.phase_locks import PhaseLockManager
 from factory.repo_identity import resolve_repo_identity
 from factory.states import State
 from factory.store import RunStore
+from tests import ui_fixtures
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -213,14 +217,20 @@ class _GitBackedSCM:
 
     def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
         del repo_root
-        return next((p for p in self.prs.values() if p.head_branch == head_branch and p.state == "OPEN"), None)
+        pr = next((p for p in self.prs.values() if p.head_branch == head_branch and p.state == "OPEN"), None)
+        if pr:
+            pr.head_sha = self._branch_sha(head_branch)
+        return pr
 
     def create_or_update_pr(
-        self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str
+        self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str,
+        *, expected_pr: PRSnapshot | None = None, create_only: bool = False,
     ) -> PRSnapshot:
         del repo_root
         head_sha = self._branch_sha(head_branch)
         existing = self.find_open_pr(self.origin_bare, head_branch)
+        if (create_only and existing) or (expected_pr and expected_pr != existing):
+            raise AssertionError("Unexpected PR identity")
         if existing is not None:
             upd = PRSnapshot(
                 number=existing.number, url=existing.url, state="OPEN", head_sha=head_sha,
@@ -290,8 +300,12 @@ class _GitBackedSCM:
         return merge_sha
 
     def upload_evidence(self, files: list[Path], *, gist_id: str | None = None, description: str = "") -> tuple[str, list[Any]]:
-        del files, description
-        return gist_id or "gist-1", []
+        del description
+        gid, sha = gist_id or "gist-1", "a" * 40
+        return gid, [
+            UploadedAsset(p.name, f"https://gist.githubusercontent.com/test/{gid}/raw/{sha}/{p.name}", sha, gid)
+            for p in files
+        ]
 
 
 def _write_passing_csr(out_root: Path, head_sha: str, round_tag: str) -> dict[str, Any]:
@@ -364,13 +378,14 @@ class TestOperationStages(unittest.TestCase):
         self.origin, repo, csr = _create_git_env(self.tmp)
         self.store, intake, _ = _seed_run(repo, "commands")
         intake.ui_touched = True
+        intake.acceptance_criteria = ["panel"]
         self.store.save_intake(intake)
         self.cfg = _make_repo_cfg(repo, csr, queue_cfg=QueueConfig(concurrency_group="heavy-web"))
         shots = self.tmp / "shots"
         shots.mkdir()
         self.shot = shots / "screen.png"
-        self.cfg.ui_evidence = UIEvidenceConfig(output_dir=str(shots))
-        self.cfg.commands["ui_evidence"] = ["sh", "-c", 'echo capture >> "$1"', "capture", str(self.shot)]
+        self.cfg.ui_evidence = UIEvidenceConfig(protocol_version=1, output_dir=str(shots), embed_in_pr_body=True)
+        self.cfg.commands["ui_evidence"] = [sys.executable, ui_fixtures.__file__, "ok"]
         self.mgr = PhaseLockManager(self.tmp / "queue")
         self.scm = _GitBackedSCM(self.origin, self.tmp)
         self.handler = _make_standard_handler("feature.txt", "feature")
@@ -378,8 +393,11 @@ class TestOperationStages(unittest.TestCase):
 
     def _handle(self, spec, path, agent_id):
         if spec.labels["factory_stage"] == "verifying_visual":
-            return {"status": "passed", "summary": "visual ok"}
-        return self.handler(spec, path, agent_id)
+            return ui_fixtures.visual_result(spec.prompt)
+        result = self.handler(spec, path, agent_id)
+        if spec.labels["factory_stage"] == "verifying_audit":
+            result["ui_scope"] = ui_fixtures.scope()
+        return result
 
     def _engine(self, sleep_fn=time.sleep):
         return FactoryEngine(
@@ -389,23 +407,24 @@ class TestOperationStages(unittest.TestCase):
 
     def _visual_path(self):
         prompt = self.runner.launches[-1][1].prompt
-        return Path(prompt.split("待检查截图路径：\n- ")[1].splitlines()[0])
+        data = json.loads(Path(prompt.split("审查输入引用：`")[1].split("`")[0]).read_text())
+        return Path(data["snapshot_root"]) / data["batch"]["files"][0]["path"]
 
     def test_shared_output_excludes_untouched_peer_screenshots(self):
         peer = self.shot.with_name("peer.png")
         peer.write_text("peer")
         self.shot.write_text("old")
-        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"; echo new > "$1.new.png"'
+        original_upload = self.scm.upload_evidence
         uploaded = []
 
         def upload(files, **kwargs):
-            uploaded.extend((p.name, p.read_text()) for p in files)
-            return "gist", []
+            uploaded.extend(p.read_bytes() for p in files)
+            return original_upload(files, **kwargs)
 
         with mock.patch.object(self.scm, "upload_evidence", upload):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
-        self.assertCountEqual(uploaded, [("screen.png", "ours\n"), ("screen.png.new.png", "new\n")])
+        self.assertCountEqual(uploaded, [ui_fixtures.png(i) for i in range(6)])
         self.assertEqual(peer.read_text(), "peer")
 
     def test_shared_output_without_fresh_screenshots_fails_verification(self):
@@ -414,33 +433,36 @@ class TestOperationStages(unittest.TestCase):
         self.cfg.budgets.max_dev_fix_rounds = 0
         final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.ESCALATED)
-        self.assertIn("PNG", final.escalation.reason)
+        self.assertIn("plan.json", final.escalation.reason)
         self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 0)
 
     def test_shared_output_overwritten_immediately_after_unlock(self):
         uploaded = []
-        self.cfg.commands["ui_evidence"][2] = 'echo ours > "$1"'
+        original_upload = self.scm.upload_evidence
 
         @contextmanager
         def overwrite_after_unlock(*args):
             with engine_concurrency.hold_operation(*args) as fds:
                 yield fds
             if args[-1] == "ui_evidence":
+                for shot in self.store.run_dir.glob("ui/*/*/a0/out/open-a.png"):
+                    shot.write_text("peer")
                 self.shot.write_text("peer")
 
         def upload(files, **kwargs):
-            uploaded.append((files[0], files[0].read_text()))
+            uploaded.append((files[0], files[0].read_bytes()))
             if len(uploaded) == 1:
                 _push_commit_to_origin_main(self.origin, self.tmp, "peer", "peer", "feat: peer")
-            return "gist", []
+            return original_upload(files, **kwargs)
 
         with (
-            mock.patch("factory.engine_helpers.hold_operation", overwrite_after_unlock),
+            mock.patch("factory.engine_ui.hold_operation", overwrite_after_unlock),
             mock.patch.object(self.scm, "upload_evidence", upload),
         ):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
-        self.assertEqual([data for _, data in uploaded], ["ours\n", "ours\n"])
+        self.assertEqual(self.shot.read_text(), "peer")
+        self.assertEqual([data for _, data in uploaded], [ui_fixtures.png(0)] * 2)
         self.assertNotEqual(uploaded[0][0], uploaded[1][0])
 
     def test_missing_visual_file_prevents_reusing_agent(self):
@@ -454,6 +476,12 @@ class TestOperationStages(unittest.TestCase):
         with mock.patch.object(self.runner, "wait", interrupt), self.assertRaises(KeyboardInterrupt):
             self._engine().run_until_pause()
         self._visual_path().unlink()
+        with mock.patch.object(self.runner, "inspect") as inspect:
+            paused = self._engine().run_until_pause()
+            inspect.assert_not_called()
+        self.assertEqual(paused.escalation.code, "INVALID_STAGE_OUTPUT")
+        self.assertFalse(self.scm.prs)
+        self.store.save_state(apply_resume(paused, self.cfg, reverify=True))
         final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
         self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 2)
@@ -468,7 +496,8 @@ class TestOperationStages(unittest.TestCase):
         with mock.patch("factory.engine.handle_pr_opening", remove_evidence):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.ESCALATED)
-        self.assertEqual(final.escalation.code, "UI_EVIDENCE_MISSING")
+        self.assertEqual(final.escalation.code, "INVALID_STAGE_OUTPUT")
+        self.assertFalse(self.scm.prs)
 
     def test_command_boundaries(self):
         self.cfg.workspace_setup = [["true"], ["true"]]
@@ -587,15 +616,19 @@ class TestOperationStages(unittest.TestCase):
         self.assertEqual(events, ["advance", "both_claimed", "rebase", "verify"])
         active = self.store.load_state().active_agent
         self.assertIsNotNone(active)
-        self.assertEqual(self.shot.read_text(), "capture\n")
+        captures = list(self.store.run_dir.glob("ui/*/*/*/out/called"))
+        self.assertEqual(len(captures), 1)
         with mock.patch.object(self.runner, "inspect", inspect):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
-        self.assertEqual(self.shot.read_text(), "capture\n")
+        self.assertEqual(list(self.store.run_dir.glob("ui/*/*/*/out/called")), captures)
         self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 1)
         self.assertEqual(inspected, [active.agent_id])
 
     def test_no_verify_or_ui_skips_claims_but_syncs_base(self):
+        intake = self.store.load_intake()
+        intake.ui_touched = False
+        self.store.save_intake(intake)
         self.cfg.commands.clear()
         active_during_rebase = []
         original = git_ops.rebase_onto_base
@@ -608,7 +641,7 @@ class TestOperationStages(unittest.TestCase):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
         self.assertEqual(active_during_rebase, [([], [])])
-        self.assertFalse(self.shot.exists())
+        self.assertFalse(list(self.store.run_dir.glob("ui/*/*/*/out/called")))
 
 
 class TestPhaseConcurrencyE2E(unittest.TestCase):

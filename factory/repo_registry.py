@@ -423,6 +423,8 @@ def _build_repo_config(
         cfg = RepoConfig.from_dict(merged)
         cfg.runner.validate()
         cfg.budgets.validate()
+        if cfg.ui_evidence is not None:
+            cfg.ui_evidence.validate()
     except (ValueError, TypeError, KeyError) as exc:
         raise ConfigError(f"Invalid RepoConfig for {repo_name!r}: {exc}") from exc
 

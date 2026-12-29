@@ -207,10 +207,21 @@ class GitHubAdapter:
             raise SCMError("gh pr list element is not an object", code="SCM_PARSE_ERROR")
         return _parse_pr_snapshot(items[0])
 
-    def create_or_update_pr(self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str) -> PRSnapshot:
+    def create_or_update_pr(
+        self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str,
+        *, expected_pr: PRSnapshot | None = None, create_only: bool = False,
+    ) -> PRSnapshot:
         """Idempotently update an existing open PR or create a new one for `head_branch`."""
         norm_base = base_branch.strip().removeprefix("origin/")
         existing = self.find_open_pr(repo_root, head_branch)
+        if create_only and existing is not None:
+            raise SCMError("分支已出现新 PR，请重试", code="PR_UPDATE_FAILED")
+        if expected_pr is not None and (
+            existing is None or existing.number != expected_pr.number or existing.state != "OPEN"
+            or existing.head_branch != head_branch or existing.body != expected_pr.body
+            or existing.head_sha != expected_pr.head_sha
+        ):
+            raise SCMError("原 PR 已关闭、被替换、版本或正文已变化，请重试", code="PR_UPDATE_FAILED")
         if existing is not None:
             if existing.base_branch.strip().removeprefix("origin/") != norm_base:
                 raise SCMError(
