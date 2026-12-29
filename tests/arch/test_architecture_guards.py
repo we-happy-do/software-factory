@@ -680,6 +680,29 @@ class TestArchitectureGuards(unittest.TestCase):
             True,
             "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
         )
+        runner_cfg = defaults["runner"]
+        self.assertIsInstance(runner_cfg, dict, "[ARCH-008] defaults.runner 必须为 JSON 对象。")
+        provider_modes = runner_cfg.get("provider_modes", {})
+        self.assertIsInstance(provider_modes, dict, "[ARCH-008] defaults.runner.provider_modes 必须为 JSON 对象。")
+        for prov, mode_val in provider_modes.items():
+            self.assertIsInstance(mode_val, str, f"[ARCH-008] provider_modes.{prov} 须为字符串。")
+            self.assertFalse(
+                not mode_val or any(ch.isspace() for ch in mode_val),
+                f"[ARCH-008] provider_modes.{prov}={mode_val!r} 须为不含空白的 mode ID（如 'auto-review'），不得填写展示名。",
+            )
+        self.assertEqual(
+            provider_modes.get("codex"),
+            "auto-review",
+            "[ARCH-008] defaults.runner.provider_modes.codex 须为 'auto-review'。",
+        )
+        for stage_name, ov in (runner_cfg.get("stage_overrides") or {}).items():
+            if isinstance(ov, dict) and ov.get("mode") is not None:
+                mode_val = ov["mode"]
+                self.assertIsInstance(mode_val, str, f"[ARCH-008] stage_overrides.{stage_name}.mode 须为字符串。")
+                self.assertFalse(
+                    not mode_val or any(ch.isspace() for ch in mode_val),
+                    f"[ARCH-008] stage_overrides.{stage_name}.mode={mode_val!r} 须为不含空白的 mode ID。",
+                )
         defaults_queue = defaults["queue"]
         self.assertIsInstance(defaults_queue, dict, "[ARCH-008] defaults.queue 必须为 JSON 对象。")
         for qkey in ("max_concurrent_runs", "weight", "concurrency_group", "auto_pull_on_merge"):

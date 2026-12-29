@@ -401,7 +401,18 @@ class TestPaseoRunner(unittest.TestCase):
     def test_check_runner_configs_valid_and_caches_models_call(self) -> None:
         runner = PaseoRunner()
         providers_payload = [
-            {"provider": "codex", "status": "available", "modes": "Read Only, Full Access"},
+            {
+                "provider": "codex",
+                "status": "available",
+                "defaultMode": "auto-review",
+                "modes": "Default Permissions, Auto-review, Full Access",
+            },
+            {
+                "provider": "better-paseo-antigravity",
+                "status": "available",
+                "defaultMode": "default",
+                "modes": "Default, Accept edits, Auto, Plan, Full access",
+            },
             {"provider": "claude", "status": "available", "modes": ["auto", "plan"]},
         ]
         models_payload = [
@@ -414,8 +425,15 @@ class TestPaseoRunner(unittest.TestCase):
                 default_provider="codex",
                 default_model="gpt-5.4",
                 default_thinking="medium",
-                provider_modes={"codex": "full access", "claude": "AUTO"},
-                stage_overrides={"planning": {"thinking": "high", "mode": "read only"}},
+                provider_modes={
+                    "codex": "auto-review",
+                    "better-paseo-antigravity": "accept-edits",
+                    "claude": "auto",
+                },
+                stage_overrides={
+                    "planning": {"thinking": "high", "mode": "auto"},
+                    "implementing": {"mode": "full-access"},
+                },
             ),
         )
         repo_b = RepoConfig(
@@ -424,7 +442,7 @@ class TestPaseoRunner(unittest.TestCase):
             runner=RunnerConfig(
                 default_provider="codex",
                 default_thinking="low",
-                provider_modes={"codex": "Full Access"},
+                provider_modes={"codex": "full-access"},
             ),
         )
 
@@ -478,7 +496,12 @@ class TestPaseoRunner(unittest.TestCase):
     def test_check_runner_configs_rejects_invalid_effective_and_provider_modes(self) -> None:
         runner = PaseoRunner()
         providers_payload = [
-            {"provider": "codex", "status": "available", "modes": "Read Only, Full Access"},
+            {
+                "provider": "codex",
+                "status": "available",
+                "defaultMode": "auto-review",
+                "modes": "Default Permissions, Auto-review, Full Access",
+            },
             {"provider": "claude", "status": "available", "modes": ["auto", "plan"]},
         ]
         models_payload = [{"id": "gpt-5.4", "model": "GPT 5.4", "thinkingOptionIds": ["medium"]}]
@@ -487,7 +510,7 @@ class TestPaseoRunner(unittest.TestCase):
             root="/tmp/demo",
             runner=RunnerConfig(
                 default_provider="codex",
-                provider_modes={"codex": "Full Access", "claude": "stale-mode"},
+                provider_modes={"codex": "auto-review", "claude": "stale-mode"},
                 stage_overrides={"planning": {"mode": "bad-stage-mode"}},
             ),
         )
@@ -505,6 +528,122 @@ class TestPaseoRunner(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("bad-stage-mode", detail)
         self.assertIn("stale-mode", detail)
+        self.assertIn("available mode IDs: auto, auto-review, full-access", detail)
+
+    def test_check_runner_configs_rejects_display_labels_wrong_case_and_empty_mode_providers(self) -> None:
+        runner = PaseoRunner()
+        providers_payload = [
+            {
+                "provider": "codex",
+                "status": "available",
+                "defaultMode": "auto-review",
+                "modes": "Default Permissions, Auto-review, Full Access",
+            },
+            {
+                "provider": "better-paseo-antigravity",
+                "status": "available",
+                "defaultMode": "default",
+                "modes": "Default, Accept edits, Auto, Plan, Full access",
+            },
+            {
+                "provider": "pi",
+                "status": "available",
+                "defaultMode": "default",
+                "modes": "",
+            },
+            {
+                "provider": "structured-prov",
+                "status": "available",
+                "modeIds": ["strict-id", "plan"],
+                "modes": "Strict Label, Plan",
+            },
+            {
+                "provider": "obj-modes-prov",
+                "status": "available",
+                "modes": [{"id": "auto-review", "label": "Auto-review"}],
+            },
+            {
+                "provider": "list-labels-prov",
+                "status": "available",
+                "modes": ["Default", "Accept edits", "Full access"],
+            },
+            {
+                "provider": "uri-modes-prov",
+                "status": "available",
+                "modes": "https://agentclientprotocol.com/protocol/session-modes#agent",
+            },
+            {
+                "provider": "unknown-modes-prov",
+                "status": "available",
+            },
+        ]
+        models_payload = [{"id": "m1", "thinkingOptionIds": ["medium"]}]
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["paseo", "provider", "ls"]:
+                return _completed(stdout=json.dumps(providers_payload), args=cmd)
+            if cmd[:3] == ["paseo", "provider", "models"]:
+                return _completed(stdout=json.dumps(models_payload), args=cmd)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        invalid_cases = [
+            ("codex display Full Access", "codex", "Full Access"),
+            ("codex lowercase display", "codex", "full access"),
+            ("codex wrong case Auto-review", "codex", "Auto-review"),
+            ("codex display Default Permissions", "codex", "Default Permissions"),
+            ("codex wrong slug default-permissions", "codex", "default-permissions"),
+            ("agy display Full access", "better-paseo-antigravity", "Full access"),
+            ("agy display Accept edits", "better-paseo-antigravity", "Accept edits"),
+            ("agy wrong case Auto", "better-paseo-antigravity", "Auto"),
+            ("pi empty modes rejects default", "pi", "default"),
+            ("structured modeIds rejects display label", "structured-prov", "strict-label"),
+            ("structured modeIds rejects wrong case", "structured-prov", "PLAN"),
+            ("object modes rejects wrong case", "obj-modes-prov", "Auto-review"),
+            ("list labels rejects display label Default", "list-labels-prov", "Default"),
+            ("list labels rejects display label Accept edits", "list-labels-prov", "Accept edits"),
+        ]
+        for label, prov, bad_mode in invalid_cases:
+            with self.subTest(case=label):
+                repo = RepoConfig(
+                    name="demo",
+                    root="/tmp/demo",
+                    runner=RunnerConfig(
+                        default_provider=prov,
+                        provider_modes={prov: bad_mode},
+                    ),
+                )
+                with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+                    ok, detail = runner.check_runner_configs([repo])
+                self.assertFalse(ok, f"Expected failure for {label}, got ok=True ({detail})")
+                self.assertIn(bad_mode, detail)
+
+        valid_cases = [
+            ("codex auto", "codex", "auto"),
+            ("codex auto-review", "codex", "auto-review"),
+            ("codex full-access", "codex", "full-access"),
+            ("agy accept-edits", "better-paseo-antigravity", "accept-edits"),
+            ("agy full-access", "better-paseo-antigravity", "full-access"),
+            ("pi no mode configured", "pi", None),
+            ("structured modeIds exact", "structured-prov", "strict-id"),
+            ("object modes exact", "obj-modes-prov", "auto-review"),
+            ("list labels normalized default", "list-labels-prov", "default"),
+            ("list labels normalized accept-edits", "list-labels-prov", "accept-edits"),
+            ("uri mode preserved verbatim", "uri-modes-prov", "https://agentclientprotocol.com/protocol/session-modes#agent"),
+            ("unknown modes skips check", "unknown-modes-prov", "anything"),
+        ]
+        for label, prov, good_mode in valid_cases:
+            with self.subTest(case=label):
+                repo = RepoConfig(
+                    name="demo",
+                    root="/tmp/demo",
+                    runner=RunnerConfig(
+                        default_provider=prov,
+                        provider_modes={prov: good_mode} if good_mode is not None else {},
+                    ),
+                )
+                with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+                    ok, detail = runner.check_runner_configs([repo])
+                self.assertTrue(ok, f"Expected pass for {label}, got: {detail}")
 
     def test_check_runner_configs_validates_model_and_thinking(self) -> None:
         runner = PaseoRunner()
@@ -585,7 +724,7 @@ class TestPaseoRunner(unittest.TestCase):
                 default_provider="codex",
                 default_model="gpt-5.4",
                 default_thinking="medium",
-                provider_modes={"codex": "full access"},
+                provider_modes={"codex": "full-access"},
             ),
         )
 

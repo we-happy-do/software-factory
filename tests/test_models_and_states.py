@@ -517,7 +517,7 @@ class TestModelsAndProtocols(unittest.TestCase):
                 command_env_template_files=[".env.example"],
                 commands={"check": ["npm", "run", "check"], "ui_evidence": None},
                 ui_evidence=UIEvidenceConfig(path_globs=["src/ui/**"]),
-                runner=RunnerConfig(provider_modes={"codex": "Full Access"}),
+                runner=RunnerConfig(provider_modes={"codex": "auto-review"}),
                 stage_skills={"planning": ["writing-plans"]},
                 budgets=BudgetsConfig(max_review_rounds=3),
             ),
@@ -599,7 +599,7 @@ class TestModelsAndProtocols(unittest.TestCase):
                 "default_provider": "codex",
                 "default_model": "gpt-5",
                 "default_thinking": "high",
-                "provider_modes": {"codex": "Full Access"},
+                "provider_modes": {"codex": "auto-review"},
                 "stage_timeout_sec": 600,
             }
         )
@@ -625,6 +625,10 @@ class TestModelsAndProtocols(unittest.TestCase):
             ("spaces provider_modes key", {"provider_modes": {"   ": "auto"}}),
             ("blank provider_modes value", {"provider_modes": {"codex": ""}}),
             ("spaces provider_modes value", {"provider_modes": {"codex": "   "}}),
+            ("display label provider_modes value", {"provider_modes": {"codex": "Full Access"}}),
+            ("leading space provider_modes value", {"provider_modes": {"codex": " auto-review"}}),
+            ("trailing space provider_modes value", {"provider_modes": {"codex": "auto-review "}}),
+            ("tab provider_modes value", {"provider_modes": {"codex": "auto\treview"}}),
         ]
         for label, payload in invalid_payloads:
             with self.subTest(case=label), self.assertRaises(ValueError):
@@ -639,6 +643,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             RunnerConfig(default_thinking=bad_bool),
             RunnerConfig(stage_timeout_sec=True),
             RunnerConfig(provider_modes={"codex": "   "}),
+            RunnerConfig(provider_modes={"codex": "Full Access"}),
         ]
         for cfg in direct_cases:
             with self.subTest(direct_cfg=cfg), self.assertRaises(ValueError):
@@ -660,7 +665,7 @@ class TestModelsAndProtocols(unittest.TestCase):
                         "provider": "codex",
                         "model": "o3",
                         "thinking": "high",
-                        "mode": "Full Access",
+                        "mode": "full-access",
                         "timeout_sec": 900,
                     },
                 }
@@ -684,6 +689,8 @@ class TestModelsAndProtocols(unittest.TestCase):
             ("model empty", {"planning": {"model": ""}}),
             ("mode int", {"planning": {"mode": 42}}),
             ("mode blank", {"planning": {"mode": "   "}}),
+            ("mode display label", {"planning": {"mode": "Full Access"}}),
+            ("mode surrounding space", {"planning": {"mode": " auto-review "}}),
             ("timeout_sec True", {"planning": {"timeout_sec": True}}),
             ("timeout_sec False", {"planning": {"timeout_sec": False}}),
             ("timeout_sec zero", {"planning": {"timeout_sec": 0}}),

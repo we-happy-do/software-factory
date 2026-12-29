@@ -125,20 +125,77 @@ def evaluate_daemon_status_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     )
 
 
-def parse_provider_inventory(raw_providers: list[dict[str, Any]]) -> dict[str, tuple[str, set[str]]]:
-    """Normalize raw provider entries into `{provider_name: (status, allowed_modes)}`."""
-    providers: dict[str, tuple[str, set[str]]] = {}
+_PASEO_MODE_LABEL_ALIASES: dict[tuple[str, str], str] = {
+    ("codex", "default permissions"): "auto",
+}
+
+
+def _mode_label_to_id(provider: str, raw_label: str) -> str:
+    stripped = raw_label.strip()
+    alias = _PASEO_MODE_LABEL_ALIASES.get((provider.lower(), stripped.lower()))
+    if alias is not None:
+        return alias
+    if "://" in stripped:
+        return stripped
+    if any(ch.isspace() or ch.isupper() for ch in stripped):
+        return re.sub(r"[\s_]+", "-", stripped.lower())
+    return stripped
+
+
+def _parse_provider_mode_ids(provider: str, entry: Mapping[str, Any]) -> set[str] | None:
+    if "modeIds" in entry and entry.get("modeIds") is not None:
+        return parse_options(entry.get("modeIds"), lower=False)
+    if "modes" not in entry or entry.get("modes") is None:
+        return None
+    raw_modes = entry.get("modes")
+    if isinstance(raw_modes, list):
+        has_display_label = any(isinstance(item, str) and any(ch.isspace() for ch in item.strip()) for item in raw_modes)
+        ids: set[str] = set()
+        for item in raw_modes:
+            if isinstance(item, Mapping):
+                mid = _extract_str_field(item, ("id", "mode"))
+                if mid:
+                    ids.add(mid)
+            elif isinstance(item, str) and (s := item.strip()):
+                ids.add(_mode_label_to_id(provider, s) if has_display_label else s)
+        if has_display_label and ids:
+            default_mode = _extract_str_field(entry, ("defaultMode", "default_mode"))
+            if default_mode and not any(ch.isspace() for ch in default_mode):
+                ids.add(default_mode)
+        return ids
+    if isinstance(raw_modes, str):
+        labels = [s for part in raw_modes.split(",") if (s := part.strip())]
+        if not labels:
+            return set()
+        ids = {_mode_label_to_id(provider, label) for label in labels}
+        default_mode = _extract_str_field(entry, ("defaultMode", "default_mode"))
+        if default_mode and not any(ch.isspace() for ch in default_mode):
+            ids.add(default_mode)
+        return ids
+    return None
+
+
+def _format_mode_issue(label: str, mode: str, prov: str, allowed_modes: set[str]) -> str:
+    if not allowed_modes:
+        return f"{label}: invalid mode {mode!r} for provider {prov!r} (provider supports no explicit modes)"
+    available = ", ".join(sorted(allowed_modes))
+    return f"{label}: invalid mode {mode!r} for provider {prov!r} (available mode IDs: {available})"
+
+
+def parse_provider_inventory(raw_providers: list[dict[str, Any]]) -> dict[str, tuple[str, set[str] | None]]:
+    """Normalize raw provider entries into `{provider_name: (status, allowed_mode_ids)}`."""
+    providers: dict[str, tuple[str, set[str] | None]] = {}
     for entry in raw_providers:
         name = str(entry.get("provider") or entry.get("id") or "").strip()
         if name:
             st = str(entry.get("status") or ("available" if entry.get("available") is True else "")).strip().lower()
-            providers[name] = (st, parse_options(entry.get("modes"), lower=True))
+            providers[name] = (st, _parse_provider_mode_ids(name, entry))
     return providers
 
 
 def collect_runner_config_targets(
     repo_configs: list[RepoConfig],
-    providers: dict[str, tuple[str, set[str]]],
+    providers: dict[str, tuple[str, set[str] | None]],
 ) -> tuple[
     set[str],
     list[tuple[str, str, str, str | None, str | None, str | None]],
@@ -176,8 +233,8 @@ def collect_runner_config_targets(
             )
         for prov, mode in rcfg.provider_modes.items():
             info = providers.get(prov)
-            if info and info[0] == "available" and info[1] and mode.strip().lower() not in info[1]:
-                issues.append(f"{repo.name}.provider_modes[{prov!r}]: invalid mode {mode!r}")
+            if info and info[0] == "available" and info[1] is not None and mode not in info[1]:
+                issues.append(_format_mode_issue(f"{repo.name}.provider_modes[{prov!r}]", mode, prov, info[1]))
 
     available_refs: set[str] = set()
     for prov in sorted(referenced):
@@ -194,7 +251,7 @@ def collect_runner_config_targets(
 
 def validate_runner_models(
     effective_specs: list[tuple[str, str, str, str | None, str | None, str | None]],
-    providers: dict[str, tuple[str, set[str]]],
+    providers: dict[str, tuple[str, set[str] | None]],
     available_refs: set[str],
     models_cache: dict[str, list[dict[str, Any]] | None],
 ) -> list[str]:
@@ -204,8 +261,8 @@ def validate_runner_models(
         if prov not in available_refs:
             continue
         allowed_modes = providers[prov][1]
-        if mode and allowed_modes and mode.strip().lower() not in allowed_modes:
-            issues.append(f"{repo_name}.{stage}: invalid mode {mode!r} for provider {prov!r}")
+        if mode is not None and allowed_modes is not None and mode not in allowed_modes:
+            issues.append(_format_mode_issue(f"{repo_name}.{stage}", mode, prov, allowed_modes))
         model_items = models_cache.get(prov)
         if model_items is None:
             continue
