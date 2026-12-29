@@ -76,6 +76,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 - `--ui-touched`：显式标记本次需求涉及 UI 变更，强制触发截图采集与视觉巡检。
 - `--use-existing-worktree`：复用外部已存在的干净特性分支 worktree（合入或中止时不会删除该目录）。
 - `--intake`：直接导入外部生成的 `IntakeSpec v1` JSON 文件。
+- `--notify-agent`：显式绑定或覆盖后台异步回调的目标 Paseo Agent ID（默认自动捕获环境变量 `PASEO_AGENT_ID` 写入 `state.json` 的 `caller_agent_id`）。
+- `--no-notify-agent`：本次运行禁用后台异步回调绑定（忽略当前 `PASEO_AGENT_ID`）。
 - `--config`：覆盖默认 `~/.config/software-factory/repos.json`。
 
 ---
@@ -125,6 +127,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 - **`ESCALATED`（预算耗尽）**：使用 `--extra-rounds` 追加对应阶段的额外轮次。
 - **`ESCALATED`（棘轮基线拦截）**：**仅在用户明确批准本次棘轮变更后**，使用 `--allow-ratchet-once` 授予当前变更指纹的单次豁免。
 - **线下已人工修复 worktree**：使用 `--reverify` 直接跳入 `REVERIFYING` 重新执行追加提交、全量 `verify` 印章、门禁与推送。
+- **回调会话刷新**：`resume` 在当前环境存在非空白 `PASEO_AGENT_ID` 时会自动刷新 `caller_agent_id` 为当前会话；也可按需传入 `--notify-agent` 显式覆盖目标会话，或传入 `--no-notify-agent` 清除回调绑定。
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
@@ -148,3 +151,11 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
   --run <run_dir> \
   --reason "<abort reason>"
 ```
+
+### 4. 收到 `[factory-notify]` 异步回调时的前台纪律
+
+当后台引擎在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（或按配置启用的 `PR_OPENED`）节点向本会话推送 `[factory-notify]` 异步消息时，前台代理必须严格遵守以下只读汇报纪律：
+
+1. **只读查阅报告**：按回调消息中的 `Report` 路径（如 `<run_dir>/delivery-report.md` 或 `<run_dir>/escalation-report.md`）及 `Evidence` 路径以只读方式核查现场。
+2. **简洁汇报并等待拍板**：用简体中文向用户简明总结当前状态、核心结论与可行选项，随后停下等待用户明确决策。
+3. **严禁擅自操作**：未经用户明确确认，**严禁**自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。

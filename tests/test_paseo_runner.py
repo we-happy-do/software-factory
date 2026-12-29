@@ -618,6 +618,113 @@ class TestPaseoRunner(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("timed out", detail.lower())
 
+    def test_paseo_send_message_builds_cli_args_and_validates_inputs(self) -> None:
+        from factory.cli_stubs import StubRunner
+
+        # 1. Happy path with default behavior="queue"
+        runner = PaseoRunner()
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(),
+        ) as mock_run:
+            runner.send_message("agt-42", "[factory-notify] done")
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                [
+                    "paseo",
+                    "send",
+                    "agt-42",
+                    "--behavior",
+                    "queue",
+                    "--no-wait",
+                    "--prompt",
+                    "[factory-notify] done",
+                ],
+            )
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
+
+        # 2. Configured host/home with behavior="steer"
+        remote_runner = PaseoRunner(host="10.0.0.5:6767", home="/tmp/paseo-home")
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(),
+        ) as mock_remote:
+            remote_runner.send_message("agt-42", "[factory-notify] update", behavior="steer")
+            cmd = mock_remote.call_args.args[0]
+            self.assertEqual(
+                cmd,
+                [
+                    "paseo",
+                    "send",
+                    "agt-42",
+                    "--behavior",
+                    "steer",
+                    "--no-wait",
+                    "--prompt",
+                    "[factory-notify] update",
+                    "--host",
+                    "10.0.0.5:6767",
+                    "--home",
+                    "/tmp/paseo-home",
+                ],
+            )
+            self.assertEqual(mock_remote.call_args.kwargs.get("timeout"), 15)
+
+        # 3. Validation errors -> INVALID_SEND_ARGS without invoking subprocess
+        invalid_cases = [
+            ("", "hello", "queue"),
+            ("   ", "hello", "queue"),
+            ("agt-42", "", "queue"),
+            ("agt-42", "   ", "queue"),
+            ("agt-42", "hello", "bogus"),
+        ]
+        for bad_agent, bad_msg, bad_behavior in invalid_cases:
+            with (
+                self.subTest(agent_id=bad_agent, message=bad_msg, behavior=bad_behavior),
+                patch("factory.runner.paseo.subprocess.run") as mock_never,
+                self.assertRaises(RunnerError) as ctx_invalid,
+            ):
+                runner.send_message(bad_agent, bad_msg, behavior=bad_behavior)
+            self.assertEqual(ctx_invalid.exception.code, "INVALID_SEND_ARGS")
+            mock_never.assert_not_called()
+
+        # 4. Failure modes -> RUNNER_UNAVAILABLE
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                return_value=_completed(returncode=1, stderr="agent not found"),
+            ),
+            self.assertRaises(RunnerError) as ctx_rc,
+        ):
+            runner.send_message("agt-42", "hi")
+        self.assertEqual(ctx_rc.exception.code, "RUNNER_UNAVAILABLE")
+
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["paseo", "send"], timeout=15),
+            ),
+            self.assertRaises(RunnerError) as ctx_to,
+        ):
+            runner.send_message("agt-42", "hi")
+        self.assertEqual(ctx_to.exception.code, "RUNNER_UNAVAILABLE")
+
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=FileNotFoundError("paseo"),
+            ),
+            self.assertRaises(RunnerError) as ctx_nf,
+        ):
+            runner.send_message("agt-42", "hi")
+        self.assertEqual(ctx_nf.exception.code, "RUNNER_UNAVAILABLE")
+
+        # 5. StubRunner records send_message calls with zero side effects
+        stub = StubRunner()
+        self.assertEqual(stub.sent_messages, [])
+        stub.send_message("agt-1", "hi", behavior="queue")
+        self.assertEqual(stub.sent_messages, [("agt-1", "hi", "queue")])
+
 
 if __name__ == "__main__":
     unittest.main()

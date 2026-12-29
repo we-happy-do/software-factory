@@ -57,7 +57,8 @@
       "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     },
     "notifications": {
-      "desktop_notify": true
+      "desktop_notify": true,
+      "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED"]
     }
   },
   "repos": {

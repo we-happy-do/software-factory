@@ -8,7 +8,9 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 ## 1. 顶层会话隔离与 `PaseoRunner` 双步防重派
 
-`factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`）。
+`factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`），其纯 JSON 解析与校验辅助拆分为 L3 `factory/runner/paseo_helpers.py`（零 `paseo` CLI 与 `subprocess` 调用）。
+
+此外，`PaseoRunner` 提供异步消息发送能力 `send_message(agent_id, message, *, behavior="queue")`（底层调用 `paseo send <agent_id> --behavior <behavior> --no-wait --prompt <message>`，超时 15 秒；为保持既有 `@runtime_checkable` fake 兼容，不扩展 L0 `AgentRunner` Protocol，由调用点通过 `callable(getattr(runner, "send_message", None))` 防护），用于后台引擎向前台发起会话推送 `[factory-notify]` 进度回调。
 
 后台引擎（`factory/engine.py`）对每个需要 LLM 的阶段执行**双步防重派协议**：
 
@@ -47,6 +49,9 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 - **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
 - **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。默认配置中 `default_thinking` 为 `"medium"`、`stage_overrides.planning` 默认覆盖为 `{"thinking": "high"}`，且 `defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`mode`/`thinking` 与正整数 `timeout_sec`，拒绝 `bool` 与空白串）及 `stage_timeout_sec`，非法配置立即以 `ConfigError` 拦截。
+- **异步回调事件配置与 `caller_agent_id` 捕获/刷新**：
+  - `notifications.paseo_events` 经三层合并映射为 `RepoConfig.paseo_notify_events`，默认 `["WAITING_HUMAN", "ESCALATED", "MERGED"]`，可选追加 `"PR_OPENED"`，设为 `[]` 可显式关闭回调；校验层强制要求列表类型为非空大写合法事件集合（`VALID_PASEO_NOTIFY_EVENTS`），`null`、非列表、非字符串、小写或未知事件名均抛 `ConfigError`。
+  - `factory.cli init` 自动捕获非空白环境变量 `PASEO_AGENT_ID` 写入 `RunState.caller_agent_id`（纯空白视作未设置），并支持 `--notify-agent <id>` 显式指定（空白串 fail-closed 报 `INVALID_ARGUMENTS`）或 `--no-notify-agent` 禁用；`factory.cli resume` 在存在非空白 `PASEO_AGENT_ID` 时自动刷新 `caller_agent_id`（未设置时保留原值），同样支持 `--notify-agent` / `--no-notify-agent` 覆盖或清除。旧版缺失该字段的 `state.json` 兼容加载为 `None`。
 - **安全引导、外部工作区边界与零污染**：
   - `WORKSPACE_READY` 默认在 `<target_repo>/.worktrees/factory-<run-id>` 建隔离 worktree，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）；若 `init` 显式传 `--use-existing-worktree <path>`（干净非默认分支）则复用并在合入或中止后保留该外部目录，仅自动清理工厂自建临时 worktree。
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。

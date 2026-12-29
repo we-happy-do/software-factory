@@ -45,7 +45,7 @@ from factory.models import (
     RunState,
     StageResult,
 )
-from factory.notify import send_desktop_notification
+from factory.reporting import finalize_run_reports_and_notify, notify_paseo_caller
 from factory.runner.base import AgentRunner, RunnerError
 from factory.scm.base import SCMAdapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State, VerifySubstep
@@ -60,65 +60,6 @@ _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _write_report(path: Path, content: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return path
-
-
-def _render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
-    merge_sha = next(
-        (str(e["merge_commit_sha"]) for e in reversed(state.history) if e.get("event") == "merged" and e.get("merge_commit_sha")),
-        "",
-    )
-    lines = [
-        f"# 交付报告 — {intake.title}",
-        "",
-        f"- **Run ID**: `{state.run_id}`",
-        f"- **Repo**: `{state.repo_name}` (`{state.base_branch}`)",
-        f"- **Branch**: `{state.branch or ''}`",
-        f"- **PR**: `#{state.pr_number}` ({state.pr_url or ''})",
-        f"- **HEAD SHA**: `{state.head_sha or ''}`",
-        f"- **Merge Commit SHA**: `{merge_sha}`",
-        f"- **UI Evidence Gist**: `{state.ui_evidence_gist_id or 'none'}`",
-        "",
-        "## 预算消耗统计",
-        f"- `dev_fix_rounds`: {state.budgets.dev_fix_rounds}",
-        f"- `review_rounds`: {state.budgets.review_rounds}",
-        f"- `local_fix_rounds`: {state.budgets.local_fix_rounds}",
-        f"- `ci_fix_rounds`: {state.budgets.ci_fix_rounds}",
-        f"- `rebase_rounds`: {state.budgets.rebase_rounds}",
-        "",
-        "## 状态迁移轨迹",
-        *[f"{i}. `{e.get('from')}` -> `{e.get('to')}` ({e.get('event')})" for i, e in enumerate(state.history, 1)],
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def _render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path) -> str:
-    esc = state.escalation
-    code = esc.code if esc else "UNKNOWN"
-    reason = esc.reason if esc else (state.last_error_summary or "未提供原因")
-    paused_from = esc.paused_from_state.value if esc else state.state.value
-    evidence = esc.evidence_paths if esc else []
-    actions = esc.suggested_actions if esc else []
-    lines = [
-        f"# 挂起 / 熔断报告 — {intake.title}",
-        "",
-        f"- **Run ID**: `{state.run_id}` | **Repo**: `{state.repo_name}`",
-        f"- **当前状态**: `{state.state.value}` | **暂停来源阶段**: `{paused_from}`",
-        f"- **原因代码**: `{code}`",
-        f"- **详细说明**: {reason}",
-        "",
-        "## 证据与日志路径",
-        *([f"- `{p}`" for p in evidence] or ["- （无附加文件）"]),
-        "",
-        "## 建议恢复操作",
-        *([f"- {act}" for act in actions] or [f"- `python3 -m factory.cli resume --run {run_dir} --detach`"]),
-    ]
-    return "\n".join(lines) + "\n"
 
 
 class FactoryEngine:
@@ -415,20 +356,7 @@ class FactoryEngine:
         raise ValueError(f"FactoryEngine cannot run in foreground state {st.value}; freeze design first")
 
     def _finalize(self, intake: IntakeSpec, state: RunState) -> None:
-        if state.state == State.MERGED:
-            _write_report(self.store.run_dir / "delivery-report.md", _render_delivery_report(intake, state))
-            send_desktop_notification(
-                f"[factory:{self.repo_cfg.name}] 已合入 PR #{state.pr_number}",
-                f"{intake.title} ({state.run_id})",
-                enabled=self.repo_cfg.desktop_notify,
-            )
-        elif state.state in PAUSED_STATES:
-            _write_report(self.store.run_dir / "escalation-report.md", _render_escalation_report(intake, state, self.store.run_dir))
-            esc = state.escalation
-            detail = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
-            send_desktop_notification(
-                f"[factory:{self.repo_cfg.name}] {state.state.value}", detail, enabled=self.repo_cfg.desktop_notify
-            )
+        finalize_run_reports_and_notify(self.store, self.repo_cfg, intake, state, self.runner)
 
     def run_until_pause(self) -> RunState:
         """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
@@ -442,6 +370,7 @@ class FactoryEngine:
                 save_state=self._save_state,
             )
             while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
+                prev_state = state.state
                 try:
                     state = self._step(ctx, state)
                 except (GitError, OSError) as exc:
@@ -452,6 +381,15 @@ class FactoryEngine:
                         [str(self.store.logs_dir)],
                     )
                 self._save_state(state)
+                if prev_state == State.PR_OPENING and state.state == State.REVIEWING and state.pr_url:
+                    notify_paseo_caller(
+                        "PR_OPENED",
+                        store=self.store,
+                        repo_cfg=self.repo_cfg,
+                        intake=intake,
+                        state=state,
+                        runner=self.runner,
+                    )
             self._finalize(intake, state)
             return state
 

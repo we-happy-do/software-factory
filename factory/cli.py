@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from factory import cmd_runner, git_ops, machine, models, repo_registry
+from factory import cmd_runner, doctor, git_ops, machine, models, repo_registry
 from factory.cli_stubs import StubRunner, StubSCM
 from factory.engine import FactoryEngine
 from factory.runner import AgentRunner, RunnerError, create_runner
@@ -228,7 +228,23 @@ def _validate_raw_intake(raw: dict[str, Any]) -> None:
             raise _CliError("INVALID_INTAKE", "Intake field 'acceptance_criteria' must be a list of strings")
 
 
+def _resolve_caller_agent_id(args: argparse.Namespace, *, existing: str | None = None) -> str | None:
+    if getattr(args, "no_notify_agent", False):
+        return None
+    raw_notify = getattr(args, "notify_agent", None)
+    if raw_notify is not None:
+        cleaned = raw_notify.strip()
+        if not cleaned:
+            raise _CliError("INVALID_ARGUMENTS", "--notify-agent must be a non-empty agent ID", exit_code=2)
+        return cleaned
+    env_id = os.environ.get("PASEO_AGENT_ID", "").strip()
+    if env_id:
+        return env_id
+    return existing
+
+
 def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
+    caller_agent_id = _resolve_caller_agent_id(args)
     cfg_path, raw = _resolve_config_path(args.config), {}
     if args.intake:
         intake_file = Path(args.intake).expanduser().resolve()
@@ -268,7 +284,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         overrides=models.IntakeOverrides.from_dict(raw["overrides"]) if isinstance(raw.get("overrides"), dict) else models.IntakeOverrides(),
     )
     intake.validate()
-    state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch))
+    state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch, caller_agent_id=caller_agent_id))
     if pre_frozen:
         state = machine.freeze_design(state, intake, frozen_at=design_ref.frozen_at or now, frozen_by=design_ref.frozen_by or "policy", design_text=design_text)
     wt_to_exclude: Path | None = None
@@ -285,7 +301,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         _copy_if_distinct(src_design, design_dest)
     store.save_intake(intake)
     store.save_state(state)
-    return {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type}
+    return {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "caller_agent_id": state.caller_agent_id}
 
 
 def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
@@ -347,7 +363,7 @@ def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
         st = RunStore(Path(args.run).expanduser().resolve()).load_state()
         esc = {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions} if st.escalation else None
         act = {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num} if st.active_agent else None
-        return {"ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value, "pr_url": st.pr_url, "head_sha": st.head_sha, "budgets": st.budgets.to_dict(), "escalation": esc, "active_agent": act, "updated_at": st.updated_at}
+        return {"ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value, "pr_url": st.pr_url, "head_sha": st.head_sha, "budgets": st.budgets.to_dict(), "escalation": esc, "active_agent": act, "caller_agent_id": st.caller_agent_id, "updated_at": st.updated_at}
     repo_cfg = repo_registry.load_repo_config(args.repo, user_config_path=_resolve_config_path(args.config))
     runs_root = Path(repo_cfg.root).resolve() / ".factory" / "runs"
     items: list[dict[str, Any]] = []
@@ -363,6 +379,7 @@ def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
+    _resolve_caller_agent_id(args)
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
     decision_file_str: str | None = None
     if args.decision_file:
@@ -383,9 +400,10 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
                 raise _CliError("NO_RATCHET_VIOLATION", "No ratchet modification detected in worktree")
             allow_ratchet_fp = hit.fingerprint
         resumed = machine.apply_resume(state, repo_cfg, decision_note=args.note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify)
+        resumed.caller_agent_id = _resolve_caller_agent_id(args, existing=resumed.caller_agent_id)
         resumed.updated_at = _utc_now_iso()
         store.save_state(resumed)
-    result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision}
+    result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "caller_agent_id": resumed.caller_agent_id}
     if args.detach:
         pid, log_path = _spawn_detached_worker(store.run_dir, cfg_path)
         result.update({"pid": pid, "log_path": str(log_path)})
@@ -403,51 +421,12 @@ def _cmd_abort(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    vi = sys.version_info
-    checks: list[dict[str, Any]] = [{"name": "python", "ok": vi >= (3, 10), "detail": f"Python {vi.major}.{vi.minor}.{vi.micro}"}]
-    try:
-        gp = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False, timeout=10)
-        checks.append({"name": "git", "ok": gp.returncode == 0, "detail": (gp.stdout or gp.stderr).strip() or f"rc={gp.returncode}"})
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        checks.append({"name": "git", "ok": False, "detail": str(exc)})
-    any_ui_evidence, csr_homes, runner_type, repo_configs = False, [], "paseo", []
-    try:
-        user_cfg = _resolve_config_path(args.config) if args.config else repo_registry.DEFAULT_USER_CONFIG_PATH
-        ex_raw = json.loads(repo_registry.DEFAULT_EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
-        user_raw = json.loads(user_cfg.read_text(encoding="utf-8")) if user_cfg.is_file() else {}
-        if not isinstance(ex_raw, dict) or not isinstance(user_raw, dict) or not isinstance(ex_raw.get("repos") or {}, dict) or not isinstance(user_raw.get("repos") or {}, dict):
-            raise repo_registry.ConfigError("Config files and 'repos' sections must be JSON objects")
-        repo_names = sorted(set(ex_raw.get("repos") or {}) | set(user_raw.get("repos") or {}))
-        if not repo_names:
-            raise repo_registry.ConfigError("No repositories configured in config")
-        for name in repo_names:
-            rcfg = repo_registry.load_repo_config(name, user_config_path=user_cfg)
-            repo_configs.append(rcfg)
-            any_ui_evidence = any_ui_evidence or bool(rcfg.ui_evidence is not None and rcfg.commands.get("ui_evidence"))
-            runner_type = rcfg.runner.type or runner_type
-            ch = Path(rcfg.csr_home).expanduser().resolve()
-            if ch not in csr_homes:
-                csr_homes.append(ch)
-        checks.append({"name": "config", "ok": True, "detail": f"Validated {len(repo_names)} repo configs"})
-    except (_CliError, repo_registry.ConfigError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        checks.append({"name": "config", "ok": False, "detail": str(exc)})
-    config_ok, runner = bool(checks[-1]["ok"]), None
-    for name, attr, pargs, kw in (("gh_auth", "check_auth_health", (), {"require_gist_push": any_ui_evidence}), ("paseo_daemon", "check_daemon_health", (), {}), ("paseo_config", "check_runner_configs", (repo_configs,), {})):
-        if name == "paseo_config" and not (config_ok and checks[-1]["ok"]):
-            checks.append({"name": name, "ok": False, "detail": "Skipped: config or paseo_daemon unhealthy"})
-            continue
-        try:
-            target = create_scm_adapter("github") if name == "gh_auth" else (runner := create_runner(runner_type)) if name == "paseo_daemon" else runner
-            probe = getattr(target, attr, None)
-            ok, detail = probe(*pargs, **kw) if callable(probe) else (False, f"Adapter lacks health check for {name}")
-        except (SCMError, RunnerError) as exc:
-            ok, detail = False, str(exc)
-        checks.append({"name": name, "ok": ok, "detail": detail})
-    missing = [str(p) for p in csr_homes if not p.is_dir()]
-    csr_ok = bool(csr_homes) and not missing
-    checks.append({"name": "csr_home", "ok": csr_ok, "detail": "No CSR home configured (config invalid)" if not csr_homes else (f"CSR home ready: {', '.join(str(p) for p in csr_homes)}" if csr_ok else f"Missing CSR home: {', '.join(missing)}")})
-    all_ok = all(bool(c["ok"]) for c in checks)
-    return (0 if all_ok else 1), {"ok": all_ok, "checks": checks}
+    return doctor.run_doctor(
+        args.config,
+        run_subprocess=subprocess.run,
+        scm_factory=create_scm_adapter,
+        runner_factory=create_runner,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -466,6 +445,10 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(cmd_name, help=help_txt)
         for flag, kw in arg_specs:
             p.add_argument(flag, **kw)
+        if cmd_name in {"init", "resume"}:
+            notify_grp = p.add_mutually_exclusive_group(required=False)
+            notify_grp.add_argument("--notify-agent", default=None)
+            notify_grp.add_argument("--no-notify-agent", action="store_true")
     p_status = sub.add_parser("status", help="Inspect a single run or list runs in a repo")
     st_grp = p_status.add_mutually_exclusive_group(required=True)
     st_grp.add_argument("--run", default=None)
