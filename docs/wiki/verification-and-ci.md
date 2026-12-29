@@ -38,3 +38,36 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双�
 
 - **CI 约束（`.github/workflows/ci.yml` + `.github/workflows/pr-title.yml`）**：`ci.yml` 的 4 个并行 Job（`architecture-and-skill-guards`、`docs-and-wiki`、`core-tests`、`python-310-compat`）与独立的 `pr-title.yml`（监听 `pull_request` 含 `edited`，避免编辑 PR 标题/正文取消在途 CI）全部锁定 `runs-on: ubuntu-24.04` 与 `timeout-minutes: 3`。
 - **扁平 LLM Wiki 纪律**：`docs/wiki/` 保持扁平单层、无 `log.md`、无集中式 `## 变更日志` / `## Changelog` 小节、仅允许 `title`/`category`/`summary` 三键 frontmatter；`docs/wiki/index.md` 唯一由 `python3 scripts/wiki_index.py --write` 生成并通过 `--check` 校验。
+
+## 4. 宿主机定期死进程巡检（可选 `watchdog` 集成）
+
+如需在宿主机重启或极端异常后自动发现并熔断失联任务，可将零 LLM 的 `factory.cli watchdog --all` 接入宿主机定时器（幂等安全，可随时通过 `--dry-run` 预演）：
+
+```text
+# cron 示例（每 5 分钟巡检全部已注册仓库）
+*/5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
+```
+
+```ini
+# ~/.config/systemd/user/software-factory-watchdog.service
+[Unit]
+Description=Software Factory Dead-Worker Watchdog
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/code/software-factory
+ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
+
+# ~/.config/systemd/user/software-factory-watchdog.timer
+[Unit]
+Description=Run Software Factory Watchdog every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+启用 systemd --user 定时器后可通过 `systemctl --user enable --now software-factory-watchdog.timer` 生效。

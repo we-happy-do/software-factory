@@ -13,7 +13,7 @@
 - **`L1` 底层边界与基础设施**：`store.py`、`repo_registry.py`、`git_ops.py`、`cmd_runner.py`、`notify.py`（仅允许依赖 L0 + L1；负责原子 JSON/文件锁/exclude 管理、三层配置合并、Git 隔离/追加提交/红线/印章、日志化子命令与可选桌面通知）。
 - **`L2` 纯核心引擎**：`machine.py`、`csr_bridge.py`、`context_pack.py`（仅允许依赖 L0 + L2；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/网络/磁盘写/`os.environ` 修改）。
 - **`L3` 外部平台适配层**：`runner/__init__.py`、`runner/paseo.py`、`runner/paseo_helpers.py`、`scm/__init__.py`、`scm/github.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 调用严格隔离于 `factory/scm/github.py`，`paseo` CLI 调用严格隔离于 `factory/runner/paseo.py`，`runner/paseo_helpers.py` 仅含纯 JSON/校验辅助且不含任何 `paseo` CLI 或 `subprocess` 调用）。
-- **`L4` 编排入口与 CLI**：`engine.py`、`engine_stages.py`、`reporting.py`、`doctor.py`、`cli.py`、`cli_stubs.py`（允许依赖 L0–L4；协调后台状态机循环、阶段执行、报告与异步回调通知、环境诊断、崩溃恢复与紧凑 JSON CLI 输出）。
+- **`L4` 编排入口与 CLI**：`engine.py`、`engine_stages.py`、`reporting.py`、`doctor.py`、`watchdog.py`、`cli.py`、`cli_stubs.py`（允许依赖 L0–L4；协调后台状态机循环、阶段执行、报告与异步回调通知、环境诊断、崩溃监督与死进程巡检、崩溃恢复与紧凑 JSON CLI 输出）。
 
 ## 核心工程原则与风险分级验证
 

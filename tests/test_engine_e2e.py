@@ -1503,6 +1503,137 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIn("caller_agent_id=agt-caller-err", log_text)
             self.assertIn("paseo offline", log_text)
 
+    def test_engine_catches_unexpected_exceptions_into_runtime_error_and_notifies(self) -> None:
+        cases: list[tuple[str, Exception, str]] = [
+            ("runner_error", RunnerError("runner crashed", code="RUNNER_CRASH"), "runner crashed"),
+            ("scm_error", SCMError("github 502", code="SCM_502"), "github 502"),
+            ("runtime_error", RuntimeError("boom"), "boom"),
+        ]
+        for label, exc_to_raise, expected_msg in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory(prefix=f"factory-e2e-exc-{label}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                store, _, state = _seed_frozen_run(
+                    target_repo,
+                    run_id=f"20261229-034000-exc-{label}",
+                    ui_touched=False,
+                )
+                state.caller_agent_id = "agt-caller-err"
+                store.save_state(state)
+
+                runner = StubRunner(lambda spec, res_p, aid: {"status": "completed"})
+                scm = StubSCM(origin_bare)
+                engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+                with (
+                    mock.patch.object(engine, "_step", side_effect=exc_to_raise),
+                    mock.patch("factory.reporting.send_desktop_notification") as mock_desktop,
+                ):
+                    final_state = engine.run_until_pause()
+
+                self.assertEqual(final_state.state, State.ESCALATED)
+                persisted = store.load_state()
+                self.assertEqual(persisted.state, State.ESCALATED)
+                self.assertIsNotNone(final_state.escalation)
+                assert final_state.escalation is not None
+                self.assertEqual(final_state.escalation.code, "RUNTIME_ERROR")
+                self.assertIn(type(exc_to_raise).__name__, final_state.escalation.reason)
+                self.assertIn(expected_msg, final_state.escalation.reason)
+
+                log_path = store.logs_dir / "runtime-error.log"
+                self.assertTrue(log_path.is_file())
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertIn("Traceback (most recent call last):", log_text)
+                self.assertIn(expected_msg, log_text)
+                self.assertIn(str(log_path), final_state.escalation.evidence_paths)
+
+                report_path = store.run_dir / "escalation-report.md"
+                self.assertTrue(report_path.is_file())
+                self.assertIn("RUNTIME_ERROR", report_path.read_text(encoding="utf-8"))
+
+                mock_desktop.assert_called_once()
+                self.assertEqual(len(runner.sent_messages), 1)
+                caller_id, msg, behavior = runner.sent_messages[0]
+                self.assertEqual(caller_id, "agt-caller-err")
+                self.assertEqual(behavior, "queue")
+                self.assertTrue(msg.startswith("[factory-notify] ESCALATED"))
+
+    def test_engine_does_not_swallow_keyboard_interrupt_or_system_exit(self) -> None:
+        cases: list[tuple[str, BaseException]] = [
+            ("keyboard_interrupt", KeyboardInterrupt("ctrl-c")),
+            ("system_exit", SystemExit(143)),
+        ]
+        for label, exc_to_raise in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory(prefix=f"factory-e2e-sysexc-{label}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                store, _, state = _seed_frozen_run(
+                    target_repo,
+                    run_id=f"20261229-034100-sysexc-{label}",
+                    ui_touched=False,
+                )
+                state.caller_agent_id = "agt-caller-sys"
+                store.save_state(state)
+
+                runner = StubRunner(lambda spec, res_p, aid: {"status": "completed"})
+                scm = StubSCM(origin_bare)
+                engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+                with (
+                    mock.patch.object(engine, "_step", side_effect=exc_to_raise),
+                    mock.patch("factory.reporting.send_desktop_notification") as mock_desktop,
+                    self.assertRaises(type(exc_to_raise)) as ctx,
+                ):
+                    engine.run_until_pause()
+
+                self.assertIs(ctx.exception, exc_to_raise)
+                persisted = store.load_state()
+                self.assertEqual(persisted.state, State.DESIGN_FROZEN)
+                self.assertFalse((store.logs_dir / "runtime-error.log").exists())
+                self.assertFalse((store.run_dir / "escalation-report.md").exists())
+                mock_desktop.assert_not_called()
+                self.assertEqual(runner.sent_messages, [])
+
+    def test_engine_rejects_designing_state_without_escalating_or_notifying(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-designing-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(
+                target_repo,
+                run_id="20261229-035900-designing",
+                ui_touched=False,
+            )
+            state.state = State.DESIGNING
+            state.caller_agent_id = "agt-caller-designing"
+            store.save_state(state)
+
+            runner = StubRunner(lambda spec, res_p, aid: {"status": "completed"})
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            with (
+                mock.patch("factory.reporting.send_desktop_notification") as mock_desktop,
+                self.assertRaises(ValueError),
+            ):
+                engine.run_until_pause()
+
+            persisted = store.load_state()
+            self.assertEqual(persisted.state, State.DESIGNING)
+            self.assertIsNone(persisted.escalation)
+            self.assertFalse((store.logs_dir / "runtime-error.log").exists())
+            self.assertFalse((store.run_dir / "escalation-report.md").exists())
+            mock_desktop.assert_not_called()
+            self.assertEqual(runner.sent_messages, [])
+
 
 if __name__ == "__main__":
     unittest.main()

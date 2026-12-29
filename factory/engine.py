@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+import traceback
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -363,6 +364,8 @@ class FactoryEngine:
         with self.store.acquire_lock():
             intake = self.store.load_intake()
             state = self.store.load_state()
+            if state.state in {State.INTAKE, State.DESIGNING}:
+                raise ValueError(f"FactoryEngine cannot run in foreground state {state.state.value}")
             ctx = StageContext(
                 store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
                 sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
@@ -373,12 +376,22 @@ class FactoryEngine:
                 prev_state = state.state
                 try:
                     state = self._step(ctx, state)
-                except (GitError, OSError) as exc:
+                except Exception as exc:
+                    tb_text = (
+                        f"[{_utc_now_iso()}] state={state.state.value} "
+                        f"error={type(exc).__name__}: {exc}\n"
+                        f"{traceback.format_exc()}"
+                    )
+                    try:
+                        log_path = self.store.write_log("runtime-error.log", tb_text)
+                        evidence = [str(log_path)]
+                    except OSError:
+                        evidence = [str(self.store.logs_dir)]
                     state = escalate(
                         state,
                         "RUNTIME_ERROR",
                         f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
-                        [str(self.store.logs_dir)],
+                        evidence,
                     )
                 self._save_state(state)
                 if prev_state == State.PR_OPENING and state.state == State.REVIEWING and state.pr_url:

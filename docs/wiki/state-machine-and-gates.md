@@ -1,7 +1,7 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检与 resume 语义
+summary: 15+4 状态拓扑、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
@@ -72,5 +72,13 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 - **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）以及 `PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events` 且 runner 提供可调用的 `send_message` 时派发。
 - **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保 `run_dir`、`state`、`report_path` 以及末尾只读操作护栏（要求仅只读阅读报告向用户汇报并等待决策，严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码）完整保留。
 - **容错与失败日志**：回调过程中 `send_message` 抛出 `RunnerError` 或 `OSError` 时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
+
+## 7. 三层崩溃保护与死进程守护
+
+为避免后台任务因未捕获异常、OOM/`SIGKILL` 或宿主机重启而静默“假活”，内核在 L4 提供三层确定性崩溃保护（零外部守护进程、零额外 LLM 开销）：
+
+1. **引擎内异常兜底（`RUNTIME_ERROR`）**：`FactoryEngine.run_until_pause` 在单步执行外层捕获意外 `Exception`，将完整堆栈落盘至 `<run_dir>/logs/runtime-error.log`，随即调用 `machine.escalate(..., "RUNTIME_ERROR", ...)` 持久化为 `ESCALATED`，并通过 `finalize_run_reports_and_notify` 生成 `escalation-report.md` 与桌面 / Paseo `[factory-notify]` 告警。
+2. **内置零轮询轻量监督进程（`WORKER_CRASHED`）**：`factory.cli run --detach`（及 `resume --detach`）先拉起监督进程（`supervisor.pid`，日志 `<run_dir>/logs/supervisor.log`），由其启动实际 worker 子进程（`worker.pid`，日志 `<run_dir>/logs/worker.log`）并阻塞等待 `wait()`。若 worker 非正常退出（如 OOM、`SIGKILL` 或进程崩溃）且状态仍为活跃态，监督进程立即加锁核验并熔断为 `ESCALATED (WORKER_CRASHED)`、落盘报告并推送通知；用户主动 `factory.cli abort` 时优先向监督进程发送 `SIGTERM` 协同停止 worker，避免误报 `WORKER_CRASHED` 并清理 PID 文件。
+3. **确定性跨仓死进程巡检（`factory.cli watchdog` → `WORKER_DEAD`）**：面向宿主机重启或监督进程本身失活的兜底防线。`watchdog`（支持 `--all` / `--repo` / `--dry-run`）扫描已注册仓库的 `.factory/runs/*`，自动跳过 `INTAKE`/`DESIGNING`、未启动过的 `DESIGN_FROZEN`、挂起态与终态；先通过非阻塞 `fcntl.flock` 探测 `worker.lock` 并校验 `supervisor.pid` 是否为存活的 `factory.cli` 进程，确认无活进程后在 `store.acquire_lock()` 排他锁内二次重载 `state.json` 防 TOCTOU 竞态，幂等熔断为 `ESCALATED (WORKER_DEAD)` 并落盘报告与推送告警。
 
 相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。

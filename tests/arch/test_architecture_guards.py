@@ -49,6 +49,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.engine_stages": "L4",
     "factory.reporting": "L4",
     "factory.doctor": "L4",
+    "factory.watchdog": "L4",
     "factory.cli": "L4",
     "factory.cli_stubs": "L4",
 }

@@ -1231,6 +1231,253 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(out_r5.get("error_code"), "INVALID_ARGUMENTS")
             self.assertEqual(store.state_path.read_text(encoding="utf-8"), raw_state_before)
 
+    def test_cli_detach_supervisor_handles_abort_without_false_worker_crashed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-sup-abort-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "sup-abort-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc_init, init_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Supervisor abort test", "--design-file", str(design_src)]
+            )
+            self.assertEqual(rc_init, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            rc_frz, frz_out, _ = _invoke_cli(["freeze", "--run", str(run_dir)])
+            self.assertEqual(rc_frz, 0, frz_out)
+            store = RunStore(run_dir)
+
+            locker_code = (
+                "import fcntl, os, signal, sys, time; "
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143)); "
+                "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "os.ftruncate(fd, 0); os.lseek(fd, 0, os.SEEK_SET); "
+                "os.write(fd, f'pid={os.getpid()}\\n'.encode('ascii')); "
+                "time.sleep(30)"
+            )
+            sup_driver = (
+                "# factory.cli\n"
+                "import sys\n"
+                "from factory import cli, watchdog\n"
+                "orig = watchdog.run_supervised_worker\n"
+                "worker_cmd = [sys.executable, '-c', sys.argv[2], sys.argv[3]]\n"
+                "watchdog.run_supervised_worker = lambda rd, **kw: orig(rd, worker_cmd=worker_cmd, **kw)\n"
+                "raise SystemExit(cli.main(['run', '--run', sys.argv[1], '--supervised']))\n"
+            )
+            env = {**os.environ, "FACTORY_TEST_STUB_MODE": "1"}
+            sup_proc = subprocess.Popen(
+                [sys.executable, "-c", sup_driver, str(run_dir), locker_code, str(store.lock_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env=env,
+            )
+            sup_pid_file = run_dir / "supervisor.pid"
+            worker_pid_file = run_dir / "worker.pid"
+            worker_pid: int | None = None
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if sup_proc.poll() is not None:
+                        out_s, err_s = sup_proc.communicate(timeout=2)
+                        self.fail(f"Supervisor exited early rc={sup_proc.returncode}: stdout={out_s!r} stderr={err_s!r}")
+                    if sup_pid_file.is_file() and worker_pid_file.is_file():
+                        locked, lock_pid = store.probe_lock()
+                        if locked and lock_pid is not None:
+                            worker_pid = lock_pid
+                            break
+                    time.sleep(0.05)
+                self.assertIsNotNone(worker_pid, "Timed out waiting for supervisor.pid, worker.pid, and worker.lock")
+                assert worker_pid is not None
+
+                with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                    rc_ab, ab_out, _ = _invoke_cli(["abort", "--run", str(run_dir), "--reason", "user cancel"])
+                self.assertEqual(rc_ab, 0, ab_out)
+                self.assertTrue(ab_out["ok"])
+                self.assertEqual(ab_out["state"], State.ABORTED.value)
+                self.assertIsNotNone(ab_out["terminated_pid"])
+
+                self.assertTrue(_wait_for_pid_exit(sup_proc.pid, timeout_sec=5.0), "Supervisor did not exit")
+                self.assertTrue(_wait_for_pid_exit(worker_pid, timeout_sec=5.0), "Worker did not exit")
+                final_state = store.load_state()
+                self.assertEqual(final_state.state, State.ABORTED)
+                self.assertFalse((run_dir / "escalation-report.md").exists())
+                self.assertFalse(sup_pid_file.exists())
+                self.assertFalse(worker_pid_file.exists())
+            finally:
+                if sup_proc.poll() is None:
+                    sup_proc.kill()
+                sup_proc.wait(timeout=5)
+                if sup_proc.stdout is not None:
+                    sup_proc.stdout.close()
+                if sup_proc.stderr is not None:
+                    sup_proc.stderr.close()
+
+    def test_cli_abort_ignores_stale_unrelated_supervisor_pid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-stale-sup-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "stale-sup-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc_init, init_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Stale supervisor pid", "--design-file", str(design_src)]
+            )
+            self.assertEqual(rc_init, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(run_dir)])[0], 0)
+
+            unrelated = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            sup_pid_file = run_dir / "supervisor.pid"
+            sup_pid_file.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+            try:
+                with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                    rc_ab, ab_out, _ = _invoke_cli(
+                        ["abort", "--run", str(run_dir), "--reason", "stale supervisor check"]
+                    )
+                self.assertEqual(rc_ab, 0, ab_out)
+                self.assertTrue(ab_out["ok"])
+                self.assertIsNone(ab_out["terminated_pid"])
+                self.assertIsNone(unrelated.poll(), "Unrelated process must not be signaled by stale supervisor.pid")
+                self.assertFalse(sup_pid_file.exists(), "Stale supervisor.pid should be cleaned up on abort")
+            finally:
+                if unrelated.poll() is None:
+                    unrelated.kill()
+                unrelated.wait(timeout=5)
+
+    def test_cli_watchdog_subcommand_flags_compact_json_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-watchdog-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "wd-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+            cfg_path = tmp_path / "repos.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "wd-repo": {
+                                "root": str(repo_dir),
+                                "base_branch": "main",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Dead IMPLEMENTING run with caller_agent_id="agt-wd"
+            rc_dead, dead_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Dead implementing run",
+                    "--design-file",
+                    str(design_src),
+                    "--notify-agent",
+                    "agt-wd",
+                ]
+            )
+            self.assertEqual(rc_dead, 0, dead_out)
+            dead_dir = Path(str(dead_out["run_dir"]))
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(dead_dir)])[0], 0)
+            dead_store = RunStore(dead_dir)
+            dead_state = dead_store.load_state()
+            dead_state.state = State.IMPLEMENTING
+            dead_store.save_state(dead_state)
+
+            # 2. Fresh DESIGN_FROZEN run (never launched, no PID files)
+            rc_fresh, fresh_out, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Fresh frozen run", "--design-file", str(design_src)]
+            )
+            self.assertEqual(rc_fresh, 0, fresh_out)
+            fresh_dir = Path(str(fresh_out["run_dir"]))
+            self.assertEqual(_invoke_cli(["freeze", "--run", str(fresh_dir)])[0], 0)
+
+            # 3. Corrupt state.json run
+            corrupt_dir = repo_dir / ".factory" / "runs" / "corrupt-run"
+            corrupt_dir.mkdir(parents=True, exist_ok=True)
+            (corrupt_dir / "state.json").write_text("{invalid json", encoding="utf-8")
+
+            # Dry-run with --repo
+            rc_dry, dry_out, _ = _invoke_cli(
+                ["watchdog", "--repo", str(repo_dir), "--config", str(cfg_path), "--dry-run"]
+            )
+            self.assertEqual(rc_dry, 0, dry_out)
+            self.assertTrue(dry_out["ok"])
+            self.assertTrue(dry_out["dry_run"])
+            self.assertEqual(len(dry_out["escalated"]), 1)
+            self.assertEqual(dry_out["escalated"][0]["code"], "WORKER_DEAD")
+            self.assertEqual(dead_store.load_state().state, State.IMPLEMENTING)
+            self.assertFalse((dead_dir / "escalation-report.md").exists())
+
+            # Real run with --all --config under FACTORY_TEST_STUB_MODE=1
+            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                rc_all, all_out, _ = _invoke_cli(["watchdog", "--all", "--config", str(cfg_path)])
+            self.assertEqual(rc_all, 0, all_out)
+            self.assertTrue(all_out["ok"])
+            self.assertFalse(all_out["dry_run"])
+            self.assertEqual(len(all_out["escalated"]), 1)
+            self.assertEqual(all_out["escalated"][0]["code"], "WORKER_DEAD")
+            self.assertEqual(len(all_out["errors"]), 1)
+            self.assertEqual(dead_store.load_state().state, State.ESCALATED)
+            self.assertTrue((dead_dir / "escalation-report.md").is_file())
+            self.assertEqual(RunStore(fresh_dir).load_state().state, State.DESIGN_FROZEN)
+
+            # Second run omitting --repo and --all -> idempotent
+            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                rc_idem, idem_out, _ = _invoke_cli(["watchdog", "--config", str(cfg_path)])
+            self.assertEqual(rc_idem, 0, idem_out)
+            self.assertTrue(idem_out["ok"])
+            self.assertEqual(idem_out["escalated"], [])
+
+            # Mutually exclusive --repo and --all -> rc=2 INVALID_ARGUMENTS
+            rc_bad, bad_out, _ = _invoke_cli(["watchdog", "--repo", str(repo_dir), "--all"])
+            self.assertEqual(rc_bad, 2, bad_out)
+            self.assertFalse(bad_out["ok"])
+            self.assertEqual(bad_out["error_code"], "INVALID_ARGUMENTS")
+
+    def test_cli_run_foreground_rejects_designing_state_without_escalating(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-fg-designing-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "fg-designing-repo")
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc_init, init_out, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Foreground designing guard",
+                    "--design-file",
+                    str(design_src),
+                ]
+            )
+            self.assertEqual(rc_init, 0, init_out)
+            run_dir = Path(str(init_out["run_dir"]))
+
+            with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
+                rc_run, run_out, _ = _invoke_cli(["run", "--run", str(run_dir)])
+            self.assertNotEqual(rc_run, 0)
+            self.assertFalse(run_out["ok"])
+            self.assertEqual(run_out["error_code"], "DESIGN_NOT_FROZEN")
+
+            persisted = RunStore(run_dir).load_state()
+            self.assertEqual(persisted.state, State.DESIGNING)
+            self.assertIsNone(persisted.escalation)
+            self.assertFalse((run_dir / "logs" / "runtime-error.log").exists())
+            self.assertFalse((run_dir / "escalation-report.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
