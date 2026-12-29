@@ -42,6 +42,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
+    "factory.review_budget": "L2",
     "factory.queue_policy": "L2",
     "factory.queue_scheduler": "L2",
     "factory.csr_bridge": "L2",
@@ -687,6 +688,18 @@ class TestArchitectureGuards(unittest.TestCase):
             defaults["csr"].get("auto_resolve"),
             True,
             "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
+        )
+        defaults_budgets = defaults["budgets"]
+        self.assertIsInstance(defaults_budgets, dict, "[ARCH-008] defaults.budgets 必须为 JSON 对象。")
+        max_comp = defaults_budgets.get("max_conflict_review_compensations")
+        self.assertFalse(
+            isinstance(max_comp, bool) or not isinstance(max_comp, int),
+            "[ARCH-008] defaults.budgets.max_conflict_review_compensations 必须为非布尔整数。",
+        )
+        self.assertEqual(
+            max_comp,
+            3,
+            "[ARCH-008] defaults.budgets.max_conflict_review_compensations 默认须为 3。",
         )
         runner_cfg = defaults["runner"]
         self.assertIsInstance(runner_cfg, dict, "[ARCH-008] defaults.runner 必须为 JSON 对象。")

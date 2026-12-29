@@ -38,6 +38,7 @@ from factory.models import (
     UIEvidenceConfig,
     UploadedAsset,
 )
+from factory.queue_scheduler import park_resumed_in_queue
 from factory.runner.base import RunnerError
 from factory.scm.base import SCMError
 from factory.scm.github import EvidenceUploadError
@@ -3337,6 +3338,582 @@ class TestFactoryEngineE2E(unittest.TestCase):
             )
             self.assertEqual(hb_after_b, 1)
             engine_b.abort("cleanup")
+
+    def test_e2e_remote_merge_conflict_compensates_and_merges_with_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-conflict-comp-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.budgets.max_review_rounds = 1
+            repo_cfg.budgets.max_conflict_review_compensations = 3
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130000-conflict-comp", ui_touched=False
+            )
+
+            review_calls = 0
+            resolve_calls = 0
+            rereview_entry_snapshot: dict[str, Any] = {}
+            sha1_holder: list[str] = []
+            sha2_holder: list[str] = []
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_calls, resolve_calls
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): add conflict compensation test"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nv1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): add conflict compensation test"}
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-r{review_calls}"
+                    if review_calls == 1:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp-r1"]
+                        )
+                    elif review_calls == 2:
+                        sha1_holder.append(head)
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    elif review_calls == 3:
+                        snap = store.load_state()
+                        rereview_entry_snapshot["conflict_review_compensations"] = snap.conflict_review_compensations
+                        rereview_entry_snapshot["last_review_merge_allowed"] = snap.last_review_merge_allowed
+                        rereview_entry_snapshot["pending"] = snap.pending_conflict_review_compensation
+                        rereview_entry_snapshot["head_sha"] = snap.head_sha
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp-post-conflict"]
+                        )
+                    else:
+                        _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                        "summary": f"CSR review round {review_calls}",
+                    }
+                if stage == "resolving":
+                    resolve_calls += 1
+                    (wt / "README.md").write_text(f"# Demo Repo\nresolved-r{resolve_calls}\n", encoding="utf-8")
+                    return {"status": "resolved", "modified_working_tree": True, "summary": f"Fixed round {resolve_calls}"}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            conflict_injected = False
+
+            def _inject_merging_conflict(pr: PRSnapshot, _calls: int) -> PRSnapshot:
+                nonlocal conflict_injected
+                if scm.ci_success_seen and not conflict_injected:
+                    conflict_injected = True
+                    return replace(pr, mergeable="CONFLICTING", merge_state_status="DIRTY")
+                return pr
+
+            scm.pr_status_hook = _inject_merging_conflict
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            paused = engine.run_until_pause()
+            self.assertEqual(paused.state, State.ESCALATED)
+            self.assertIsNotNone(paused.escalation)
+            assert paused.escalation is not None
+            self.assertEqual(paused.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(paused.budgets.review_rounds, 1)
+            self.assertTrue(paused.last_review_merge_allowed)
+            self.assertEqual(len(sha1_holder), 1)
+            sha1 = sha1_holder[0]
+            self.assertEqual(paused.head_sha, sha1)
+            self.assertEqual(paused.conflict_review_compensations, 0)
+            self.assertIsNotNone(paused.pending_conflict_review_compensation)
+            assert paused.pending_conflict_review_compensation is not None
+            self.assertEqual(paused.pending_conflict_review_compensation.source, "merging_pr_conflict")
+            self.assertEqual(paused.pending_conflict_review_compensation.invalidated_head_sha, sha1)
+
+            esc_report = (store.run_dir / "escalation-report.md").read_text(encoding="utf-8")
+            self.assertIn("pending_compensation", esc_report)
+            self.assertIn("merging_pr_conflict", esc_report)
+            self.assertIn(sha1, esc_report)
+            self.assertIn("`conflict_compensated`: 0", esc_report)
+            self.assertIn("`effective_limit`: 1", esc_report)
+
+            # Resolve conflict in worktree to produce sha2 != sha1 and resume with --reverify
+            wt = Path(paused.worktree_path or "")
+            (wt / "README.md").write_text("# Demo Repo\nresolved-merge-conflict-sha2\n", encoding="utf-8")
+            _git(wt, "add", "README.md")
+            _git(wt, "commit", "-m", "fix(demo): resolve remote merge conflict")
+            sha2 = current_head_sha(wt)
+            self.assertNotEqual(sha2, sha1)
+            sha2_holder.append(sha2)
+
+            resumed = apply_resume(paused, repo_cfg, reverify=True)
+            store.save_state(resumed)
+
+            final_state = engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(rereview_entry_snapshot["conflict_review_compensations"], 1)
+            self.assertFalse(rereview_entry_snapshot["last_review_merge_allowed"])
+            self.assertIsNone(rereview_entry_snapshot["pending"])
+            self.assertEqual(rereview_entry_snapshot["head_sha"], sha2)
+            self.assertEqual(final_state.budgets.review_rounds, 2)
+            self.assertEqual(final_state.conflict_review_compensations, 1)
+            self.assertEqual(final_state.extra_budgets.review_rounds, 0)
+            self.assertIsNone(final_state.pending_conflict_review_compensation)
+            self.assertEqual(review_calls, 4)
+            self.assertEqual(resolve_calls, 2)
+
+            delivery_report = (store.run_dir / "delivery-report.md").read_text(encoding="utf-8")
+            self.assertIn("## 检视额度明细", delivery_report)
+            self.assertIn("`base_limit`: 1", delivery_report)
+            self.assertIn("`used`: 2", delivery_report)
+            self.assertIn("`manual_extra`: 0", delivery_report)
+            self.assertIn("`conflict_compensated`: 1 / `compensation_cap`: 3", delivery_report)
+            self.assertIn("`effective_limit`: 2 | `remaining`: 0", delivery_report)
+            self.assertIn("merging_pr_conflict", delivery_report)
+            self.assertIn(sha1, delivery_report)
+            self.assertIn(sha2, delivery_report)
+
+    def test_e2e_rebase_conflict_verify_push_retry_and_queue_park_grant_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-rebase-retry-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130100-rebase-retry", ui_touched=False
+            )
+
+            review_calls = 0
+            fail_review_once_after_comp = True
+            seen_review_after_comp: dict[str, Any] = {}
+
+            def push_conflicting_upstream() -> None:
+                upstream = tmp / "upstream-conflict"
+                subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+                _git(upstream, "config", "user.name", "Upstream")
+                _git(upstream, "config", "user.email", "upstream@example.com")
+                (upstream / "README.md").write_text("# Demo Repo\nupstream-conflicting-line\n", encoding="utf-8")
+                _git(upstream, "add", "README.md")
+                _git(upstream, "commit", "-m", "docs: conflicting main change")
+                _git(upstream, "push", "origin", "main")
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_calls, fail_review_once_after_comp
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): rebase retry test"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nfeature-branch-line\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): rebase retry test"}
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    if review_calls == 2 and fail_review_once_after_comp:
+                        fail_review_once_after_comp = False
+                        snap = store.load_state()
+                        seen_review_after_comp["conflict_review_compensations"] = snap.conflict_review_compensations
+                        seen_review_after_comp["pending"] = snap.pending_conflict_review_compensation
+                        seen_review_after_comp["keys"] = list(snap.compensated_review_keys)
+                        seen_review_after_comp["merge_allowed"] = snap.last_review_merge_allowed
+                        raise RunnerError("simulated restart in REVIEWING", code="RUNNER_UNAVAILABLE")
+                    csr_dir = result_path.parent / f"csr-r{review_calls}"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                    }
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            scm.behind_wait_for_ci_success = True
+            scm.behind_once_hook = push_conflicting_upstream
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            # 1) Hit real local rebase conflict in MERGING on approved sha1
+            paused = engine.run_until_pause()
+            self.assertEqual(paused.state, State.ESCALATED)
+            self.assertIsNotNone(paused.escalation)
+            assert paused.escalation is not None
+            self.assertEqual(paused.escalation.code, "MERGE_CONFLICT")
+            sha1 = paused.head_sha
+            pr_num = paused.pr_number
+            self.assertIsNotNone(sha1)
+            self.assertIsNotNone(pr_num)
+            assert sha1 is not None and pr_num is not None
+            self.assertEqual(paused.conflict_review_compensations, 0)
+            self.assertIsNotNone(paused.pending_conflict_review_compensation)
+            assert paused.pending_conflict_review_compensation is not None
+            self.assertEqual(paused.pending_conflict_review_compensation.source, "merging_rebase_conflict")
+            self.assertEqual(paused.pending_conflict_review_compensation.invalidated_head_sha, sha1)
+
+            # 2) Resolve conflict locally onto origin/main -> sha2 != sha1
+            wt = Path(paused.worktree_path or "")
+            _git(wt, "fetch", "origin", "main")
+            rebase_proc = subprocess.run(
+                ["git", "-C", str(wt), "rebase", "origin/main"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(rebase_proc.returncode, 0)
+            (wt / "README.md").write_text("# Demo Repo\nresolved-both-lines\n", encoding="utf-8")
+            _git(wt, "add", "README.md")
+            env = dict(os.environ, GIT_EDITOR="true")
+            subprocess.run(["git", "-C", str(wt), "rebase", "--continue"], check=True, capture_output=True, env=env)
+            sha2 = current_head_sha(wt)
+            self.assertNotEqual(sha2, sha1)
+
+            # 3) Resume with --reverify and park in QUEUED -> 0 granted, pending preserved
+            resumed = apply_resume(paused, repo_cfg, reverify=True)
+            parked = park_resumed_in_queue(
+                paused, resumed, queued_at="2026-12-29T13:01:30Z", block_reason="REPO_BUSY"
+            )
+            store.save_state(parked)
+            self.assertEqual(parked.state, State.QUEUED)
+            self.assertEqual(parked.conflict_review_compensations, 0)
+            self.assertEqual(parked.pending_conflict_review_compensation, paused.pending_conflict_review_compensation)
+
+            # 4) Activate from QUEUED -> REVERIFYING, inject verify failure -> POST_REBASE_VERIFY_FAILED
+            (wt / ".fail-verify").write_text("inject verify failure\n", encoding="utf-8")
+            paused_verify = engine.run_until_pause()
+            self.assertEqual(paused_verify.state, State.ESCALATED)
+            assert paused_verify.escalation is not None
+            self.assertEqual(paused_verify.escalation.code, "POST_REBASE_VERIFY_FAILED")
+            self.assertEqual(paused_verify.conflict_review_compensations, 0)
+            self.assertEqual(
+                paused_verify.pending_conflict_review_compensation,
+                paused.pending_conflict_review_compensation,
+            )
+
+            # 5) Clear verify failure, resume, inject git push failure -> GIT_PUSH_FAILED
+            (wt / ".fail-verify").unlink()
+            resumed_push = apply_resume(paused_verify, repo_cfg)
+            store.save_state(resumed_push)
+            with mock.patch(
+                "factory.engine_stages.git_ops.push_branch",
+                side_effect=git_ops.GitError("simulated push failure"),
+            ):
+                paused_push = engine.run_until_pause()
+            self.assertEqual(paused_push.state, State.ESCALATED)
+            assert paused_push.escalation is not None
+            self.assertEqual(paused_push.escalation.code, "GIT_PUSH_FAILED")
+            self.assertEqual(paused_push.conflict_review_compensations, 0)
+            self.assertEqual(
+                paused_push.pending_conflict_review_compensation,
+                paused.pending_conflict_review_compensation,
+            )
+
+            # 6) Resume again, verify + push succeed -> REVERIFYING -> REVIEWING grants +1 once
+            resumed_ok = apply_resume(paused_push, repo_cfg)
+            store.save_state(resumed_ok)
+            paused_in_review = engine.run_until_pause()
+            self.assertEqual(paused_in_review.state, State.ESCALATED)
+            assert paused_in_review.escalation is not None
+            self.assertEqual(paused_in_review.escalation.code, "RUNNER_UNAVAILABLE")
+            self.assertEqual(paused_in_review.escalation.paused_from_state, State.REVIEWING)
+            expected_key = f"pr:{pr_num}:head:{sha1}"
+            self.assertEqual(seen_review_after_comp["conflict_review_compensations"], 1)
+            self.assertIsNone(seen_review_after_comp["pending"])
+            self.assertEqual(seen_review_after_comp["keys"], [expected_key])
+            self.assertFalse(seen_review_after_comp["merge_allowed"])
+
+            # 7) Restart fresh FactoryEngine in REVIEWING and complete to MERGED -> count remains 1
+            resumed_review = apply_resume(paused_in_review, repo_cfg)
+            store.save_state(resumed_review)
+            restarted_engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+            final_state = restarted_engine.run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(final_state.conflict_review_compensations, 1)
+            self.assertIsNone(final_state.pending_conflict_review_compensation)
+            self.assertEqual(final_state.compensated_review_keys, [expected_key])
+
+    def test_e2e_conflict_compensation_skips_unchanged_head_and_non_qualifying_paths(self) -> None:
+        # Subcase A: Pre-verify rebase conflict (VERIFYING MERGE_CONFLICT) does not arm compensation
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-skip-preverify-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130200-skip-preverify", ui_touched=False
+            )
+
+            def _handle_preverify(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del result_path, agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): preverify conflict"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nlocal-change\n", encoding="utf-8")
+                    # Advance origin/main with conflicting change before VERIFYING rebase
+                    upstream = tmp / "upstream-preverify"
+                    subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+                    _git(upstream, "config", "user.name", "Upstream")
+                    _git(upstream, "config", "user.email", "upstream@example.com")
+                    (upstream / "README.md").write_text("# Demo Repo\nmain-change\n", encoding="utf-8")
+                    _git(upstream, "add", "README.md")
+                    _git(upstream, "commit", "-m", "docs: conflicting upstream before verify")
+                    _git(upstream, "push", "origin", "main")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): preverify conflict"}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            engine_a = FactoryEngine(
+                store, repo_cfg, StubRunner(_handle_preverify), StubSCM(origin_bare), sleep_fn=lambda _: None
+            )
+            paused_a = engine_a.run_until_pause()
+            self.assertEqual(paused_a.state, State.ESCALATED)
+            assert paused_a.escalation is not None
+            self.assertEqual(paused_a.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(paused_a.escalation.paused_from_state, State.VERIFYING)
+            self.assertEqual(paused_a.conflict_review_compensations, 0)
+            self.assertIsNone(paused_a.pending_conflict_review_compensation)
+            engine_a.abort("cleanup")
+
+        # Subcase B: Pre-review PR conflict guard (REVIEWING CONFLICTING) does not compensate
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-skip-prereview-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130201-skip-prereview", ui_touched=False
+            )
+
+            def _handle_prereview(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): prereview conflict"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nprereview-v1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): prereview conflict"}
+                if stage == "reviewing":
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / "csr-prereview"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm_b = StubSCM(origin_bare)
+            prereview_conflict_once = True
+
+            def _prereview_hook(pr: PRSnapshot, _calls: int) -> PRSnapshot:
+                nonlocal prereview_conflict_once
+                if prereview_conflict_once:
+                    prereview_conflict_once = False
+                    return replace(pr, mergeable="CONFLICTING", merge_state_status="DIRTY")
+                return pr
+
+            scm_b.pr_status_hook = _prereview_hook
+            engine_b = FactoryEngine(store, repo_cfg, StubRunner(_handle_prereview), scm_b, sleep_fn=lambda _: None)
+            paused_b = engine_b.run_until_pause()
+            self.assertEqual(paused_b.state, State.ESCALATED)
+            assert paused_b.escalation is not None
+            self.assertEqual(paused_b.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(paused_b.escalation.paused_from_state, State.REVIEWING)
+            self.assertEqual(paused_b.conflict_review_compensations, 0)
+            self.assertIsNone(paused_b.pending_conflict_review_compensation)
+
+            wt_b = Path(paused_b.worktree_path or "")
+            (wt_b / "README.md").write_text("# Demo Repo\nprereview-v2\n", encoding="utf-8")
+            _git(wt_b, "add", "README.md")
+            _git(wt_b, "commit", "-m", "fix(demo): resolve pre-review conflict")
+            store.save_state(apply_resume(paused_b, repo_cfg, reverify=True))
+            final_b = engine_b.run_until_pause()
+            self.assertEqual(final_b.state, State.MERGED)
+            self.assertEqual(final_b.conflict_review_compensations, 0)
+            self.assertIsNone(final_b.pending_conflict_review_compensation)
+
+        # Subcase C: Conflict-free MERGING BEHIND auto-rebase does not compensate
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-skip-behind-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130202-skip-behind", ui_touched=False
+            )
+
+            def _push_clean_upstream() -> None:
+                upstream = tmp / "upstream-clean"
+                subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+                _git(upstream, "config", "user.name", "Upstream")
+                _git(upstream, "config", "user.email", "upstream@example.com")
+                (upstream / "CLEAN_UPSTREAM.md").write_text("clean advance\n", encoding="utf-8")
+                _git(upstream, "add", "CLEAN_UPSTREAM.md")
+                _git(upstream, "commit", "-m", "docs: clean advance")
+                _git(upstream, "push", "origin", "main")
+
+            def _handle_clean(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): clean behind rebase"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nclean-feature\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): clean behind rebase"}
+                if stage == "reviewing":
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-{head[:8]}"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm_c = StubSCM(origin_bare)
+            scm_c.behind_wait_for_ci_success = True
+            scm_c.behind_once_hook = _push_clean_upstream
+            engine_c = FactoryEngine(store, repo_cfg, StubRunner(_handle_clean), scm_c, sleep_fn=lambda _: None)
+            final_c = engine_c.run_until_pause()
+            self.assertEqual(final_c.state, State.MERGED)
+            self.assertEqual(final_c.budgets.rebase_rounds, 1)
+            self.assertEqual(final_c.conflict_review_compensations, 0)
+            self.assertIsNone(final_c.pending_conflict_review_compensation)
+
+        # Subcase D: max_conflict_review_compensations=0 (disabled) skips compensation
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-skip-disabled-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.budgets.max_conflict_review_compensations = 0
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130203-skip-disabled", ui_touched=False
+            )
+
+            def _handle_disabled(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): disabled compensation"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\ndisabled-v1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): disabled compensation"}
+                if stage == "reviewing":
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / f"csr-{head[:8]}"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm_d = StubSCM(origin_bare)
+            conflict_d = False
+
+            def _hook_d(pr: PRSnapshot, _calls: int) -> PRSnapshot:
+                nonlocal conflict_d
+                if scm_d.ci_success_seen and not conflict_d:
+                    conflict_d = True
+                    return replace(pr, mergeable="CONFLICTING", merge_state_status="DIRTY")
+                return pr
+
+            scm_d.pr_status_hook = _hook_d
+            engine_d = FactoryEngine(store, repo_cfg, StubRunner(_handle_disabled), scm_d, sleep_fn=lambda _: None)
+            paused_d = engine_d.run_until_pause()
+            self.assertEqual(paused_d.state, State.ESCALATED)
+            assert paused_d.escalation is not None
+            self.assertEqual(paused_d.escalation.code, "MERGE_CONFLICT")
+            wt_d = Path(paused_d.worktree_path or "")
+            (wt_d / "README.md").write_text("# Demo Repo\ndisabled-v2\n", encoding="utf-8")
+            _git(wt_d, "add", "README.md")
+            _git(wt_d, "commit", "-m", "fix(demo): resolve conflict while disabled")
+            store.save_state(apply_resume(paused_d, repo_cfg, reverify=True))
+            final_d = engine_d.run_until_pause()
+            self.assertEqual(final_d.state, State.MERGED)
+            self.assertEqual(final_d.conflict_review_compensations, 0)
+            self.assertIsNone(final_d.pending_conflict_review_compensation)
+            self.assertTrue(
+                any(
+                    e.get("review_budget_compensation_skipped_reason") == "disabled"
+                    for e in final_d.history
+                )
+            )
+
+        # Subcase E: MERGING MERGE_CONFLICT resumed with --reverify on unchanged HEAD skips compensation
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-skip-unchanged-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.budgets.max_conflict_review_compensations = 3
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261229-130204-skip-unchanged", ui_touched=False
+            )
+
+            review_count_e = 0
+            after_reverify_snap: dict[str, Any] = {}
+
+            def _handle_unchanged(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                nonlocal review_count_e
+                del agent_id
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): unchanged head skip"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nunchanged-v1\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "feat(demo): unchanged head skip"}
+                if stage == "reviewing":
+                    review_count_e += 1
+                    head = current_head_sha(wt)
+                    if review_count_e == 2:
+                        snap = store.load_state()
+                        after_reverify_snap["comp"] = snap.conflict_review_compensations
+                        after_reverify_snap["pending"] = snap.pending_conflict_review_compensation
+                        after_reverify_snap["merge_allowed"] = snap.last_review_merge_allowed
+                    csr_dir = result_path.parent / f"csr-r{review_count_e}"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm_e = StubSCM(origin_bare)
+            conflict_e = False
+
+            def _hook_e(pr: PRSnapshot, _calls: int) -> PRSnapshot:
+                nonlocal conflict_e
+                if scm_e.ci_success_seen and not conflict_e:
+                    conflict_e = True
+                    return replace(pr, mergeable="CONFLICTING", merge_state_status="DIRTY")
+                return pr
+
+            scm_e.pr_status_hook = _hook_e
+            engine_e = FactoryEngine(store, repo_cfg, StubRunner(_handle_unchanged), scm_e, sleep_fn=lambda _: None)
+            paused_e = engine_e.run_until_pause()
+            self.assertEqual(paused_e.state, State.ESCALATED)
+            assert paused_e.escalation is not None
+            self.assertEqual(paused_e.escalation.code, "MERGE_CONFLICT")
+            self.assertIsNotNone(paused_e.pending_conflict_review_compensation)
+            sha1_e = paused_e.head_sha
+
+            # Resume with --reverify WITHOUT advancing HEAD (sha1 == sha1)
+            store.save_state(apply_resume(paused_e, repo_cfg, reverify=True))
+            final_e = engine_e.run_until_pause()
+            self.assertEqual(final_e.state, State.MERGED)
+            self.assertEqual(final_e.head_sha, sha1_e)
+            self.assertEqual(after_reverify_snap["comp"], 0)
+            self.assertIsNone(after_reverify_snap["pending"])
+            self.assertFalse(after_reverify_snap["merge_allowed"])
+            self.assertEqual(final_e.conflict_review_compensations, 0)
+            self.assertIsNone(final_e.pending_conflict_review_compensation)
+            self.assertTrue(
+                any(
+                    e.get("review_budget_compensation_skipped_reason") == "head_unchanged"
+                    for e in final_e.history
+                )
+            )
 
 
 class _E2EHeartbeatClock:

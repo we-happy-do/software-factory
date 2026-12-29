@@ -10,9 +10,14 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from factory.models import AgentStatus, IntakeSpec, RepoConfig, RunState
 from factory.notify import send_desktop_notification
+from factory.review_budget import (
+    build_review_budget_summary,
+    extract_conflict_compensation_events,
+)
 from factory.runner.base import AgentRunner, RunnerError
 from factory.states import PAUSED_STATES, State, VerifySubstep
 from factory.store import RunStore
@@ -79,7 +84,53 @@ def _render_concurrency_metrics_lines(state: RunState) -> list[str]:
     ]
 
 
-def render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
+def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) -> list[str]:
+    rb = build_review_budget_summary(state, repo_cfg)
+    pending = rb["pending_compensation"]
+    pending_str = (
+        f"PR #{pending['pr_number']} ({pending['source']}, invalidated={pending['invalidated_head_sha']})"
+        if isinstance(pending, dict)
+        else "none"
+    )
+    lines = [
+        "## 检视额度明细",
+        f"- `base_limit`: {rb['base_limit']}",
+        f"- `used`: {rb['used']}",
+        f"- `manual_extra`: {rb['manual_extra']}",
+        f"- `conflict_compensated`: {rb['conflict_compensated']} / `compensation_cap`: {rb['compensation_cap']}",
+        f"- `effective_limit`: {rb['effective_limit']} | `remaining`: {rb['remaining']}",
+        f"- `pending_compensation`: {pending_str}",
+    ]
+    for ev in extract_conflict_compensation_events(state.history):
+        granted = ev["review_budget_compensated"]
+        reason = ev.get("review_budget_compensation_reason") or "merging_conflict"
+        old_sha = ev.get("invalidated_review_head_sha") or ""
+        new_sha = ev.get("new_head_sha") or ""
+        if granted:
+            lines.append(f"- 冲突补偿记录: `+{granted}` ({reason}, `{old_sha}` -> `{new_sha}`)")
+        else:
+            skip = ev.get("review_budget_compensation_skipped_reason") or "skipped"
+            lines.append(f"- 冲突补偿记录: `+0` (skipped={skip}, {reason}, `{old_sha}` -> `{new_sha}`)")
+    return lines
+
+
+def _format_history_line(idx: int, entry: dict[str, Any]) -> str:
+    base = f"{idx}. `{entry.get('from')}` -> `{entry.get('to')}` ({entry.get('event')})"
+    if "review_budget_compensated" not in entry:
+        return base
+    granted = int(entry["review_budget_compensated"])
+    reason = entry.get("review_budget_compensation_reason") or "merging_conflict"
+    old_sha = entry.get("invalidated_review_head_sha") or ""
+    new_sha = entry.get("new_head_sha") or ""
+    if granted:
+        return f"{base} [conflict_compensation=+{granted}, reason={reason}, {old_sha}->{new_sha}]"
+    skip = entry.get("review_budget_compensation_skipped_reason") or "skipped"
+    return f"{base} [conflict_compensation=+0, skipped={skip}, reason={reason}, {old_sha}->{new_sha}]"
+
+
+def render_delivery_report(
+    intake: IntakeSpec, state: RunState, *, repo_cfg: RepoConfig | None = None
+) -> str:
     merge_sha = next(
         (
             str(e["merge_commit_sha"])
@@ -106,18 +157,19 @@ def render_delivery_report(intake: IntakeSpec, state: RunState) -> str:
         f"- `ci_fix_rounds`: {state.budgets.ci_fix_rounds}",
         f"- `rebase_rounds`: {state.budgets.rebase_rounds}",
         "",
+        *_render_review_budget_lines(state, repo_cfg),
+        "",
         "## 状态迁移轨迹",
-        *[
-            f"{i}. `{e.get('from')}` -> `{e.get('to')}` ({e.get('event')})"
-            for i, e in enumerate(state.history, 1)
-        ],
+        *[_format_history_line(i, e) for i, e in enumerate(state.history, 1)],
         "",
         *_render_concurrency_metrics_lines(state),
     ]
     return "\n".join(lines) + "\n"
 
 
-def render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path) -> str:
+def render_escalation_report(
+    intake: IntakeSpec, state: RunState, run_dir: Path, *, repo_cfg: RepoConfig | None = None
+) -> str:
     esc = state.escalation
     code = esc.code if esc else "UNKNOWN"
     reason = esc.reason if esc else (state.last_error_summary or "未提供原因")
@@ -147,6 +199,8 @@ def render_escalation_report(intake: IntakeSpec, state: RunState, run_dir: Path)
         "",
         "## 建议恢复操作",
         *[f"- {act}" for act in rendered_actions],
+        "",
+        *_render_review_budget_lines(state, repo_cfg),
         "",
         *_render_concurrency_metrics_lines(state),
     ]
@@ -396,7 +450,7 @@ def finalize_run_reports_and_notify(
     if state.state == State.MERGED:
         report_path = write_report(
             store.run_dir / "delivery-report.md",
-            render_delivery_report(intake, state),
+            render_delivery_report(intake, state, repo_cfg=repo_cfg),
         )
         send_desktop_notification(
             f"[factory:{repo_cfg.name}] 已合入 PR #{state.pr_number}",
@@ -415,7 +469,7 @@ def finalize_run_reports_and_notify(
     elif state.state in PAUSED_STATES:
         report_path = write_report(
             store.run_dir / "escalation-report.md",
-            render_escalation_report(intake, state, store.run_dir),
+            render_escalation_report(intake, state, store.run_dir, repo_cfg=repo_cfg),
         )
         esc = state.escalation
         detail = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)

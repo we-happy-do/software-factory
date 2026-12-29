@@ -21,6 +21,7 @@ from factory.models import (
     EscalationInfo,
     IntakeSource,
     IntakeSpec,
+    PendingConflictReviewCompensation,
     QueueConfig,
     RepoConfig,
     RunState,
@@ -969,6 +970,182 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             user_config_path=user_cfg_path,
                             example_config_path=EXAMPLE_CONFIG_PATH,
                         )
+
+    def test_three_layer_merge_and_invalid_conflict_compensation_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            nonexistent = tmp_path / "nonexistent-repos.json"
+            user_cfg_path = tmp_path / "user-repos.json"
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+
+            # 1. Old example/user config omitting max_conflict_review_compensations falls back to 3
+            old_example_path = tmp_path / "old-example.json"
+            old_example_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"budgets": {"max_review_rounds": 3}},
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                old_default_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=nonexistent,
+                    example_config_path=old_example_path,
+                )
+                real_default_cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(old_default_cfg.budgets.max_conflict_review_compensations, 3)
+            self.assertEqual(real_default_cfg.budgets.max_conflict_review_compensations, 3)
+
+            # 2. User config setting defaults.budgets.max_conflict_review_compensations = 0 disables it;
+            #    repo .factory/repo.json overriding budgets.max_conflict_review_compensations = 5 wins.
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"budgets": {"max_conflict_review_compensations": 0}},
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            disabled_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(disabled_cfg.budgets.max_conflict_review_compensations, 0)
+
+            repo_override_path.write_text(
+                json.dumps({"budgets": {"max_conflict_review_compensations": 5}}),
+                encoding="utf-8",
+            )
+            repo_override_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(repo_override_cfg.budgets.max_conflict_review_compensations, 5)
+
+            # 3. Invalid values across all 3 config scopes raise ConfigError
+            invalid_values: tuple[object, ...] = (-1, True, "2", 1.5, None)
+            for bad in invalid_values:
+                with self.subTest(scope="defaults.budgets", bad=bad):
+                    if repo_override_path.exists():
+                        repo_override_path.unlink()
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"budgets": {"max_conflict_review_compensations": bad}},
+                                "repos": {"demo": {"root": str(target_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+                with self.subTest(scope="repos.demo.budgets", bad=bad):
+                    if repo_override_path.exists():
+                        repo_override_path.unlink()
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "repos": {
+                                    "demo": {
+                                        "root": str(target_repo),
+                                        "budgets": {"max_conflict_review_compensations": bad},
+                                    }
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+                with self.subTest(scope="repo.json", bad=bad):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "repos": {"demo": {"root": str(target_repo)}},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    repo_override_path.write_text(
+                        json.dumps({"budgets": {"max_conflict_review_compensations": bad}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+            # 4. RunStore persists compensation state losslessly and loads legacy JSON safely
+            run_dir = tmp_path / "run-comp"
+            store = RunStore(run_dir)
+            store.ensure_layout()
+            state = RunState(
+                run_id="run-comp-1",
+                repo_name="demo",
+                state=State.ESCALATED,
+                conflict_review_compensations=2,
+                pending_conflict_review_compensation=PendingConflictReviewCompensation(
+                    pr_number=42,
+                    invalidated_head_sha="sha-old-42",
+                    source="merging_pr_conflict",
+                ),
+                compensated_review_keys=["pr:42:head:sha-a", "pr:42:head:sha-b"],
+            )
+            store.save_state(state)
+            loaded = store.load_state()
+            self.assertEqual(loaded, state)
+
+            legacy_run_dir = tmp_path / "run-legacy"
+            legacy_store = RunStore(legacy_run_dir)
+            legacy_store.ensure_layout()
+            legacy_store.state_path.write_text(
+                json.dumps(
+                    {
+                        "run_id": "run-legacy-1",
+                        "repo_name": "demo",
+                        "state": "ESCALATED",
+                        "history": [
+                            {"from": "MERGING", "to": "ESCALATED", "event": "escalate", "code": "MERGE_CONFLICT"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            legacy_loaded = legacy_store.load_state()
+            self.assertEqual(legacy_loaded.conflict_review_compensations, 0)
+            self.assertIsNone(legacy_loaded.pending_conflict_review_compensation)
+            self.assertEqual(legacy_loaded.compensated_review_keys, [])
 
     def test_paseo_notify_events_config_merge_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

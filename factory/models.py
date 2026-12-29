@@ -11,6 +11,7 @@ from factory.model_base import (
     SerializableModel,
     _require_mode_id,
     _require_non_empty_str,
+    _require_non_negative_int,
     _require_positive_int,
 )
 from factory.states import ReverifyOrigin, State, VerifySubstep
@@ -115,12 +116,25 @@ class IntakeSpec(SerializableModel):
 class BudgetsConfig(SerializableModel):
     max_dev_fix_rounds: int = 2
     max_review_rounds: int = 3
+    max_conflict_review_compensations: int = 3
     max_local_fix_rounds: int = 2
     max_ci_fix_rounds: int = 2
     max_rebase_rounds: int = 2
     ci_poll_interval_sec: int = 20
     ci_timeout_sec: int = 900
     brief_max_bytes: int = 12000
+
+    def validate(self) -> None:
+        _require_non_negative_int(
+            self.max_conflict_review_compensations,
+            "BudgetsConfig.max_conflict_review_compensations",
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BudgetsConfig:
+        cfg = super().from_dict(data)
+        cfg.validate()
+        return cfg
 
 
 @dataclass
@@ -226,6 +240,13 @@ class BudgetLedger(SerializableModel):
 
 
 @dataclass
+class PendingConflictReviewCompensation(SerializableModel):
+    pr_number: int
+    invalidated_head_sha: str
+    source: str = "merging_conflict"
+
+
+@dataclass
 class ActiveAgentRef(SerializableModel):
     agent_id: str
     state: State
@@ -277,6 +298,9 @@ class RunState(SerializableModel):
     last_error_summary: str | None = None
     budgets: BudgetLedger = field(default_factory=BudgetLedger)
     extra_budgets: BudgetLedger = field(default_factory=BudgetLedger)
+    conflict_review_compensations: int = 0
+    pending_conflict_review_compensation: PendingConflictReviewCompensation | None = None
+    compensated_review_keys: list[str] = field(default_factory=list)
     active_agent: ActiveAgentRef | None = None
     escalation: EscalationInfo | None = None
     depends_on: list[str] = field(default_factory=list)

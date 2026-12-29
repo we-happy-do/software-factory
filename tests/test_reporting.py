@@ -11,10 +11,12 @@ from unittest import mock
 
 from factory.models import (
     AgentStatus,
+    BudgetsConfig,
     DesignRef,
     EscalationInfo,
     IntakeSource,
     IntakeSpec,
+    PendingConflictReviewCompensation,
     RepoConfig,
     RunState,
     TargetRepoRef,
@@ -1136,6 +1138,111 @@ class TestReporting(unittest.TestCase):
         self.assertIn("## 并发与返工统计", escalation)
         self.assertIn("`conflict_escalation_count`: 1", escalation)
         self.assertIn("`merge_lock_wait_sec`: 5.0s", escalation)
+
+    def test_reports_render_review_budget_breakdown_and_trace(self) -> None:
+        intake = _make_intake()
+        cfg = RepoConfig(
+            name="demo-repo",
+            root="/tmp/demo-repo",
+            budgets=BudgetsConfig(max_review_rounds=3, max_conflict_review_compensations=3),
+        )
+        state = _make_state(
+            state=State.ESCALATED,
+            escalation=EscalationInfo(
+                code="MERGE_CONFLICT",
+                reason="PR #42 has merge conflicts",
+                paused_from_state=State.MERGING,
+            ),
+        )
+        state.budgets.review_rounds = 3
+        state.extra_budgets.review_rounds = 2
+        state.conflict_review_compensations = 3
+        state.pending_conflict_review_compensation = PendingConflictReviewCompensation(
+            pr_number=42,
+            invalidated_head_sha="sha-old",
+            source="merging_pr_conflict",
+        )
+        state.history = [
+            {
+                "from": "REVERIFYING",
+                "to": "REVIEWING",
+                "event": "reverify_passed",
+                "review_budget_compensated": 1,
+                "review_budget_compensation_reason": "merging_pr_conflict",
+                "invalidated_review_head_sha": "sha-old",
+                "new_head_sha": "sha-new",
+                "conflict_review_compensations": 3,
+                "effective_review_limit": 8,
+            },
+            {"from": "MERGING", "to": "MERGED", "event": "merged", "merge_commit_sha": "deadbeef"},
+        ]
+
+        delivery = render_delivery_report(intake, state, repo_cfg=cfg)
+        escalation = render_escalation_report(intake, state, Path("/tmp/run-rb"), repo_cfg=cfg)
+
+        for label, report in (("delivery", delivery), ("escalation", escalation)):
+            with self.subTest(report=label):
+                self.assertIn("## 检视额度明细", report)
+                self.assertIn("`base_limit`: 3", report)
+                self.assertIn("`used`: 3", report)
+                self.assertIn("`manual_extra`: 2", report)
+                self.assertIn("`conflict_compensated`: 3", report)
+                self.assertIn("`compensation_cap`: 3", report)
+                self.assertIn("`effective_limit`: 8", report)
+                self.assertIn("`remaining`: 5", report)
+                self.assertIn("merging_pr_conflict", report)
+                self.assertIn("sha-old", report)
+                self.assertIn("sha-new", report)
+
+        # Delivery report history trace also annotates compensated reverify_passed
+        self.assertIn("sha-old->sha-new", delivery)
+
+        # Backward-compatible calls without repo_cfg still work with default BudgetsConfig()
+        delivery_default = render_delivery_report(intake, state)
+        escalation_default = render_escalation_report(intake, state, Path("/tmp/run-rb"))
+        self.assertIn("## 检视额度明细", delivery_default)
+        self.assertIn("## 检视额度明细", escalation_default)
+        self.assertIn("`base_limit`: 3", delivery_default)
+
+        # finalize_run_reports_and_notify passes custom repo_cfg into written reports
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_cfg = RepoConfig(
+                name="demo-repo",
+                root=tmp,
+                desktop_notify=False,
+                budgets=BudgetsConfig(max_review_rounds=4, max_conflict_review_compensations=2),
+            )
+            store_m = RunStore(Path(tmp) / "run-merged-custom")
+            state_m = _make_state(state=State.MERGED, caller_agent_id=None)
+            state_m.budgets.review_rounds = 1
+            state_m.conflict_review_compensations = 2
+            finalize_run_reports_and_notify(
+                store_m, custom_cfg, intake, state_m, cast(Any, _RecordingRunner())
+            )
+            written_delivery = (store_m.run_dir / "delivery-report.md").read_text(encoding="utf-8")
+            self.assertIn("`base_limit`: 4", written_delivery)
+            self.assertIn("`compensation_cap`: 2", written_delivery)
+            self.assertIn("`effective_limit`: 6", written_delivery)
+
+            store_e = RunStore(Path(tmp) / "run-esc-custom")
+            state_e = _make_state(
+                state=State.ESCALATED,
+                caller_agent_id=None,
+                escalation=EscalationInfo(
+                    code="MERGE_CONFLICT",
+                    reason="Conflict",
+                    paused_from_state=State.MERGING,
+                ),
+            )
+            state_e.budgets.review_rounds = 2
+            state_e.conflict_review_compensations = 1
+            finalize_run_reports_and_notify(
+                store_e, custom_cfg, intake, state_e, cast(Any, _RecordingRunner())
+            )
+            written_esc = (store_e.run_dir / "escalation-report.md").read_text(encoding="utf-8")
+            self.assertIn("`base_limit`: 4", written_esc)
+            self.assertIn("`compensation_cap`: 2", written_esc)
+            self.assertIn("`effective_limit`: 5", written_esc)
 
 
 if __name__ == "__main__":

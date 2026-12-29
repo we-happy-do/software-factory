@@ -340,7 +340,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
     if args.run:
-        return queue_relay_helpers.build_run_status_payload(RunStore(Path(args.run).expanduser().resolve()).load_state())
+        return queue_relay_helpers.load_run_status(Path(args.run).expanduser().resolve(), config_path=_resolve_config_path(args.config))
     repo_cfg = repo_registry.load_repo_config(args.repo, user_config_path=_resolve_config_path(args.config))
     runs_root = Path(repo_cfg.root).resolve() / ".factory" / "runs"
     items: list[dict[str, Any]] = []

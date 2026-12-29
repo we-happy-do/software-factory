@@ -28,6 +28,11 @@ def _require_positive_int(value: Any, field_name: str) -> None:
         raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
 
 
+def _require_non_negative_int(value: Any, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}")
+
+
 def _serialize_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
