@@ -2719,6 +2719,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 "http::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
                 "https:://user:s3cr3t-token@127.0.0.1:1/repo.git",
                 "https::user:s3cr3t-token@127.0.0.1:1/repo.git",
+                "https::user::s3cr3t-token@127.0.0.1:1/repo.git",
+                "http::user::s3cr3t-token@127.0.0.1:1/repo.git",
+                "https:::s3cr3t-token@127.0.0.1:1/repo.git",
+                "https::https://user::s3cr3t-token@127.0.0.1:1/repo.git",
                 "custom-helper::https://user:s3cr3t-token@127.0.0.1:1/repo.git",
             ):
                 with self.subTest(cred_url=cred_url):

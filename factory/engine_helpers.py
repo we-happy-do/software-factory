@@ -148,7 +148,7 @@ def _redact_url_credentials(text: str) -> str:
 def _has_embedded_http_credentials(url: str) -> bool:
     candidate = url.strip()
     helper: str | None = None
-    while match := _REMOTE_HELPER_PREFIX_RE.match(candidate):
+    if match := _REMOTE_HELPER_PREFIX_RE.match(candidate):
         helper = match.group(1).lower()
         candidate = match.group(2).strip()
     if helper in {"http", "https"} and not _URL_SCHEME_RE.match(candidate):
