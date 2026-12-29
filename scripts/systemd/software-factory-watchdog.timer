@@ -1,0 +1,16 @@
+# Software Factory 死进程巡检定时器（systemd user timer）
+# 调度语义：systemd 用户管理器启动后 2 分钟首次触发（若启用时用户管理器已运行超过 2 分钟，可能立即触发一次），
+# 此后距上次触发每 5 分钟执行一次，默认调度精度 1 分钟（AccuracySec=1min）。
+# 运行前提：用户级定时器依赖 systemd --user 实例（登录会话存在，或显式启用 linger）。
+
+[Unit]
+Description=Run Software Factory Watchdog every 5 minutes
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=5min
+AccuracySec=1min
+Unit=software-factory-watchdog.service
+
+[Install]
+WantedBy=timers.target

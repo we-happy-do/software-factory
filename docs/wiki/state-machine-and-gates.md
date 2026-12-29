@@ -22,7 +22,7 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYI
 为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
 
 1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
-2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后在运行全量 `verify` 前，先通过 `git ls-remote --heads origin refs/heads/<branch>` 探测远端是否已发布同名分支——若已存在则跳过预变基以维持后续非强推追加推送红线（探测异常熔断 `PRE_VERIFY_REBASE_FAILED`），否则确定性执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
 3. **`CAPTURE_AND_CHECK_UI`**（条件执行）：当 `intake.ui_touched` 为真或变更文件命中 `ui_evidence.path_globs` 且已配置 `ui_evidence` 时运行截图脚本（输出至被 `.gitignore` 忽略的目录，不破坏印章），并派发只读轻量顶层 Agent 逐张检查 PNG；发现缺陷则回退 `IMPLEMENTING`。
 4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
@@ -67,15 +67,18 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYI
 - **单运行排他锁与崩溃恢复**：后台引擎持有 `<run_dir>/worker.lock` 的非阻塞 `fcntl.flock`；若进程被 `SIGKILL`，内核自动释放文件锁，重跑 `run` 不会死锁。`state.json` 截断或损坏时抛出 `StoreCorruptionError` fail-closed，绝不覆盖历史。
 - **精确 `resume` 路由（`machine.apply_resume`）**：
   - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`。
-  - `ESCALATED`：预算耗尽默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；棘轮拦截需显式 `--allow-ratchet-once` 计算当前变更指纹并授予单次豁免；线下已手修时传 `--reverify` 按双路径路由恢复：未开 PR 阶段（如 `VERIFYING`）的 `MERGE_CONFLICT` 路由至 `VERIFYING(COMMIT_AND_VERIFY)`，已开 PR 阶段（来自 `REVIEWING` 或 `MERGING`）的 `MERGE_CONFLICT` 路由至 `REVERIFYING(MERGING_REBASE)`。
+  - `ESCALATED`（`BUDGET_EXHAUSTED` 与 `NO_PROGRESS` 区分及 `--extra-rounds`）：`BUDGET_EXHAUSTED` 表示对应正交预算耗尽，未传 `--extra-rounds` 时内核默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；`NO_PROGRESS` 表示工作区树无实质改动、`no_actionable_changes` 或同一 `head_sha` 连续两轮产出相同阻塞指纹。`--extra-rounds N` 仅应在核对 `<run_dir>/escalation-report.md` 与证据日志确认存在真实收敛进展并获用户明确授权后使用；`NO_PROGRESS` 严禁盲目加轮次，需先查因、提供 `--note`/`--decision-file` 指导或线下修复，必要时 `abort` 拆分。
+  - `ESCALATED`（棘轮拦截）：需在用户明确批准后显式传 `--allow-ratchet-once`，由内核计算当前变更指纹并授予单次豁免。
+  - `MERGE_CONFLICT` 手工恢复与 `--reverify` 路由：**`resume --reverify` 复验本身不会代为解决冲突**。标准恢复清单为：① 只读核对 `<run_dir>/escalation-report.md`、冲突日志（如 `*-rebase-conflict.log`）、目标基线分支（`origin/<base_branch>`）与远端 HEAD；② 由人工在目标 worktree 完成冲突解决、清理冲突标记并确认代码与提交状态符合预期；③ 执行 `resume --run <run_dir> --reverify --detach`。`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）：已有 PR（`pr_number` 非空）路由至 `REVERIFYING`（其中 `MERGING` / `MERGE_CONFLICT` 恢复后置 `reverify_origin=MERGING_REBASE`，执行追加提交、全量 `verify` 印章、门禁、`--force-with-lease` 推送并重入 `REVIEWING`）；开 PR 前（`pr_number` 为空）路由至 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）。
 
 ## 6. 交付/熔断报告与 Paseo 异步回调通知
 
 L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和面向发起会话的尽力而为（best-effort）Paseo 异步回调：
 
-- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）以及 `PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events` 且 runner 提供可调用的 `send_message` 时派发。
-- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保 `run_dir`、`state`、`report_path` 以及末尾只读操作护栏（要求仅只读阅读报告向用户汇报并等待决策，严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码）完整保留。
-- **容错与失败日志**：回调过程中 `send_message` 抛出 `RunnerError` 或 `OSError` 时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
+- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
+- **长阶段只读心跳（`HEARTBEAT`）机制**：仅包围 `factory/engine.py` 中新派与续接运行中阶段 Agent 的 `runner.wait`（覆盖 `IMPLEMENTING`、`REVIEWING` 等全部 LLM 阶段）。必须满一个 `heartbeat_interval_sec` 间隔才发出首次心跳（短阶段不发），按单调时钟计算本次等待耗时并在消息中标明口径（`本次等待耗时（单调时钟）`），崩溃续接重新计时且不补发错过节拍；单次等待期间最多只有一个发送在途，若发送耗时较长则跳过已经错过的时间点；`runner.wait` 退出或抛错时立即取消后续调度且不阻塞在途发送。心跳仅使用只读状态快照发送，**不改变原等待超时、停止、预算或状态流转，不写 `RunState`，也不发送桌面心跳**。
+- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保固定头部（含 `run_dir`、节点回调的 `state`/`report_path` 或心跳的 `Stage`/`Round`/单调时钟耗时）以及末尾只读操作护栏完整保留。其中节点回调要求仅只读阅读报告向用户汇报并等待决策，而 `[factory-notify] HEARTBEAT` 仅表示后台仍在等待阶段完成、**不推断 Agent 正在取得进展，无需查阅报告或人工决策，亦不承诺移动端保活**；两者均严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码。
+- **容错与失败日志**：回调（含 `HEARTBEAT`）过程中 `send_message` 抛出 `RunnerError` 或 `OSError`（或心跳调度内部捕获异常）时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
 
 ## 7. 三层崩溃保护与死进程守护
 
@@ -83,7 +86,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 1. **引擎内异常兜底（`RUNTIME_ERROR`）**：`FactoryEngine.run_until_pause` 在单步执行外层捕获意外 `Exception`，将完整堆栈落盘至 `<run_dir>/logs/runtime-error.log`，随即调用 `machine.escalate(..., "RUNTIME_ERROR", ...)` 持久化为 `ESCALATED`，并通过 `finalize_run_reports_and_notify` 生成 `escalation-report.md` 与桌面 / Paseo `[factory-notify]` 告警。
 2. **内置零轮询轻量监督进程（`WORKER_CRASHED`）**：`factory.cli run --detach`（及 `resume --detach`）先拉起监督进程（`supervisor.pid`，日志 `<run_dir>/logs/supervisor.log`），由其启动实际 worker 子进程（`worker.pid`，日志 `<run_dir>/logs/worker.log`）并阻塞等待 `wait()`。若 worker 非正常退出（如 OOM、`SIGKILL` 或进程崩溃）且状态仍为活跃态，监督进程立即加锁核验并熔断为 `ESCALATED (WORKER_CRASHED)`、落盘报告、推送通知并触发队列接力释放并发槽；用户主动 `factory.cli abort` 时优先向监督进程发送 `SIGTERM` 协同停止 worker，避免误报 `WORKER_CRASHED` 并清理 PID 文件。
-3. **确定性跨仓死进程巡检（`factory.cli watchdog` → `WORKER_DEAD`）**：面向宿主机重启或监督进程本身失活的兜底防线。`watchdog`（支持 `--all` / `--repo` / `--dry-run`）扫描已注册仓库的 `.factory/runs/*`，自动跳过 `INTAKE`/`DESIGNING`、未启动过的 `DESIGN_FROZEN`/`QUEUED`、挂起态与终态；先通过非阻塞 `fcntl.flock` 探测 `worker.lock` 并校验 `supervisor.pid` 是否为存活的 `factory.cli` 进程，确认无活进程后在 `store.acquire_lock()` 排他锁内二次重载 `state.json` 防 TOCTOU 竞态，幂等熔断为 `ESCALATED (WORKER_DEAD)` 并落盘报告与推送告警。
+3. **确定性跨仓死进程巡检（`factory.cli watchdog` → `WORKER_DEAD`）**：面向宿主机重启或监督进程本身失活的兜底防线。`watchdog`（支持 `--all` / `--repo` / `--dry-run`）扫描已注册仓库的 `.factory/runs/*`，自动跳过 `INTAKE`/`DESIGNING`、未启动过的 `DESIGN_FROZEN`/`QUEUED`、挂起态与终态；先通过非阻塞 `fcntl.flock` 探测 `worker.lock` 并校验 `supervisor.pid` 是否为存活的 `factory.cli` 进程，确认无活进程后在 `store.acquire_lock()` 排他锁内二次重载 `state.json` 防 TOCTOU 竞态，幂等熔断为 `ESCALATED (WORKER_DEAD)` 并落盘报告与推送告警。如需配置可选的用户级 systemd 定时器，详见 [scripts/systemd/README.md](../../scripts/systemd/README.md)。
 
 ## 8. 跨仓 DAG 依赖队列与零守护进程接力调度
 
@@ -94,5 +97,6 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 - **两级锁偏序与防双拉起租约**：全局 `scheduler.lock`（阻塞排他锁）与单 run `worker.lock`（非阻塞排他锁）严格遵循**绝不在持有 `worker.lock` 时获取 `scheduler.lock`** 的无死锁偏序；派发子进程后在释放 `scheduler.lock` 前原子写入 `dispatched_pid` 租约，杜绝并发双拉起与配额超发。
 - **接力时机与 `auto_pull_on_merge`**：在 `run --detach`、`queue enqueue`、`queue dispatch`、`resume --detach`、`abort` 及任意后台 worker 退出释放 `worker.lock` 后的 `on_worker_exit` 自动触发接力；若终态为 `MERGED` 且 `auto_pull_on_merge=true`，先对干净且位于 `base_branch` 的主仓安全执行 `git pull --ff-only`（脏工作区或非默认分支自动跳过且不破坏 `MERGED`），再解锁并拉起下游。
 - **失败与暂停传播隔离**：上游进入 `WAITING_HUMAN`（`BLOCKED_UPSTREAM_PAUSED`）、`ESCALATED`（`BLOCKED_UPSTREAM_ESCALATED`）或 `ABORTED`（`BLOCKED_UPSTREAM_ABORTED`）时，直接与传递下游保持受阻并在 `queue status` 中精准标出 `blocking_runs` 与 `root_blockers`（以及聚合的 `paused_or_failed_blockers`），完全不影响无依赖独立任务填补空槽继续推进；上游经 `resume` 最终 `MERGED` 后下游自动解锁。
+- **大需求拆分实战与阶段超时配合**：共享模板已默认将 `implementing.timeout_sec` 设为 `5400`（其余阶段默认 `1800`），但超大规模需求仍应按**可独立验收的结果**拆分为多个有界 run，通过 `--after <upstream_run_id>` 串联（例如 `init ... --after <upstream_run_id>` 后执行 `freeze` 与 `run --detach`），由队列在**仅上游进入 `MERGED` 时**自动解锁下游并保证同仓互斥串行，避免单个 `IMPLEMENTING` 阶段膨胀超限。
 
 相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。

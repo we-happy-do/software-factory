@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -42,13 +43,18 @@ from factory.machine import (
 from factory.models import (
     ActiveAgentRef,
     AgentLaunchSpec,
+    AgentStatus,
     IntakeSpec,
     RepoConfig,
     RunState,
     StageResult,
 )
 from factory.queue_scheduler import activate_queued_resume
-from factory.reporting import finalize_run_reports_and_notify, notify_paseo_caller
+from factory.reporting import (
+    finalize_run_reports_and_notify,
+    notify_paseo_caller,
+    wait_for_agent_with_heartbeat,
+)
 from factory.runner.base import AgentRunner, RunnerError
 from factory.scm.base import SCMAdapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State, VerifySubstep
@@ -78,6 +84,7 @@ class FactoryEngine:
         sleep_fn: Callable[[float], None] = time.sleep,
         sync_skills_script: Path | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        heartbeat_wait_fn: Callable[[threading.Event, float], bool] | None = None,
     ) -> None:
         self.store = store
         self.repo_cfg = repo_cfg
@@ -86,6 +93,33 @@ class FactoryEngine:
         self.sleep_fn = sleep_fn
         self.sync_skills_script = sync_skills_script
         self.clock_fn = clock_fn
+        self.heartbeat_wait_fn = heartbeat_wait_fn
+
+    def _wait_for_stage_agent(
+        self,
+        *,
+        agent_id: str,
+        timeout_sec: int,
+        intake: IntakeSpec,
+        state: RunState,
+        stage: State,
+        substep: VerifySubstep | None,
+        round_num: int,
+    ) -> AgentStatus:
+        return wait_for_agent_with_heartbeat(
+            agent_id=agent_id,
+            timeout_sec=timeout_sec,
+            store=self.store,
+            repo_cfg=self.repo_cfg,
+            intake=intake,
+            state=state,
+            runner=self.runner,
+            stage=stage,
+            substep=substep,
+            round_num=round_num,
+            clock_fn=self.clock_fn,
+            wait_fn=self.heartbeat_wait_fn,
+        )
 
     def _save_state(self, state: RunState) -> None:
         state.updated_at = _utc_now_iso()
@@ -144,7 +178,15 @@ class FactoryEngine:
             try:
                 inspected = self.runner.inspect(agent_id)
                 wait_status = (
-                    self.runner.wait(agent_id, timeout_sec)
+                    self._wait_for_stage_agent(
+                        agent_id=agent_id,
+                        timeout_sec=timeout_sec,
+                        intake=intake,
+                        state=state,
+                        stage=stage,
+                        substep=substep,
+                        round_num=round_num,
+                    )
                     if inspected.status.strip().lower() in _RUNNING_AGENT_STATUSES
                     else inspected
                 )
@@ -190,7 +232,15 @@ class FactoryEngine:
             )
             self._save_state(state)
             try:
-                wait_status = self.runner.wait(agent_id, timeout_sec)
+                wait_status = self._wait_for_stage_agent(
+                    agent_id=agent_id,
+                    timeout_sec=timeout_sec,
+                    intake=intake,
+                    state=state,
+                    stage=stage,
+                    substep=substep,
+                    round_num=round_num,
+                )
             except RunnerError as exc:
                 with contextlib.suppress(RunnerError):
                     self.runner.stop(agent_id)

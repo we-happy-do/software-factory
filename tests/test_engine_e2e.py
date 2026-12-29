@@ -7,6 +7,8 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -89,8 +91,10 @@ class StubRunner:
         self.agents: dict[str, AgentStatus] = {}
         self.agent_logs: dict[str, str] = {}
         self.wait_hooks: dict[str, Callable[[], AgentStatus]] = {}
+        self.wait_calls: list[tuple[str, int]] = []
         self.sent_messages: list[tuple[str, str, str]] = []
         self.send_error: Exception | None = None
+        self.send_hook: Callable[[str, str, str], None] | None = None
         self._seq = 0
 
     def launch(self, spec: AgentLaunchSpec) -> str:
@@ -116,7 +120,7 @@ class StubRunner:
         return agent_id
 
     def wait(self, agent_id: str, timeout_sec: int) -> AgentStatus:
-        del timeout_sec
+        self.wait_calls.append((agent_id, timeout_sec))
         if agent_id in self.wait_hooks:
             status = self.wait_hooks.pop(agent_id)()
             self.agents[agent_id] = status
@@ -139,6 +143,8 @@ class StubRunner:
 
     def send_message(self, agent_id: str, message: str, *, behavior: str = "queue") -> None:
         self.sent_messages.append((agent_id, message, behavior))
+        if self.send_hook is not None:
+            self.send_hook(agent_id, message, behavior)
         if self.send_error is not None:
             raise self.send_error
 
@@ -2801,6 +2807,547 @@ class TestFactoryEngineE2E(unittest.TestCase):
             redacted_err = str(ctx.exception)
             self.assertNotIn("s3cr3t-token", redacted_err)
             self.assertIn("https://***@example.com/org/repo.git/", redacted_err)
+
+    def test_e2e_heartbeat_sent_for_long_new_stages_and_skipped_for_short_or_disabled(self) -> None:
+        # Scenario A: long IMPLEMENTING, VERIFYING(AUDIT_AND_WIKI), REVIEWING emit 1 heartbeat each;
+        # short PLANNING emits 0 heartbeats; MERGED still sent at end; budgets/state.json/desktop untouched.
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-long-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(
+                target_repo, run_id="20261229-090000-hb-long", ui_touched=False
+            )
+            state.caller_agent_id = "agt-caller-hb"
+            store.save_state(state)
+
+            clock = _E2EHeartbeatClock(start=1000.0)
+            hb_events: list[threading.Event] = []
+            state_json_unchanged: list[bool] = []
+
+            def _make_long_wait_hook(agent_id: str) -> Callable[[], AgentStatus]:
+                def _hook() -> AgentStatus:
+                    self.assertTrue(clock.wait_until_registered(timeout=2.0))
+                    ev = threading.Event()
+                    hb_events.append(ev)
+                    before_json = (store.run_dir / "state.json").read_text(encoding="utf-8")
+                    clock.advance(300.0)
+                    self.assertTrue(ev.wait(timeout=2.0))
+                    after_json = (store.run_dir / "state.json").read_text(encoding="utf-8")
+                    state_json_unchanged.append(before_json == after_json)
+                    return AgentStatus(agent_id=agent_id, status="idle", exit_code=0)
+
+                return _hook
+
+            runner: StubRunner | None = None
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                assert runner is not None
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    # Short stage (0s): do not advance clock -> 0 heartbeats
+                    return {"status": "completed", "commit_message": "feat(demo): heartbeat long stages"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text("# Demo Repo\nhb-long\n", encoding="utf-8")
+                    runner.wait_hooks[agent_id] = _make_long_wait_hook(agent_id)
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    runner.wait_hooks[agent_id] = _make_long_wait_hook(agent_id)
+                    return {"status": "passed", "commit_message": "feat(demo): heartbeat long stages"}
+                if stage == "reviewing":
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    runner.wait_hooks[agent_id] = _make_long_wait_hook(agent_id)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            runner = StubRunner(handle_agent)
+
+            def _on_send(_aid: str, msg: str, _beh: str) -> None:
+                if msg.startswith("[factory-notify] HEARTBEAT") and hb_events:
+                    hb_events[-1].set()
+
+            runner.send_hook = _on_send
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(
+                store,
+                repo_cfg,
+                runner,
+                scm,
+                sleep_fn=lambda _: None,
+                clock_fn=clock.now,
+                heartbeat_wait_fn=clock.wait_fn,
+            )
+
+            with mock.patch("factory.reporting.send_desktop_notification") as mock_desktop:
+                final_state = engine.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(state_json_unchanged, [True, True, True])
+            self.assertEqual(final_state.budgets.dev_fix_rounds, 0)
+            self.assertEqual(final_state.budgets.review_rounds, 0)
+            self.assertEqual(final_state.budgets.local_fix_rounds, 0)
+            self.assertEqual(final_state.budgets.ci_fix_rounds, 0)
+            self.assertEqual(final_state.budgets.rebase_rounds, 0)
+            # Only final MERGED triggers desktop notification (never heartbeats)
+            mock_desktop.assert_called_once()
+
+            self.assertEqual(len(runner.sent_messages), 4)
+            hb_msgs = [m for _, m, _ in runner.sent_messages[:3]]
+            merged_caller, merged_msg, merged_beh = runner.sent_messages[3]
+            self.assertEqual(merged_caller, "agt-caller-hb")
+            self.assertEqual(merged_beh, "queue")
+            self.assertTrue(merged_msg.startswith("[factory-notify] MERGED"))
+
+            for msg in hb_msgs:
+                self.assertTrue(msg.startswith("[factory-notify] HEARTBEAT"))
+                self.assertIn("repo=demo", msg)
+                self.assertIn("run_id=20261229-090000-hb-long", msg)
+                self.assertIn("Round: 1", msg)
+                self.assertIn("本次等待耗时（单调时钟）", msg)
+                self.assertIn("300s", msg)
+            self.assertIn("Stage: IMPLEMENTING", hb_msgs[0])
+            self.assertIn("Stage: VERIFYING/AUDIT_AND_WIKI", hb_msgs[1])
+            self.assertIn("Stage: REVIEWING", hb_msgs[2])
+            self.assertIsNotNone(final_state.pr_url)
+            self.assertIn(final_state.pr_url, hb_msgs[2])
+
+        # Scenario B: disabled via caller_agent_id=None, heartbeat_interval_sec=0, or legacy paseo_notify_events
+        disabled_cases: list[tuple[str, str | None, int, list[str] | None, int]] = [
+            ("no_caller", None, 300, None, 0),
+            ("interval_zero", "agt-caller-off", 0, None, 1),
+            (
+                "legacy_events_without_heartbeat",
+                "agt-caller-legacy",
+                300,
+                ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+                1,
+            ),
+        ]
+        def _make_off_handler(
+            case_label: str, case_clock: _E2EHeartbeatClock, runner_box: list[StubRunner]
+        ) -> Callable[[AgentLaunchSpec, Path, str], dict[str, Any]]:
+            def _handle_off(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": f"feat(demo): {case_label}"}
+                if stage == "implementing":
+                    (wt / "README.md").write_text(f"# Demo Repo\n{case_label}\n", encoding="utf-8")
+
+                    def _long_off() -> AgentStatus:
+                        case_clock.advance(600.0)
+                        return AgentStatus(agent_id=agent_id, status="idle", exit_code=0)
+
+                    runner_box[0].wait_hooks[agent_id] = _long_off
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": f"feat(demo): {case_label}"}
+                if stage == "reviewing":
+                    head = current_head_sha(wt)
+                    csr_dir = result_path.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            return _handle_off
+
+        for label, caller_id, interval_sec, notify_events, expected_total_msgs in disabled_cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory(prefix=f"factory-e2e-hb-off-{label}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                repo_cfg.heartbeat_interval_sec = interval_sec
+                if notify_events is not None:
+                    repo_cfg.paseo_notify_events = notify_events
+                store, _, state = _seed_frozen_run(
+                    target_repo, run_id=f"20261229-090100-off-{label}", ui_touched=False
+                )
+                state.caller_agent_id = caller_id
+                store.save_state(state)
+
+                clock = _E2EHeartbeatClock(start=0.0)
+                runner_box: list[StubRunner] = []
+                runner_off = StubRunner(_make_off_handler(label, clock, runner_box))
+                runner_box.append(runner_off)
+                engine_off = FactoryEngine(
+                    store,
+                    repo_cfg,
+                    runner_off,
+                    StubSCM(origin_bare),
+                    sleep_fn=lambda _: None,
+                    clock_fn=clock.now,
+                    heartbeat_wait_fn=clock.wait_fn,
+                )
+                final_off = engine_off.run_until_pause()
+                self.assertEqual(final_off.state, State.MERGED)
+                hb_count = sum(1 for _, m, _ in runner_off.sent_messages if "[factory-notify] HEARTBEAT" in m)
+                self.assertEqual(hb_count, 0)
+                self.assertEqual(len(runner_off.sent_messages), expected_total_msgs)
+
+    def test_e2e_heartbeat_crash_recovery_reattach_running_vs_settled_without_relaunch(self) -> None:
+        # Subcase A: reattach still-running active_agent -> 0 relaunch, fresh wait timer (300s, no catch-up), MERGED
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-reattach-run-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(
+                target_repo, run_id="20261229-090200-reattach-run", ui_touched=False
+            )
+            _git(target_repo, "checkout", "-b", "factory/reattach-run")
+            (target_repo / "README.md").write_text("# Demo Repo\nreattach running\n", encoding="utf-8")
+
+            result_path = store.results_dir / "implementing-r1.json"
+            result_path.write_text(
+                json.dumps({"status": "completed", "modified_working_tree": True}), encoding="utf-8"
+            )
+            state.state = State.IMPLEMENTING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/reattach-run"
+            state.created_worktree_by_factory = False
+            state.commit_message = "fix(core): reattach running heartbeat"
+            state.caller_agent_id = "agt-caller-reattach"
+            state.active_agent = ActiveAgentRef(
+                agent_id="preexisting-running-99",
+                state=State.IMPLEMENTING,
+                substep=None,
+                round_num=1,
+                provider="codex",
+                result_path=str(result_path),
+                launched_at="2020-01-01T00:00:00Z",
+            )
+            store.save_state(state)
+
+            clock = _E2EHeartbeatClock(start=5000.0)
+            hb_seen = threading.Event()
+
+            def _handle_post_reattach(spec: AgentLaunchSpec, res_p: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                stage = spec.labels["factory_stage"]
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "fix(core): reattach running heartbeat"}
+                if stage == "reviewing":
+                    head = current_head_sha(Path(spec.cwd))
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected launch for stage {stage}")
+
+            runner = StubRunner(_handle_post_reattach)
+            runner.agents["preexisting-running-99"] = AgentStatus(
+                agent_id="preexisting-running-99", status="running"
+            )
+
+            def _reattach_wait() -> AgentStatus:
+                self.assertTrue(clock.wait_until_registered(timeout=2.0))
+                clock.advance(300.0)
+                self.assertTrue(hb_seen.wait(timeout=2.0))
+                return AgentStatus(agent_id="preexisting-running-99", status="idle", exit_code=0)
+
+            runner.wait_hooks["preexisting-running-99"] = _reattach_wait
+            runner.send_hook = lambda _aid, msg, _beh: (
+                hb_seen.set() if msg.startswith("[factory-notify] HEARTBEAT") else None
+            )
+
+            engine = FactoryEngine(
+                store,
+                repo_cfg,
+                runner,
+                StubSCM(origin_bare),
+                sleep_fn=lambda _: None,
+                clock_fn=clock.now,
+                heartbeat_wait_fn=clock.wait_fn,
+            )
+            final_state = engine.run_until_pause()
+
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(runner.launch_count_for_stage("implementing"), 0)
+            hb_msgs = [m for _, m, _ in runner.sent_messages if m.startswith("[factory-notify] HEARTBEAT")]
+            self.assertEqual(len(hb_msgs), 1)
+            self.assertIn("Stage: IMPLEMENTING", hb_msgs[0])
+            self.assertIn("5m00s (300s)", hb_msgs[0])
+
+        # Subcase B: reattach already-settled active_agent -> runner.wait NOT called, 0 heartbeats, 0 relaunch
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-reattach-idle-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(
+                target_repo, run_id="20261229-090300-reattach-idle", ui_touched=False
+            )
+            _git(target_repo, "checkout", "-b", "factory/reattach-idle")
+            (target_repo / "README.md").write_text("# Demo Repo\nreattach idle\n", encoding="utf-8")
+
+            result_path = store.results_dir / "implementing-r1.json"
+            result_path.write_text(
+                json.dumps({"status": "completed", "modified_working_tree": True}), encoding="utf-8"
+            )
+            state.state = State.IMPLEMENTING
+            state.worktree_path = str(target_repo)
+            state.branch = "factory/reattach-idle"
+            state.created_worktree_by_factory = False
+            state.commit_message = "fix(core): reattach idle"
+            state.caller_agent_id = "agt-caller-idle"
+            state.active_agent = ActiveAgentRef(
+                agent_id="preexisting-idle-77",
+                state=State.IMPLEMENTING,
+                substep=None,
+                round_num=1,
+                provider="codex",
+                result_path=str(result_path),
+                launched_at="2020-01-01T00:00:00Z",
+            )
+            store.save_state(state)
+
+            clock_idle = _E2EHeartbeatClock(start=0.0)
+
+            def _handle_idle(spec: AgentLaunchSpec, res_p: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                stage = spec.labels["factory_stage"]
+                if stage == "verifying_audit":
+                    return {"status": "passed", "commit_message": "fix(core): reattach idle"}
+                if stage == "reviewing":
+                    head = current_head_sha(Path(spec.cwd))
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected launch for stage {stage}")
+
+            runner_idle = StubRunner(_handle_idle)
+            runner_idle.agents["preexisting-idle-77"] = AgentStatus(
+                agent_id="preexisting-idle-77", status="idle", exit_code=0
+            )
+            engine_idle = FactoryEngine(
+                store,
+                repo_cfg,
+                runner_idle,
+                StubSCM(origin_bare),
+                sleep_fn=lambda _: None,
+                clock_fn=clock_idle.now,
+                heartbeat_wait_fn=clock_idle.wait_fn,
+            )
+            final_idle = engine_idle.run_until_pause()
+
+            self.assertEqual(final_idle.state, State.MERGED)
+            self.assertEqual(runner_idle.launch_count_for_stage("implementing"), 0)
+            self.assertNotIn("preexisting-idle-77", [aid for aid, _ in runner_idle.wait_calls])
+            hb_msgs_idle = [m for _, m, _ in runner_idle.sent_messages if m.startswith("[factory-notify] HEARTBEAT")]
+            self.assertEqual(hb_msgs_idle, [])
+
+    def test_e2e_heartbeat_timeout_runner_error_and_blocked_callback_preserve_semantics(self) -> None:
+        # Subcase A: STAGE_TIMEOUT with blocked heartbeat callback -> immediate exit, stop(), ESCALATED, cancel future
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-timeout-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            repo_cfg.runner.stage_timeout_sec = 777
+            store, _, state = _seed_frozen_run(
+                target_repo, run_id="20261229-090400-hb-timeout", ui_touched=False
+            )
+            state.caller_agent_id = "agt-caller-timeout"
+            store.save_state(state)
+
+            clock_a = _E2EHeartbeatClock(start=0.0)
+            hb_entered = threading.Event()
+            hb_release = threading.Event()
+            impl_agent_ids: list[str] = []
+            runner_a: StubRunner | None = None
+
+            def _handle_timeout(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del result_path
+                assert runner_a is not None
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): timeout case"}
+                if stage == "implementing":
+                    impl_agent_ids.append(agent_id)
+
+                    def _wait_timeout() -> AgentStatus:
+                        self.assertTrue(clock_a.wait_until_registered(timeout=2.0))
+                        clock_a.advance(300.0)
+                        self.assertTrue(hb_entered.wait(timeout=2.0))
+                        return AgentStatus(agent_id=agent_id, status="timeout")
+
+                    runner_a.wait_hooks[agent_id] = _wait_timeout
+                    return {"status": "completed", "modified_working_tree": False}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            runner_a = StubRunner(_handle_timeout)
+
+            def _block_hb_only(_aid: str, msg: str, _beh: str) -> None:
+                if msg.startswith("[factory-notify] HEARTBEAT"):
+                    hb_entered.set()
+                    hb_release.wait(timeout=5.0)
+
+            runner_a.send_hook = _block_hb_only
+            engine_a = FactoryEngine(
+                store,
+                repo_cfg,
+                runner_a,
+                StubSCM(origin_bare),
+                sleep_fn=lambda _: None,
+                clock_fn=clock_a.now,
+                heartbeat_wait_fn=clock_a.wait_fn,
+            )
+
+            # Must complete while hb_release is STILL unset (does not block on inflight heartbeat)
+            final_a = engine_a.run_until_pause()
+
+            self.assertEqual(final_a.state, State.ESCALATED)
+            self.assertIsNotNone(final_a.escalation)
+            assert final_a.escalation is not None
+            self.assertEqual(final_a.escalation.code, "STAGE_TIMEOUT")
+            self.assertEqual(len(impl_agent_ids), 1)
+            impl_aid = impl_agent_ids[0]
+            self.assertIn((impl_aid, 777), runner_a.wait_calls)
+            self.assertIn(impl_aid, runner_a.stopped)
+            self.assertTrue((store.run_dir / "escalation-report.md").is_file())
+            self.assertTrue(
+                any(m.startswith("[factory-notify] ESCALATED") for _, m, _ in runner_a.sent_messages)
+            )
+
+            # Release blocked heartbeat and advance clock -> no additional heartbeats scheduled
+            hb_count_before = sum(
+                1 for _, m, _ in runner_a.sent_messages if m.startswith("[factory-notify] HEARTBEAT")
+            )
+            self.assertEqual(hb_count_before, 1)
+            hb_release.set()
+            clock_a.advance(900.0)
+            threading.Event().wait(0.05)
+            hb_count_after = sum(
+                1 for _, m, _ in runner_a.sent_messages if m.startswith("[factory-notify] HEARTBEAT")
+            )
+            self.assertEqual(hb_count_after, 1)
+            engine_a.abort("cleanup")
+
+        # Subcase B: runner.wait raises RunnerError after a failed heartbeat -> stop(), ESCALATED, cancel future
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-rerr-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, state = _seed_frozen_run(
+                target_repo, run_id="20261229-090500-hb-rerr", ui_touched=False
+            )
+            state.caller_agent_id = "agt-caller-rerr"
+            store.save_state(state)
+
+            clock_b = _E2EHeartbeatClock(start=0.0)
+            hb_failed = threading.Event()
+            impl_agent_ids_b: list[str] = []
+            runner_b: StubRunner | None = None
+
+            def _handle_rerr(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del result_path
+                assert runner_b is not None
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    return {"status": "completed", "commit_message": "feat(demo): runner error case"}
+                if stage == "implementing":
+                    impl_agent_ids_b.append(agent_id)
+
+                    def _wait_raise() -> AgentStatus:
+                        self.assertTrue(clock_b.wait_until_registered(timeout=2.0))
+                        clock_b.advance(300.0)
+                        self.assertTrue(hb_failed.wait(timeout=2.0))
+                        raise RunnerError("daemon lost", code="RUNNER_UNAVAILABLE")
+
+                    runner_b.wait_hooks[agent_id] = _wait_raise
+                    return {"status": "completed", "modified_working_tree": False}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            runner_b = StubRunner(_handle_rerr)
+
+            def _fail_hb_send(_aid: str, msg: str, _beh: str) -> None:
+                if msg.startswith("[factory-notify] HEARTBEAT"):
+                    hb_failed.set()
+                    raise RunnerError("paseo hb unavailable", code="RUNNER_UNAVAILABLE")
+
+            runner_b.send_hook = _fail_hb_send
+            engine_b = FactoryEngine(
+                store,
+                repo_cfg,
+                runner_b,
+                StubSCM(origin_bare),
+                sleep_fn=lambda _: None,
+                clock_fn=clock_b.now,
+                heartbeat_wait_fn=clock_b.wait_fn,
+            )
+
+            final_b = engine_b.run_until_pause()
+
+            self.assertEqual(final_b.state, State.ESCALATED)
+            self.assertIsNotNone(final_b.escalation)
+            assert final_b.escalation is not None
+            self.assertEqual(final_b.escalation.code, "RUNNER_UNAVAILABLE")
+            self.assertEqual(len(impl_agent_ids_b), 1)
+            self.assertIn(impl_agent_ids_b[0], runner_b.stopped)
+            self.assertEqual(final_b.budgets.dev_fix_rounds, 0)
+            self.assertEqual(final_b.budgets.review_rounds, 0)
+            notify_log = store.logs_dir / "notify.log"
+            self.assertTrue(notify_log.is_file())
+            log_text = notify_log.read_text(encoding="utf-8")
+            self.assertIn("event=HEARTBEAT", log_text)
+            self.assertIn("paseo hb unavailable", log_text)
+
+            # Advance clock after failure -> no new heartbeats
+            hb_before_b = sum(
+                1 for _, m, _ in runner_b.sent_messages if m.startswith("[factory-notify] HEARTBEAT")
+            )
+            self.assertEqual(hb_before_b, 1)
+            clock_b.advance(900.0)
+            threading.Event().wait(0.05)
+            hb_after_b = sum(
+                1 for _, m, _ in runner_b.sent_messages if m.startswith("[factory-notify] HEARTBEAT")
+            )
+            self.assertEqual(hb_after_b, 1)
+            engine_b.abort("cleanup")
+
+
+class _E2EHeartbeatClock:
+    """Deterministic manual monotonic clock + condition-backed wait_fn for E2E heartbeat tests."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self._now = float(start)
+        self._cond = threading.Condition()
+        self._active_waiters: list[tuple[threading.Event, float]] = []
+
+    def now(self) -> float:
+        with self._cond:
+            return self._now
+
+    def advance(self, delta: float) -> float:
+        with self._cond:
+            self._now += float(delta)
+            self._cond.notify_all()
+            return self._now
+
+    def wait_until_registered(self, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not any(not ev.is_set() for ev, _ in self._active_waiters):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(0.01, remaining))
+            return True
+
+    def wait_fn(self, stop_event: threading.Event, delay: float) -> bool:
+        with self._cond:
+            target = self._now + float(delay)
+            entry = (stop_event, target)
+            self._active_waiters.append(entry)
+            self._cond.notify_all()
+            try:
+                while not stop_event.is_set() and self._now < target:
+                    self._cond.wait(timeout=0.005)
+                return stop_event.is_set()
+            finally:
+                self._active_waiters.remove(entry)
 
 
 if __name__ == "__main__":

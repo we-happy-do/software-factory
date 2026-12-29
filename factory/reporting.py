@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import shlex
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from factory.models import IntakeSpec, RepoConfig, RunState
+from factory.models import AgentStatus, IntakeSpec, RepoConfig, RunState
 from factory.notify import send_desktop_notification
 from factory.runner.base import AgentRunner, RunnerError
-from factory.states import PAUSED_STATES, State
+from factory.states import PAUSED_STATES, State, VerifySubstep
 from factory.store import RunStore
 
 PASEO_NOTIFY_MAX_CHARS: int = 1500
@@ -20,9 +24,37 @@ _GUARDRAIL_FOOTER: str = (
     "等待用户明确决策；严禁未经用户确认自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。"
 )
 
+_HEARTBEAT_GUARDRAIL_FOOTER: str = (
+    "操作纪律（只读心跳）：本心跳仅表示后台内核仍在等待当前阶段完成，不代表已产生新进展，也无需人工决策；"
+    "请仅向用户简洁汇报当前等待状态，严禁自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。"
+)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_wait_elapsed(elapsed_sec: float | int) -> str:
+    total = max(0, int(elapsed_sec))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, seconds = divmod(total, 60)
+        return f"{minutes}m{seconds:02d}s ({total}s)"
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours}h{minutes:02d}m{seconds:02d}s ({total}s)"
+
+
+def _append_notify_error(store: RunStore, event: str, caller_id: str, exc: Exception) -> None:
+    log_line = (
+        f"[{_utc_now_iso()}] event={event} caller_agent_id={caller_id} "
+        f"error={type(exc).__name__}: {exc}\n"
+    )
+    with contextlib.suppress(OSError):
+        store.logs_dir.mkdir(parents=True, exist_ok=True)
+        with (store.logs_dir / "notify.log").open("a", encoding="utf-8") as fh:
+            fh.write(log_line)
 
 
 def write_report(path: Path, content: str) -> Path:
@@ -108,52 +140,89 @@ def render_paseo_callback_message(
     run_dir: Path,
     *,
     report_path: Path | None = None,
+    stage: State | str | None = None,
+    substep: VerifySubstep | str | None = None,
+    round_num: int | None = None,
+    wait_elapsed_sec: float | int | None = None,
 ) -> str:
     """Render a bounded `[factory-notify]` callback preserving header, paths, and guardrail footer."""
-    fixed_prefix_lines = [
-        f"[factory-notify] {event} | repo={state.repo_name} | run_id={state.run_id}",
-        f"State: {state.state.value}",
-        f"Run Dir: {run_dir}",
-    ]
-    if state.pr_url:
-        if state.pr_number is not None:
-            fixed_prefix_lines.append(f"PR: #{state.pr_number} ({state.pr_url})")
+    if event == "HEARTBEAT":
+        if stage is None:
+            stage_str = state.state.value
+        elif isinstance(stage, State):
+            stage_str = stage.value
         else:
-            fixed_prefix_lines.append(f"PR: {state.pr_url}")
-    if report_path is not None:
-        fixed_prefix_lines.append(f"Report: {report_path}")
+            stage_str = str(stage)
+        if substep is None:
+            substep_str: str | None = None
+        elif isinstance(substep, VerifySubstep):
+            substep_str = substep.value
+        else:
+            substep_str = str(substep).strip() or None
+        stage_line = f"Stage: {stage_str}/{substep_str}" if substep_str else f"Stage: {stage_str}"
+        fixed_prefix_lines = [
+            f"[factory-notify] HEARTBEAT | repo={state.repo_name} | run_id={state.run_id}",
+            stage_line,
+        ]
+        if round_num is not None:
+            fixed_prefix_lines.append(f"Round: {round_num}")
+        if wait_elapsed_sec is not None:
+            fixed_prefix_lines.append(
+                f"本次等待耗时（单调时钟）: {_format_wait_elapsed(wait_elapsed_sec)}"
+            )
+        fixed_prefix_lines.append(f"Run Dir: {run_dir}")
+        if state.pr_url:
+            if state.pr_number is not None:
+                fixed_prefix_lines.append(f"PR: #{state.pr_number} ({state.pr_url})")
+            else:
+                fixed_prefix_lines.append(f"PR: {state.pr_url}")
+        detail_lines: list[str] = [f"Title: {intake.title}"]
+        suffix = _HEARTBEAT_GUARDRAIL_FOOTER
+    else:
+        fixed_prefix_lines = [
+            f"[factory-notify] {event} | repo={state.repo_name} | run_id={state.run_id}",
+            f"State: {state.state.value}",
+            f"Run Dir: {run_dir}",
+        ]
+        if state.pr_url:
+            if state.pr_number is not None:
+                fixed_prefix_lines.append(f"PR: #{state.pr_number} ({state.pr_url})")
+            else:
+                fixed_prefix_lines.append(f"PR: {state.pr_url}")
+        if report_path is not None:
+            fixed_prefix_lines.append(f"Report: {report_path}")
 
-    detail_lines: list[str] = [f"Title: {intake.title}"]
-    if event in {"WAITING_HUMAN", "ESCALATED"} or state.escalation is not None:
-        esc = state.escalation
-        if esc is not None:
-            detail_lines.append(f"Code: {esc.code}")
-            detail_lines.append(f"Reason: {esc.reason}")
-            if esc.evidence_paths:
-                detail_lines.append("Evidence: " + ", ".join(esc.evidence_paths))
-        elif state.last_error_summary:
-            detail_lines.append(f"Summary: {state.last_error_summary}")
-    elif event == "MERGED":
-        if state.branch:
-            detail_lines.append(f"Branch: {state.branch}")
-        merge_sha = next(
-            (
-                str(e["merge_commit_sha"])
-                for e in reversed(state.history)
-                if e.get("event") == "merged" and e.get("merge_commit_sha")
-            ),
-            "",
-        )
-        if merge_sha:
-            detail_lines.append(f"Merge Commit: {merge_sha}")
-    elif event == "PR_OPENED":
-        if state.branch:
-            detail_lines.append(f"Branch: {state.branch}")
-        if state.head_sha:
-            detail_lines.append(f"HEAD: {state.head_sha}")
+        detail_lines = [f"Title: {intake.title}"]
+        if event in {"WAITING_HUMAN", "ESCALATED"} or state.escalation is not None:
+            esc = state.escalation
+            if esc is not None:
+                detail_lines.append(f"Code: {esc.code}")
+                detail_lines.append(f"Reason: {esc.reason}")
+                if esc.evidence_paths:
+                    detail_lines.append("Evidence: " + ", ".join(esc.evidence_paths))
+            elif state.last_error_summary:
+                detail_lines.append(f"Summary: {state.last_error_summary}")
+        elif event == "MERGED":
+            if state.branch:
+                detail_lines.append(f"Branch: {state.branch}")
+            merge_sha = next(
+                (
+                    str(e["merge_commit_sha"])
+                    for e in reversed(state.history)
+                    if e.get("event") == "merged" and e.get("merge_commit_sha")
+                ),
+                "",
+            )
+            if merge_sha:
+                detail_lines.append(f"Merge Commit: {merge_sha}")
+        elif event == "PR_OPENED":
+            if state.branch:
+                detail_lines.append(f"Branch: {state.branch}")
+            if state.head_sha:
+                detail_lines.append(f"HEAD: {state.head_sha}")
+        suffix = _GUARDRAIL_FOOTER
 
     prefix = "\n".join(fixed_prefix_lines)
-    suffix = _GUARDRAIL_FOOTER
     details = "\n".join(detail_lines)
 
     # Layout: "{prefix}\n{details}\n\n{suffix}" -> separator overhead is 3 chars.
@@ -182,10 +251,16 @@ def notify_paseo_caller(
     state: RunState,
     runner: AgentRunner,
     report_path: Path | None = None,
+    stage: State | str | None = None,
+    substep: VerifySubstep | str | None = None,
+    round_num: int | None = None,
+    wait_elapsed_sec: float | int | None = None,
 ) -> bool:
     """Best-effort asynchronous callback to the originating Paseo session; never raises."""
     caller_id = (state.caller_agent_id or "").strip()
     if not caller_id:
+        return False
+    if event == "HEARTBEAT" and repo_cfg.heartbeat_interval_sec <= 0:
         return False
     if event not in repo_cfg.paseo_notify_events:
         return False
@@ -194,21 +269,100 @@ def notify_paseo_caller(
         return False
 
     message = render_paseo_callback_message(
-        event, intake, state, store.run_dir, report_path=report_path
+        event,
+        intake,
+        state,
+        store.run_dir,
+        report_path=report_path,
+        stage=stage,
+        substep=substep,
+        round_num=round_num,
+        wait_elapsed_sec=wait_elapsed_sec,
     )
     try:
         sender(caller_id, message, behavior="queue")
         return True
     except (RunnerError, OSError) as exc:
-        log_line = (
-            f"[{_utc_now_iso()}] event={event} caller_agent_id={caller_id} "
-            f"error={type(exc).__name__}: {exc}\n"
-        )
-        with contextlib.suppress(OSError):
-            store.logs_dir.mkdir(parents=True, exist_ok=True)
-            with (store.logs_dir / "notify.log").open("a", encoding="utf-8") as fh:
-                fh.write(log_line)
+        _append_notify_error(store, event, caller_id, exc)
         return False
+
+
+def wait_for_agent_with_heartbeat(
+    *,
+    agent_id: str,
+    timeout_sec: int,
+    store: RunStore,
+    repo_cfg: RepoConfig,
+    intake: IntakeSpec,
+    state: RunState,
+    runner: AgentRunner,
+    stage: State,
+    substep: VerifySubstep | None,
+    round_num: int,
+    clock_fn: Callable[[], float] = time.monotonic,
+    wait_fn: Callable[[threading.Event, float], bool] | None = None,
+) -> AgentStatus:
+    """Wait on a stage agent once while emitting cancellable, rate-limited Paseo heartbeats."""
+    interval_sec = repo_cfg.heartbeat_interval_sec
+    caller_id = (state.caller_agent_id or "").strip()
+    if (
+        interval_sec <= 0
+        or "HEARTBEAT" not in repo_cfg.paseo_notify_events
+        or not caller_id
+        or not callable(getattr(runner, "send_message", None))
+    ):
+        return runner.wait(agent_id, timeout_sec)
+
+    state_snapshot = copy.deepcopy(state)
+    cfg_snapshot = copy.deepcopy(repo_cfg)
+    intake_snapshot = copy.deepcopy(intake)
+    wait_started_at = clock_fn()
+    stop_event = threading.Event()
+    effective_wait = wait_fn if wait_fn is not None else (lambda ev, sec: ev.wait(sec))
+
+    def _heartbeat_loop() -> None:
+        next_tick = wait_started_at + interval_sec
+        while not stop_event.is_set():
+            delay = next_tick - clock_fn()
+            if delay > 0 and (effective_wait(stop_event, delay) or stop_event.is_set()):
+                break
+            if stop_event.is_set():
+                break
+            now = clock_fn()
+            if now < next_tick:
+                continue
+            elapsed = max(0.0, now - wait_started_at)
+            try:
+                notify_paseo_caller(
+                    "HEARTBEAT",
+                    store=store,
+                    repo_cfg=cfg_snapshot,
+                    intake=intake_snapshot,
+                    state=state_snapshot,
+                    runner=runner,
+                    stage=stage,
+                    substep=substep,
+                    round_num=round_num,
+                    wait_elapsed_sec=elapsed,
+                )
+            except Exception as exc:
+                _append_notify_error(store, "HEARTBEAT", caller_id, exc)
+            if stop_event.is_set():
+                break
+            after_send = clock_fn()
+            steps = int((after_send - wait_started_at) // interval_sec) + 1
+            next_tick = wait_started_at + steps * interval_sec
+
+    thread = threading.Thread(
+        target=_heartbeat_loop,
+        name=f"factory-heartbeat-{state_snapshot.run_id}",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        return runner.wait(agent_id, timeout_sec)
+    finally:
+        stop_event.set()
 
 
 def finalize_run_reports_and_notify(

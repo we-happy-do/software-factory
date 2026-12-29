@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory.cmd_runner import CommandResult, load_safe_env_template, run_logged_command
+from factory.engine import FactoryEngine
 from factory.models import (
     DesignRef,
     EscalationInfo,
@@ -580,6 +581,293 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(cfg.runner.default_thinking, "medium")
             self.assertEqual(cfg.runner.stage_overrides["planning"], {"thinking": "high"})
 
+    def test_example_config_implementing_timeout_merge_and_resolution(self) -> None:
+        non_overridden_stages = (
+            "verifying_audit",
+            "verifying_visual",
+            "reviewing",
+            "resolving",
+            "local_fixing",
+            "ci_fixing",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            nonexistent = tmp_path / "nonexistent-repos.json"
+            user_cfg_path = tmp_path / "user-repos.json"
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+            intake = _sample_intake(target_repo)
+            store = RunStore(tmp_path / "run-resolve")
+
+            def _resolve(cfg: RepoConfig, stage_key: str) -> tuple[str, str | None, str | None, str | None, int]:
+                engine = FactoryEngine(store, cfg, mock.MagicMock(), mock.MagicMock())
+                return engine._resolve_runner_params(intake, stage_key)
+
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                # 1. Layer 1 only (real EXAMPLE_CONFIG_PATH + nonexistent user config)
+                layer1_cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(layer1_cfg.runner.stage_timeout_sec, 1800)
+                self.assertEqual(layer1_cfg.budgets.max_review_rounds, 3)
+                self.assertEqual(layer1_cfg.runner.default_thinking, "medium")
+                self.assertEqual(layer1_cfg.runner.stage_overrides["planning"], {"thinking": "high"})
+                self.assertEqual(layer1_cfg.runner.stage_overrides["implementing"], {"timeout_sec": 5400})
+
+                _, _, impl_thinking, _, impl_timeout = _resolve(layer1_cfg, "implementing")
+                self.assertEqual(impl_timeout, 5400)
+                self.assertEqual(impl_thinking, "medium")
+
+                _, _, plan_thinking, _, plan_timeout = _resolve(layer1_cfg, "planning")
+                self.assertEqual(plan_timeout, 1800)
+                self.assertEqual(plan_thinking, "high")
+
+                for stage_key in non_overridden_stages:
+                    with self.subTest(layer=1, stage=stage_key):
+                        self.assertEqual(layer1_cfg.runner.stage_overrides[stage_key], {})
+                        _, _, _, _, timeout_sec = _resolve(layer1_cfg, stage_key)
+                        self.assertEqual(timeout_sec, 1800)
+
+                # 2. Layer 2 global-only override (defaults.runner.stage_timeout_sec = 2400)
+                user_cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "defaults": {"runner": {"stage_timeout_sec": 2400}},
+                            "repos": {"demo": {"root": str(target_repo)}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                layer2_global_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(_resolve(layer2_global_cfg, "implementing")[4], 5400)
+                _, _, l2_plan_thinking, _, l2_plan_timeout = _resolve(layer2_global_cfg, "planning")
+                self.assertEqual(l2_plan_timeout, 2400)
+                self.assertEqual(l2_plan_thinking, "high")
+                for stage_key in non_overridden_stages:
+                    with self.subTest(layer="2-global", stage=stage_key):
+                        self.assertEqual(_resolve(layer2_global_cfg, stage_key)[4], 2400)
+
+                # 3. Layer 2 explicit stage override (implementing=3600, planning.timeout_sec=900 without thinking)
+                user_cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "defaults": {
+                                "runner": {
+                                    "stage_timeout_sec": 2400,
+                                    "stage_overrides": {
+                                        "implementing": {"timeout_sec": 3600},
+                                        "planning": {"timeout_sec": 900},
+                                    },
+                                }
+                            },
+                            "repos": {"demo": {"root": str(target_repo)}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                layer2_stage_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(_resolve(layer2_stage_cfg, "implementing")[4], 3600)
+                _, _, l2s_plan_thinking, _, l2s_plan_timeout = _resolve(layer2_stage_cfg, "planning")
+                self.assertEqual(l2s_plan_timeout, 900)
+                self.assertEqual(l2s_plan_thinking, "high")
+
+                # 4. Layer 2 per-repo override (repos.demo.runner.stage_overrides.implementing.timeout_sec = 4200)
+                user_cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "defaults": {
+                                "runner": {
+                                    "stage_timeout_sec": 2400,
+                                    "stage_overrides": {
+                                        "implementing": {"timeout_sec": 3600},
+                                    },
+                                }
+                            },
+                            "repos": {
+                                "demo": {
+                                    "root": str(target_repo),
+                                    "runner": {
+                                        "stage_overrides": {
+                                            "implementing": {"timeout_sec": 4200},
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                layer2_repo_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(_resolve(layer2_repo_cfg, "implementing")[4], 4200)
+
+                # 5. Layer 3 repo .factory/repo.json override (timeout_sec = 7200)
+                repo_override_path.write_text(
+                    json.dumps(
+                        {
+                            "runner": {
+                                "stage_overrides": {
+                                    "implementing": {"timeout_sec": 7200},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                layer3_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(_resolve(layer3_cfg, "implementing")[4], 7200)
+
+                # 6. Layer 3 explicit null reset (timeout_sec = None -> falls back to merged global 2400)
+                repo_override_path.write_text(
+                    json.dumps(
+                        {
+                            "runner": {
+                                "stage_overrides": {
+                                    "implementing": {"timeout_sec": None},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                layer3_null_cfg = load_repo_config(
+                    "demo",
+                    user_config_path=user_cfg_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+                self.assertEqual(_resolve(layer3_null_cfg, "implementing")[4], 2400)
+
+    def test_stage_timeout_validation_rejects_invalid_values_across_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            user_cfg_path = tmp_path / "user-repos.json"
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+
+            base_user_cfg = {
+                "version": 1,
+                "repos": {"demo": {"root": str(target_repo)}},
+            }
+
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                for bad_stage_timeout in (0, -1, True, False, "5400", 1.5):
+                    with self.subTest(layer=2, field="stage_overrides.implementing.timeout_sec", bad=bad_stage_timeout):
+                        if repo_override_path.exists():
+                            repo_override_path.unlink()
+                        user_cfg_path.write_text(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "defaults": {
+                                        "runner": {
+                                            "stage_overrides": {
+                                                "implementing": {"timeout_sec": bad_stage_timeout},
+                                            }
+                                        }
+                                    },
+                                    "repos": {"demo": {"root": str(target_repo)}},
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_repo_config(
+                                "demo",
+                                user_config_path=user_cfg_path,
+                                example_config_path=EXAMPLE_CONFIG_PATH,
+                            )
+
+                    with self.subTest(layer=3, field="stage_overrides.implementing.timeout_sec", bad=bad_stage_timeout):
+                        user_cfg_path.write_text(json.dumps(base_user_cfg), encoding="utf-8")
+                        repo_override_path.write_text(
+                            json.dumps(
+                                {
+                                    "runner": {
+                                        "stage_overrides": {
+                                            "implementing": {"timeout_sec": bad_stage_timeout},
+                                        }
+                                    }
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_repo_config(
+                                "demo",
+                                user_config_path=user_cfg_path,
+                                example_config_path=EXAMPLE_CONFIG_PATH,
+                            )
+
+                for bad_global_timeout in (0, -5, True, "1800"):
+                    with self.subTest(layer=2, field="stage_timeout_sec", bad=bad_global_timeout):
+                        if repo_override_path.exists():
+                            repo_override_path.unlink()
+                        user_cfg_path.write_text(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "defaults": {
+                                        "runner": {
+                                            "stage_timeout_sec": bad_global_timeout,
+                                        }
+                                    },
+                                    "repos": {"demo": {"root": str(target_repo)}},
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_repo_config(
+                                "demo",
+                                user_config_path=user_cfg_path,
+                                example_config_path=EXAMPLE_CONFIG_PATH,
+                            )
+
+                    with self.subTest(layer=3, field="stage_timeout_sec", bad=bad_global_timeout):
+                        user_cfg_path.write_text(json.dumps(base_user_cfg), encoding="utf-8")
+                        repo_override_path.write_text(
+                            json.dumps(
+                                {
+                                    "runner": {
+                                        "stage_timeout_sec": bad_global_timeout,
+                                    }
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ConfigError):
+                            load_repo_config(
+                                "demo",
+                                user_config_path=user_cfg_path,
+                                example_config_path=EXAMPLE_CONFIG_PATH,
+                            )
+
     def test_csr_auto_resolve_three_layer_merge_and_rejects_non_bool(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -693,12 +981,38 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 )
             self.assertEqual(
                 default_cfg.paseo_notify_events,
-                ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+                ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
             )
+            self.assertNotIn("PR_OPENED", default_cfg.paseo_notify_events)
 
             target_repo = tmp_path / "demo-repo"
             target_repo.mkdir()
             user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "notifications": {
+                                "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED"]
+                            }
+                        },
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            legacy_user_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(
+                legacy_user_cfg.paseo_notify_events,
+                ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+            )
+            self.assertNotIn("HEARTBEAT", legacy_user_cfg.paseo_notify_events)
+
             user_cfg_path.write_text(
                 json.dumps(
                     {
@@ -737,11 +1051,125 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             )
             self.assertEqual(empty_override_cfg.paseo_notify_events, [])
 
-            invalid_values: list[object] = [None, "MERGED", ["PLANNING"], ["merged"], [123], [""]]
+            invalid_values: list[object] = [
+                None,
+                "MERGED",
+                ["PLANNING"],
+                ["merged"],
+                ["heartbeat"],
+                [123],
+                [""],
+            ]
             for bad in invalid_values:
                 with self.subTest(bad_paseo_events=bad):
                     repo_override_path.write_text(
                         json.dumps({"notifications": {"paseo_events": bad}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+    def test_heartbeat_interval_sec_config_merge_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nonexistent = tmp_path / "nonexistent-repos.json"
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                default_cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(default_cfg.heartbeat_interval_sec, 300)
+
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+            user_cfg_path = tmp_path / "user-repos.json"
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"notifications": {"heartbeat_interval_sec": 120}},
+                        "repos": {"demo": {"root": str(target_repo)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            defaults_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(defaults_cfg.heartbeat_interval_sec, 120)
+            self.assertEqual(
+                defaults_cfg.paseo_notify_events,
+                ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
+            )
+
+            user_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {"notifications": {"heartbeat_interval_sec": 120}},
+                        "repos": {
+                            "demo": {
+                                "root": str(target_repo),
+                                "notifications": {"heartbeat_interval_sec": 60},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repo_user_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(repo_user_cfg.heartbeat_interval_sec, 60)
+
+            repo_override_dir = target_repo / ".factory"
+            repo_override_dir.mkdir()
+            repo_override_path = repo_override_dir / "repo.json"
+            repo_override_path.write_text(
+                json.dumps({"notifications": {"heartbeat_interval_sec": 0}}),
+                encoding="utf-8",
+            )
+            zero_override_cfg = load_repo_config(
+                "demo",
+                user_config_path=user_cfg_path,
+                example_config_path=EXAMPLE_CONFIG_PATH,
+            )
+            self.assertEqual(zero_override_cfg.heartbeat_interval_sec, 0)
+
+            invalid_values: list[object] = [-1, -300, True, False, 1.5, "300", None, [], {}]
+            for bad in invalid_values:
+                with self.subTest(layer="repo_override", bad_heartbeat_interval=bad):
+                    repo_override_path.write_text(
+                        json.dumps({"notifications": {"heartbeat_interval_sec": bad}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_repo_config(
+                            "demo",
+                            user_config_path=user_cfg_path,
+                            example_config_path=EXAMPLE_CONFIG_PATH,
+                        )
+
+            repo_override_path.unlink()
+            for bad in invalid_values:
+                with self.subTest(layer="user_defaults", bad_heartbeat_interval=bad):
+                    user_cfg_path.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "defaults": {"notifications": {"heartbeat_interval_sec": bad}},
+                                "repos": {"demo": {"root": str(target_repo)}},
+                            }
+                        ),
                         encoding="utf-8",
                     )
                     with self.assertRaises(ConfigError):

@@ -114,7 +114,38 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
   --detach
 ```
 
-5. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
+5. **大需求拆分、`--after` 依赖编排与阶段超时基线**：
+   - **按可独立验收的结果拆分**：面对范围较大或跨模块的交付，优先拆分为多个有界 run（例如先交付底层契约/数据层，再交付上层消费/文档层），下游在 `init`（或 `freeze` / `run`）时通过 `--after <upstream_run_id>` 绑定上游：
+
+```bash
+# 上游 run：初始化、冻结并后台投递
+PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
+  --repo <repo_name_or_path> \
+  --title "<part 1: independently verifiable slice>" \
+  --summary "<part 1 summary>" \
+  --risk-tier tier_a \
+  --acceptance "<part 1 acceptance>" \
+  --design-file <part1_design.md>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <upstream_run_dir> --design-file <upstream_run_dir>/design.md --frozen-by human
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <upstream_run_dir> --detach
+
+# 下游 run：通过 --after 绑定上游，冻结后即可排队待命
+PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
+  --repo <repo_name_or_path> \
+  --title "<part 2: dependent slice>" \
+  --summary "<part 2 summary>" \
+  --risk-tier tier_a \
+  --acceptance "<part 2 acceptance>" \
+  --after <upstream_run_id> \
+  --design-file <part2_design.md>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze --run <downstream_run_dir> --design-file <downstream_run_dir>/design.md --frozen-by human
+PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <downstream_run_dir> --detach
+```
+
+   - **解锁与排队前置条件**：**仅上游进入 `MERGED` 才会解锁下游**；若上游处于 `WAITING_HUMAN`、`ESCALATED` 或 `ABORTED`，下游将保持 `QUEUED`，可通过 `queue status` 查看 `blocking_runs` 与 `root_blockers` 定位直接与根因阻塞源；同仓多个 run 会由队列自动互斥串行，无需手工错峰。
+   - **默认阶段超时与优先级规则**：共享模板 `config/repos.example.json` 默认设置 `defaults.runner.stage_overrides.implementing.timeout_sec=5400`（90 分钟），其余阶段沿用全局 `defaults.runner.stage_timeout_sec=1800`（30 分钟），同时保持 `defaults.csr.max_review_rounds=3` 与 `defaults.runner.stage_overrides.planning.thinking="high"`。注意：**只修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`**；用户配置（`~/.config/software-factory/repos.json`）或仓级 `.factory/repo.json` 中已有的更高优先级阶段值继续生效（若要在更高层回退使用全局超时，需显式配置 `timeout_sec: null`）。
+
+6. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
    - 若引擎循环内发生未捕获异常，引擎自身落盘 `<run_dir>/logs/runtime-error.log` 并自动熔断为 `ESCALATED`（`RUNTIME_ERROR`）；
    - 若后台 worker 因 OOM、`SIGKILL` 或其他异常猝死且任务仍处于活跃态，监督进程立即将其确定性熔断为 `ESCALATED`（`WORKER_CRASHED`）并触发队列接力释放并发槽；
    - 上述两种场景均会自动落盘 `<run_dir>/escalation-report.md` 并触发桌面通知与 `[factory-notify]` 回调。
@@ -139,9 +170,34 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 获得用户明确决策后，按实际暂停场景组合标志并加 `--detach` 唤醒后台：
 
 - **`WAITING_HUMAN`**（如确认 CSR 分诊表或澄清需求歧义）：使用 `--decision-file` 或 `--note` 原位恢复（不扣减 `review_rounds`）。
-- **`ESCALATED`（预算耗尽）**：使用 `--extra-rounds` 追加对应阶段的额外轮次。
+- **`ESCALATED`（`BUDGET_EXHAUSTED` vs `NO_PROGRESS` 与 `--extra-rounds`）**：
+  - **严格区分两类熔断**：`BUDGET_EXHAUSTED` 表示对应正交预算（`dev_fix_rounds` / `review_rounds` / `local_fix_rounds` / `ci_fix_rounds` / `rebase_rounds`）耗尽；`NO_PROGRESS` 表示工作区树无实质改动、`RESOLVING` 返回 `no_actionable_changes`，或同一 `head_sha` 连续两轮 `REVIEWING` 产出完全相同的非空阻塞指纹。
+  - **`--extra-rounds` 前置条件**：**仅在核对 `<run_dir>/escalation-report.md` 与证据日志确认存在真实收敛进展，且获得用户明确授权后**，才执行追加预算恢复（`BUDGET_EXHAUSTED` 未传 `--extra-rounds` 时内核默认 `+1` 轮）：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
+  --run <run_dir> \
+  --extra-rounds 1 \
+  --detach
+```
+
+  - **`NO_PROGRESS` 处理纪律**：严禁对 `NO_PROGRESS` 盲目加轮次；必须先排查停滞根因，结合 `--note` / `--decision-file` 给出明确方向指导或在线下人工修复后再恢复，必要时直接 `abort` 并拆分为更小粒度的 run。
 - **`ESCALATED`（棘轮基线拦截）**：**仅在用户明确批准本次棘轮变更后**，使用 `--allow-ratchet-once` 授予当前变更指纹的单次豁免。
-- **线下已人工修复 worktree**：使用 `--reverify` 直接跳入 `REVERIFYING` 重新执行追加提交、全量 `verify` 印章、门禁与推送。
+- **`MERGE_CONFLICT` 手工恢复与 `--reverify` 前置条件及路由**：
+  - **核心声明**：**`resume --reverify` 复验本身不会代为解决冲突**，冲突必须先由人工在目标 worktree 彻底解决。
+  - **分步操作指引**：
+    1. 只读核对 `<run_dir>/escalation-report.md`、冲突日志（如 `<run_dir>/logs/*-rebase-conflict.log`）、目标基线分支（`origin/<base_branch>`）以及当前分支/PR 的远端 HEAD；
+    2. 由人工进入目标 worktree 完成 rebase/冲突解决并清理全部冲突标记，确认代码与提交状态符合预期（建议先在目标 worktree 本地运行目标仓 `check` 预检）；
+    3. 确认现场无误且获得用户明确授权后，执行复验恢复：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
+  --run <run_dir> \
+  --reverify \
+  --detach
+```
+
+  - **前置条件与路由规则**：`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）；**已有 PR（`pr_number` 非空）进入 `REVERIFYING`**（其中 `MERGING` / `MERGE_CONFLICT` 恢复后走 `MERGING_REBASE` 路径，依次完成追加提交、全量 `verify` 印章、门禁、`git push --force-with-lease` 推送并重入 `REVIEWING`）；**开 PR 前（`pr_number` 为空）回到 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）**。
 - **回调会话刷新**：`resume` 在当前环境存在非空白 `PASEO_AGENT_ID` 时会自动刷新 `caller_agent_id` 为当前会话；也可按需传入 `--notify-agent` 显式覆盖目标会话，或传入 `--no-notify-agent` 清除回调绑定。
 
 ```bash
@@ -176,33 +232,14 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_name_or_path> --dry-run
 ```
 
-如需在宿主机定期自动兜底，可选配置 `cron` 或 systemd --user timer（每 5 分钟执行一次）：
+如需在宿主机定期自动兜底，可选使用仓内受版本管理的 systemd 用户级单元，或在非 systemd 环境改用 `cron`（二者切勿同时启用）：
+
+- **systemd 用户级单元（推荐）**：直接复用仓内模板 `scripts/systemd/software-factory-watchdog.service` 与 `scripts/systemd/software-factory-watchdog.timer`，按操作手册 `scripts/systemd/README.md` 完成 `--dry-run` 安装前预检、拷贝安装、计时说明（`OnStartupSec=2min` + `OnUnitActiveSec=5min`）、日志 JSON `errors` 核查、停用卸载，以及用户管理器未启动/无人登录不保证运行等限制确认。
+- **非 systemd 环境可选 `cron` 示例**：
 
 ```text
 # cron 示例（crontab -e）
 */5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
-```
-
-```ini
-# ~/.config/systemd/user/software-factory-watchdog.service
-[Unit]
-Description=Software Factory Dead-Worker Watchdog
-
-[Service]
-Type=oneshot
-Environment=PYTHONPATH=%h/code/software-factory
-ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
-
-# ~/.config/systemd/user/software-factory-watchdog.timer
-[Unit]
-Description=Run Software Factory Watchdog every 5 minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
-
-[Install]
-WantedBy=timers.target
 ```
 
 ### 5. 跨仓 DAG 队列巡检与接力管理（`queue`）
@@ -218,8 +255,13 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 
 ### 6. 收到 `[factory-notify]` 异步回调时的前台纪律
 
-当后台引擎在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（或按配置启用的 `PR_OPENED`）节点向本会话推送 `[factory-notify]` 异步消息时，前台代理必须严格遵守以下只读汇报纪律：
+前台会话可能收到两类 `[factory-notify]` 异步消息，必须严格区分并遵守只读汇报纪律：
 
-1. **只读查阅报告**：按回调消息中的 `Report` 路径（如 `<run_dir>/delivery-report.md` 或 `<run_dir>/escalation-report.md`）及 `Evidence` 路径以只读方式核查现场。
-2. **简洁汇报并等待拍板**：用简体中文向用户简明总结当前状态、核心结论与可行选项，随后停下等待用户明确决策。
-3. **严禁擅自操作**：未经用户明确确认，**严禁**自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+- **节点状态回调**（`WAITING_HUMAN` / `ESCALATED` / `MERGED` / `PR_OPENED`）：
+  1. **只读查阅报告**：按回调消息中的 `Report` 路径（如 `<run_dir>/delivery-report.md` 或 `<run_dir>/escalation-report.md`）及 `Evidence` 路径以只读方式核查现场。
+  2. **简洁汇报并等待拍板**：用简体中文向用户简明总结当前状态、核心结论与可行选项，随后停下等待用户明确决策。
+  3. **严禁擅自操作**：未经用户明确确认，**严禁**自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+- **长阶段只读心跳**（`[factory-notify] HEARTBEAT`）：
+  1. **语义边界**：`HEARTBEAT` 仅供知悉后台内核仍在等待当前阶段完成（含仓库、`run_id`、阶段/子步、轮次与本次等待单调时钟耗时），**不推断 Agent 正在取得进展，也不承诺移动端保活**。
+  2. **只读告知、无需拍板**：收到 `HEARTBEAT` 无需查阅报告或征求用户拍板，前台**仅需用简体中文简洁告知用户当前等待状态**；严禁据此自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+  3. **开关控制**：可通过 `notifications.heartbeat_interval_sec`（默认 `300` 秒，`0` 关闭）及 `notifications.paseo_events`（已有显式列表需手工追加 `"HEARTBEAT"`）控制心跳开关。
