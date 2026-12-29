@@ -8,7 +8,7 @@
 ## 1. 概述与行为边界
 
 - **作用**：幂等扫描多仓配置中已登记仓库的所有活跃任务，将后台 worker 进程已失联的任务安全熔断为 `ESCALATED`（`WORKER_DEAD`）并按配置发送告警。
-- **行为边界**：巡检仅负责熔断失联任务并告警，**不会代为执行 `resume` 恢复任务**，也不会引入常驻守护进程。
+- **行为边界**：巡检仅负责熔断失联任务并告警，**不会代为执行 `resume` 恢复失联任务**，也不会引入常驻守护进程；但在**非 `--dry-run` 模式**下，熔断释放槽位后会触发跨仓队列调度（自动接力），**可能自动派发其他就绪的排队后台任务**（服务单元已设置 `KillMode=process`，避免巡检退出时终止接力派发的后台 supervisor）。
 
 ## 2. 默认前提与自定义路径
 
@@ -100,10 +100,15 @@ journalctl --user -u software-factory-watchdog.service -n 50 --no-pager
 ```bash
 systemctl --user disable --now software-factory-watchdog.timer
 rm -f ~/.config/systemd/user/software-factory-watchdog.{service,timer}
-rm -rf ~/.config/systemd/user/software-factory-watchdog.service.d
 systemctl --user daemon-reload
 systemctl --user reset-failed software-factory-watchdog.service 2>/dev/null || true
 ```
+
+> 注意：以上命令会**保留**覆盖目录 `~/.config/systemd/user/software-factory-watchdog.service.d/`，以免误删用户原有的独立自定义配置。若此前通过 `systemctl --user edit` 新增过 drop-in 文件，请先检查目录内容，核对后仅移除本次新增的文件（如 `override.conf`），确认目录为空后再按需 `rmdir`：
+>
+> ```bash
+> ls -la ~/.config/systemd/user/software-factory-watchdog.service.d/ 2>/dev/null || true
+> ```
 
 ## 7. 登录限制与非 systemd 可选方案
 

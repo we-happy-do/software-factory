@@ -76,6 +76,8 @@ def _validate_service(
         return
     if _values(svc, "Type") != ["oneshot"]:
         violations.append("service [Service] 必须设置 Type=oneshot")
+    if _values(svc, "KillMode") != ["process"]:
+        violations.append("service [Service] 必须设置 KillMode=process（避免 oneshot 退出终止接力 supervisor）")
     if _values(svc, "Restart"):
         violations.append("service [Service] 不得设置 Restart=")
 
@@ -184,6 +186,21 @@ def validate_watchdog_units(
     return violations
 
 
+def _probe_systemd_analyze_missing_flags(
+    required_flags: tuple[str, ...], *, run_fn=subprocess.run
+) -> list[str] | None:
+    """Return required flags missing from `systemd-analyze --help`, or None on probe error."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "LANG": "C"}
+    try:
+        proc = run_fn(["systemd-analyze", "--help"], env=env, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    help_text = f"{proc.stdout}\n{proc.stderr}"
+    return [flag for flag in required_flags if flag not in help_text]
+
+
 def _make_isolated_run(repo_root: Path, run_id: str, state: State) -> RunStore:
     run_dir = repo_root / ".factory" / "runs" / run_id
     store = RunStore(run_dir)
@@ -228,20 +245,26 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
         base_svc = SERVICE_PATH.read_text(encoding="utf-8")
         base_tmr = TIMER_PATH.read_text(encoding="utf-8")
         cases = [
-            ("OnBootSec replaces OnStartupSec", base_svc, base_tmr.replace("OnStartupSec=2min", "OnBootSec=2min")),
-            ("mismatched Unit=", base_svc, base_tmr.replace(f"Unit={SERVICE_NAME}", "Unit=other.service")),
-            ("Type=simple", base_svc.replace("Type=oneshot", "Type=simple"), base_tmr),
-            ("Install in service", base_svc + "\n[Install]\nWantedBy=default.target\n", base_tmr),
-            ("bash -lc wrapper", base_svc.replace(_EXPECTED_EXEC, "/bin/bash -lc 'python3 -m factory.cli watchdog --all'"), base_tmr),
-            ("$PATH expansion", base_svc.replace("PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin", "PATH=%h/.local/bin:$PATH"), base_tmr),
-            ("tilde in PYTHONPATH", base_svc.replace("PYTHONPATH=%h/code/software-factory", "PYTHONPATH=~/code/software-factory"), base_tmr),
-            ("Persistent without OnCalendar", base_svc, base_tmr.replace("AccuracySec=1min", "AccuracySec=1min\nPersistent=true")),
-            ("missing StandardOutput=journal", base_svc.replace("StandardOutput=journal\n", ""), base_tmr),
-            ("missing StandardError=journal", base_svc.replace("StandardError=journal\n", ""), base_tmr),
+            ("OnBootSec replaces OnStartupSec", base_svc, base_tmr.replace("OnStartupSec=2min", "OnBootSec=2min"), "OnBootSec"),
+            ("mismatched Unit=", base_svc, base_tmr.replace(f"Unit={SERVICE_NAME}", "Unit=other.service"), "Unit="),
+            ("Type=simple", base_svc.replace("Type=oneshot", "Type=simple"), base_tmr, "Type=oneshot"),
+            ("missing KillMode=process", base_svc.replace("KillMode=process\n", ""), base_tmr, "KillMode=process"),
+            ("KillMode=control-group", base_svc.replace("KillMode=process", "KillMode=control-group"), base_tmr, "KillMode=process"),
+            ("Install in service", base_svc + "\n[Install]\nWantedBy=default.target\n", base_tmr, "[Install]"),
+            ("bash -lc wrapper", base_svc.replace(_EXPECTED_EXEC, "/bin/bash -lc 'python3 -m factory.cli watchdog --all'"), base_tmr, "shell"),
+            ("$PATH expansion", base_svc.replace("PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin", "PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"), base_tmr, "shell 展开"),
+            ("tilde in PYTHONPATH", base_svc.replace("PYTHONPATH=%h/code/software-factory", "PYTHONPATH=~/code/software-factory"), base_tmr, "shell 展开"),
+            ("Persistent without OnCalendar", base_svc, base_tmr.replace("AccuracySec=1min", "AccuracySec=1min\nPersistent=true"), "Persistent"),
+            ("missing StandardOutput=journal", base_svc.replace("StandardOutput=journal\n", ""), base_tmr, "StandardOutput=journal"),
+            ("missing StandardError=journal", base_svc.replace("StandardError=journal\n", ""), base_tmr, "StandardError=journal"),
         ]
-        for label, svc_text, tmr_text in cases:
+        for label, svc_text, tmr_text, expected_substr in cases:
             with self.subTest(case=label):
-                self.assertTrue(validate_watchdog_units(svc_text, tmr_text), f"Expected violation for {label}")
+                violations = validate_watchdog_units(svc_text, tmr_text)
+                self.assertTrue(
+                    any(expected_substr in v for v in violations),
+                    f"Expected violation containing {expected_substr!r} for {label}, got {violations!r}",
+                )
 
     def test_execstart_matches_cli_parser_and_runs_cleanly_on_isolated_fixtures(self) -> None:
         svc_sections = parse_systemd_unit(SERVICE_PATH.read_text(encoding="utf-8"))
@@ -302,9 +325,21 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
             self.assertTrue(missing_payload["ok"])
             self.assertEqual(len(missing_payload["errors"]), 1)
 
+    def test_systemd_analyze_flag_probe_detects_missing_flags(self) -> None:
+        required = ("--user", "--man", "--generators", "--recursive-errors")
+        ok_proc = subprocess.CompletedProcess(["systemd-analyze", "--help"], 0, "  --user\n  --man\n  --generators\n  --recursive-errors=MODE\n", "")
+        self.assertEqual(_probe_systemd_analyze_missing_flags(required, run_fn=lambda *a, **kw: ok_proc), [])
+        old_proc = subprocess.CompletedProcess(["systemd-analyze", "--help"], 0, "  --user\n  --man\n  --generators\n", "")
+        self.assertEqual(_probe_systemd_analyze_missing_flags(required, run_fn=lambda *a, **kw: old_proc), ["--recursive-errors"])
+        err_proc = subprocess.CompletedProcess(["systemd-analyze", "--help"], 1, "", "failed")
+        self.assertIsNone(_probe_systemd_analyze_missing_flags(required, run_fn=lambda *a, **kw: err_proc))
+
     def test_offline_systemd_analyze_verify_when_available(self) -> None:
         if shutil.which("systemd-analyze") is None or not os.access("/usr/bin/python3", os.X_OK):
             self.skipTest("systemd-analyze or /usr/bin/python3 not available")
+        missing_flags = _probe_systemd_analyze_missing_flags(("--user", "--man", "--generators", "--recursive-errors"))
+        if missing_flags is None or missing_flags:
+            self.skipTest(f"systemd-analyze does not support required flags: {missing_flags}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             tmp_svc, tmp_tmr = tmp_path / SERVICE_NAME, tmp_path / TIMER_NAME
@@ -387,9 +422,13 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
             "用户管理器已运行超 2 分钟可能立即触发": r"2\s*分钟.*立即触发|立即触发",
             "退出码 0 仍需检查 errors": r"退出码.*0.*errors|errors.*列表",
             "卸载移除单元文件": r"rm\s+.*software-factory-watchdog",
+            "保留覆盖目录并提示核对后仅移除新增文件": r"software-factory-watchdog\.service\.d",
+            "非预演巡检熔断后可能派发其他就绪任务": r"接力|派发.*就绪|队列调度",
             "不会代为恢复行为边界": r"不会.*恢复|不.*代为.*resume",
             "无人登录开机不保证运行": r"无人登录|未启动",
         }
+        self.assertNotIn("rm -rf ~/.config/systemd/user/software-factory-watchdog.service.d", text)
+        self.assertRegex(text, r"保留.*覆盖目录|仅移除.*新增|核对.*仅.*移除", "操作手册应提示保留覆盖目录并仅移除本次新增文件")
         for topic, pattern in topic_patterns.items():
             self.assertRegex(text, pattern, f"操作手册缺少主题说明: {topic}")
 

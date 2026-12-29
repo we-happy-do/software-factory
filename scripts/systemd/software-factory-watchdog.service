@@ -10,6 +10,9 @@ Description=Software Factory Dead-Worker Watchdog
 
 [Service]
 Type=oneshot
+# 非预演巡检熔断失联任务后会触发跨仓队列接力，派发独立后台 supervisor；
+# 使用 KillMode=process 避免 oneshot 退出时清理同 cgroup 内的接力任务。
+KillMode=process
 Environment=PYTHONPATH=%h/code/software-factory
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 -m factory.cli watchdog --all
