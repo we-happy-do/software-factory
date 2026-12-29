@@ -562,6 +562,33 @@ class TestWatchdog(unittest.TestCase):
             finally:
                 _stop_proc(proc)
 
+    def test_escalate_dead_worker_cleans_pid_files_even_when_notify_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "demo-repo"
+            repo_dir.mkdir()
+            store = _make_run(repo_dir, "run-pid-clean", State.IMPLEMENTING)
+            w_pid = store.run_dir / WORKER_PID_FILE
+            s_pid = store.run_dir / SUPERVISOR_PID_FILE
+            w_pid.write_text("999991\n", encoding="utf-8")
+            s_pid.write_text("999992\n", encoding="utf-8")
+
+            with (
+                mock.patch(
+                    "factory.watchdog.finalize_run_reports_and_notify",
+                    side_effect=RuntimeError("notify boom"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "notify boom"),
+            ):
+                escalate_dead_worker(
+                    store,
+                    code="WORKER_DEAD",
+                    reason="worker gone",
+                    runner_factory=lambda _cfg: StubRunner(),
+                )
+            self.assertEqual(store.load_state().state, State.ESCALATED)
+            self.assertFalse(w_pid.exists())
+            self.assertFalse(s_pid.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

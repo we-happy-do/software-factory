@@ -233,13 +233,12 @@ def escalate_dead_worker(
             escalated = machine.escalate(state, code, reason, evidence_paths, suggested_actions=actions)
             escalated.updated_at = _utc_now_iso()
             store.save_state(escalated)
+            _unlink_pid_if_matches(store.run_dir / WORKER_PID_FILE)
+            _unlink_pid_if_matches(store.run_dir / SUPERVISOR_PID_FILE)
 
             repo_cfg = _load_run_repo_config_best_effort(intake, config_path)
             runner = runner_factory(repo_cfg) if runner_factory is not None else _build_notify_runner(repo_cfg)
             finalize_run_reports_and_notify(store, repo_cfg, intake, escalated, runner)
-
-            _unlink_pid_if_matches(store.run_dir / WORKER_PID_FILE)
-            _unlink_pid_if_matches(store.run_dir / SUPERVISOR_PID_FILE)
             return escalated
     except RunLockError:
         return None

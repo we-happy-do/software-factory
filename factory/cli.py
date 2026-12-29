@@ -18,6 +18,7 @@ from typing import Any, NoReturn
 
 from factory import (
     cmd_runner,
+    context_pack,
     doctor,
     git_ops,
     machine,
@@ -251,14 +252,13 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
-    after_refs = list(args.after or [])
-    if after_refs:
-        pre_intake = store.load_intake()
-        design_dest = store.run_dir / "design.md"
+    if after_refs := list(args.after or []):
+        pre_intake, design_dest = store.load_intake(), store.run_dir / "design.md"
         pre_src = _resolve_design_source(args, {"spec_path": "" if design_dest.is_file() else pre_intake.design.spec_path})
         probe_path = pre_src if pre_src is not None else design_dest
-        if not probe_path.is_file() or not probe_path.read_text(encoding="utf-8").strip():
+        if not probe_path.is_file() or not (probe_text := probe_path.read_text(encoding="utf-8")).strip():
             raise _CliError("DESIGN_EMPTY_OR_MISSING", f"Design file missing or empty: {probe_path}")
+        context_pack.validate_design_doc(probe_text)
         queue_relay.attach_dependencies_locked(store, after_refs, config_path=cfg_path, expected_states={State.DESIGNING})
     with store.acquire_lock():
         intake, state = store.load_intake(), store.load_state()
@@ -283,9 +283,7 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
-    cfg_path = _resolve_config_path(args.config)
-    run_dirs = [Path(r).expanduser().resolve() for r in args.run]
-    after_refs = list(args.after or [])
+    cfg_path, run_dirs, after_refs = _resolve_config_path(args.config), [Path(r).expanduser().resolve() for r in args.run], list(args.after or [])
     if args.supervised:
         if len(run_dirs) > 1:
             raise _CliError("INVALID_ARGUMENTS", "--supervised accepts a single --run", exit_code=2)
@@ -409,15 +407,19 @@ def _cmd_queue(args: argparse.Namespace) -> dict[str, Any]:
     if args.queue_command == "status":
         return queue_relay.get_queue_status(repo_filter=args.repo, config_path=cfg_path)
     if args.queue_command == "enqueue":
-        run_dirs = [Path(r).expanduser().resolve() for r in args.run]
-        return queue_relay.enqueue_and_dispatch(run_dirs, after_refs=list(args.after or []), config_path=cfg_path, single_mode=False)
+        return queue_relay.enqueue_and_dispatch([Path(r).expanduser().resolve() for r in args.run], after_refs=list(args.after or []), config_path=cfg_path, single_mode=False)
     if args.queue_command == "dispatch":
         return queue_relay.trigger_dispatch(config_path=cfg_path)
     raise _CliError("INVALID_ARGUMENTS", f"Unknown queue subcommand: {args.queue_command!r}", exit_code=2)
 
 
 def _cmd_watchdog(args: argparse.Namespace) -> dict[str, Any]:
-    return watchdog.run_watchdog(repo=args.repo, config_path=_resolve_config_path(args.config), dry_run=args.dry_run)
+    cfg_path = _resolve_config_path(args.config)
+    res = watchdog.run_watchdog(repo=args.repo, config_path=cfg_path, dry_run=args.dry_run)
+    if not args.dry_run and res.get("escalated"):
+        with contextlib.suppress(Exception):
+            queue_relay.trigger_dispatch(config_path=cfg_path, clear_run_ids=[e["run_id"] for e in res["escalated"] if e.get("run_id")])
+    return res
 
 
 def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:

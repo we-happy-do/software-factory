@@ -1625,6 +1625,286 @@ class TestQueueRelayE2E(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "DETACH_FAILED")
             self.assertEqual(store_a.load_state().state, State.ESCALATED)
 
+    def test_freeze_with_after_validates_design_sections_before_persisting_deps(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-freeze-h2-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=2,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            valid_design = tmp_path / "valid.md"
+            valid_design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+            bad_design = tmp_path / "bad.md"
+            bad_design.write_text("# Design\nNo required H2 sections here.\n", encoding="utf-8")
+
+            up_id, _up_dir = _init_and_freeze("repo-a", "Upstream", valid_design, cfg_path, env)
+            rc_i, out_i = _invoke_cli(
+                ["init", "--repo", "repo-a", "--title", "Downstream", "--config", str(cfg_path)],
+                env,
+            )
+            self.assertEqual(rc_i, 0, out_i)
+            down_id, down_dir = str(out_i["run_id"]), Path(str(out_i["run_dir"]))
+
+            rc_f, out_f = _invoke_cli(
+                [
+                    "freeze",
+                    "--run",
+                    str(down_dir),
+                    "--design-file",
+                    str(bad_design),
+                    "--after",
+                    up_id,
+                    "--config",
+                    str(cfg_path),
+                ],
+                env,
+            )
+            self.assertNotEqual(rc_f, 0, out_f)
+            self.assertEqual(RunStore(down_dir).load_state().depends_on, [])
+            self.assertEqual(RunStore(down_dir).load_intake().depends_on, [])
+            self.assertNotIn(down_id, QueueStore(queue_dir).load_registry())
+
+    def test_watchdog_cli_triggers_queue_dispatch_after_escalating_dead_run(self) -> None:
+        from factory import cli as factory_cli
+        from factory.queue_models import QueueRegistryEntry
+
+        with tempfile.TemporaryDirectory(prefix="sf-q-wd-relay-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=1,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            dead_id, dead_dir = _init_and_freeze("repo-a", "Dead Run", design, cfg_path, env)
+            queued_id, queued_dir = _init_and_freeze("repo-a", "Queued Run", design, cfg_path, env)
+
+            st_dead = RunStore(dead_dir).load_state()
+            st_dead.state = State.IMPLEMENTING
+            RunStore(dead_dir).save_state(st_dead)
+            st_q = RunStore(queued_dir).load_state()
+            st_q.state = State.QUEUED
+            st_q.queued_at = "2026-12-29T01:00:00Z"
+            RunStore(queued_dir).save_state(st_q)
+
+            qstore = QueueStore(queue_dir)
+            qstore.upsert_entry(
+                QueueRegistryEntry(
+                    run_id=dead_id,
+                    repo_name="repo-a",
+                    run_dir=str(dead_dir),
+                    registered_at="2026-12-29T00:50:00Z",
+                    dispatched_pid=999993,
+                )
+            )
+            spawned: list[str] = []
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("factory.reporting.send_desktop_notification"),
+                mock.patch(
+                    "factory.queue_relay.spawn_detached_worker",
+                    side_effect=lambda rdir, _cfg: (spawned.append(rdir.name) or (os.getpid(), rdir / "logs" / "w.log")),
+                ),
+            ):
+                rc = factory_cli.main(["watchdog", "--repo", "repo-a", "--config", str(cfg_path)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(RunStore(dead_dir).load_state().state, State.ESCALATED)
+            self.assertIsNone(qstore.load_registry()[dead_id].dispatched_pid)
+            self.assertEqual(spawned, [queued_id])
+
+    def test_trigger_dispatch_clear_run_id_skips_live_supervisor_for_exiting_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-exit-sup-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=1,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            id_a, dir_a = _init_and_freeze("repo-a", "Exiting A", design, cfg_path, env)
+            id_b, dir_b = _init_and_freeze("repo-a", "Queued B", design, cfg_path, env)
+            st_a = RunStore(dir_a).load_state()
+            st_a.state = State.IMPLEMENTING
+            RunStore(dir_a).save_state(st_a)
+            st_b = RunStore(dir_b).load_state()
+            st_b.state = State.QUEUED
+            st_b.queued_at = "2026-12-29T01:00:00Z"
+            RunStore(dir_b).save_state(st_b)
+
+            spawned: list[str] = []
+
+            def _fake_live_sup(pid_file: Path, *, run_dir: Path | None = None) -> int | None:
+                del run_dir
+                return 88888 if pid_file.parent.resolve() == dir_a.resolve() else None
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("factory.watchdog.live_factory_pid_from_file", side_effect=_fake_live_sup),
+                mock.patch(
+                    "factory.queue_relay.spawn_detached_worker",
+                    side_effect=lambda rdir, _cfg: (spawned.append(rdir.name) or (os.getpid(), rdir / "logs" / "w.log")),
+                ),
+            ):
+                res = queue_relay.trigger_dispatch(config_path=cfg_path, clear_run_id=id_a)
+            self.assertEqual(spawned, [id_b])
+            self.assertEqual([d["run_id"] for d in res["dispatched"]], [id_b])
+
+    def test_dispatch_locked_isolates_single_spawn_failure_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-spawn-iso-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_b, _ = _init_git_repo(tmp_path / "repo-b")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "repo-a": {"root": str(repo_a), "base_branch": "main"},
+                    "repo-b": {"root": str(repo_b), "base_branch": "main"},
+                },
+                max_concurrent_runs=2,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            id_a, dir_a = _init_and_freeze("repo-a", "Fail A", design, cfg_path, env)
+            id_b, dir_b = _init_and_freeze("repo-b", "Ok B", design, cfg_path, env)
+            for idx, rdir in enumerate((dir_a, dir_b)):
+                st = RunStore(rdir).load_state()
+                st.state = State.QUEUED
+                st.queued_at = f"2026-12-29T01:0{idx}:00Z"
+                RunStore(rdir).save_state(st)
+
+            def _flaky_spawn(rdir: Path, _cfg: Path | None) -> tuple[int, Path]:
+                if rdir.resolve() == dir_a.resolve():
+                    raise QueueValidationError("detach failed", code="DETACH_FAILED")
+                return os.getpid(), rdir / "logs" / "w.log"
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("factory.queue_relay.spawn_detached_worker", side_effect=_flaky_spawn),
+            ):
+                res = queue_relay.trigger_dispatch(config_path=cfg_path)
+            self.assertEqual([d["run_id"] for d in res["dispatched"]], [id_b])
+            self.assertTrue((dir_a / "logs" / "relay-error.log").is_file())
+            self.assertNotIn(id_a, [d["run_id"] for d in res["dispatched"]])
+
+    def test_resume_direct_recovery_and_status_respect_live_supervisor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-q-sup-cap-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            repo_b, _ = _init_git_repo(tmp_path / "repo-b")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {
+                    "repo-a": {"root": str(repo_a), "base_branch": "main"},
+                    "repo-b": {"root": str(repo_b), "base_branch": "main"},
+                },
+                max_concurrent_runs=1,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            id_a, dir_a = _init_and_freeze("repo-a", "Live Sup A", design, cfg_path, env)
+            st_a = RunStore(dir_a).load_state()
+            st_a.state = State.IMPLEMENTING
+            RunStore(dir_a).save_state(st_a)
+
+            _id_b, dir_b = _init_and_freeze("repo-b", "Paused B", design, cfg_path, env)
+            store_b = RunStore(dir_b)
+            paused_b = store_b.load_state()
+            paused_b.state = State.ESCALATED
+            store_b.save_state(paused_b)
+            resumed_b = store_b.load_state()
+            resumed_b.state = State.IMPLEMENTING
+
+            _id_c, dir_c = _init_and_freeze("repo-b", "Direct C", design, cfg_path, env)
+            st_c = RunStore(dir_c).load_state()
+            st_c.state = State.IMPLEMENTING
+            RunStore(dir_c).save_state(st_c)
+
+            def _fake_live_sup(pid_file: Path, *, run_dir: Path | None = None) -> int | None:
+                del run_dir
+                return 77777 if pid_file.parent.resolve() == dir_a.resolve() else None
+
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("factory.watchdog.live_factory_pid_from_file", side_effect=_fake_live_sup),
+            ):
+                qstatus = queue_relay.get_queue_status(config_path=cfg_path)
+                self.assertEqual(qstatus["running_count"], 1)
+                self.assertEqual([r["run_id"] for r in qstatus["running"]], [id_a])
+
+                res_b = queue_relay.handle_resume_dispatch(paused_b, resumed_b, dir_b, config_path=cfg_path)
+                self.assertTrue(res_b["queued"])
+                self.assertEqual(res_b["blocking_reason"], "CONCURRENCY_LIMIT")
+
+                with self.assertRaises(QueueValidationError) as ctx_c:
+                    queue_relay.enqueue_and_dispatch([dir_c], after_refs=[], config_path=cfg_path, single_mode=True)
+                self.assertEqual(ctx_c.exception.code, "CONCURRENCY_LIMIT")
+
+    def test_enqueue_and_resume_park_clean_stale_pid_files_preventing_watchdog_false_escalation(self) -> None:
+        from factory import watchdog
+
+        with tempfile.TemporaryDirectory(prefix="sf-q-stale-pid-") as tmp:
+            tmp_path = Path(tmp)
+            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
+            cfg_path = _write_multi_repo_config(
+                tmp_path,
+                {"repo-a": {"root": str(repo_a), "base_branch": "main"}},
+                max_concurrent_runs=1,
+            )
+            queue_dir = tmp_path / "queue-state"
+            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(queue_dir)}
+            design = tmp_path / "design.md"
+            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            up_id, _up_dir = _init_and_freeze("repo-a", "Blocker Up", design, cfg_path, env)
+            _id_e, dir_e = _init_and_freeze("repo-a", "Enqueue Stale", design, cfg_path, env)
+            _id_r, dir_r = _init_and_freeze("repo-a", "Resume Stale", design, cfg_path, env)
+
+            for rdir in (dir_e, dir_r):
+                (rdir / watchdog.WORKER_PID_FILE).write_text("999994\n", encoding="utf-8")
+                (rdir / watchdog.SUPERVISOR_PID_FILE).write_text("999995\n", encoding="utf-8")
+
+            store_r = RunStore(dir_r)
+            paused_r = store_r.load_state()
+            paused_r.state = State.ESCALATED
+            paused_r.depends_on = [up_id]
+            store_r.save_state(paused_r)
+            resumed_r = store_r.load_state()
+            resumed_r.state = State.IMPLEMENTING
+
+            with mock.patch.dict(os.environ, env):
+                res_e = queue_relay.enqueue_and_dispatch([dir_e], after_refs=[up_id], config_path=cfg_path, single_mode=True)
+                self.assertTrue(res_e["queued"])
+                res_r = queue_relay.handle_resume_dispatch(paused_r, resumed_r, dir_r, config_path=cfg_path)
+                self.assertTrue(res_r["queued"])
+
+                for rdir in (dir_e, dir_r):
+                    self.assertFalse((rdir / watchdog.WORKER_PID_FILE).exists())
+                    self.assertFalse((rdir / watchdog.SUPERVISOR_PID_FILE).exists())
+
+                wd = watchdog.run_watchdog(repo="repo-a", config_path=cfg_path, dry_run=True)
+                self.assertEqual(wd["escalated"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

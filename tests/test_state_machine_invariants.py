@@ -1786,6 +1786,27 @@ Placeholder builder notes.
         self.assertIsNone(activated.queued_at)
         self.assertIsNone(activated.queue_block_reason)
 
+    def test_apply_resume_from_queued_infers_budget_key_from_resume_target_state(self) -> None:
+        from factory.queue_scheduler import park_resumed_in_queue
+
+        cfg = _make_repo_cfg()
+        paused = escalate(_make_state_in_reviewing(), "NEEDS_HUMAN", "Confirm fix", [])
+        paused.state = State.WAITING_HUMAN
+        resumed = apply_resume(paused, cfg, decision_note="Go ahead")
+        parked = park_resumed_in_queue(
+            paused,
+            resumed,
+            queued_at="2026-12-29T01:10:00Z",
+            block_reason="REPO_BUSY",
+        )
+        crashed_in_queue = escalate(parked, "WORKER_CRASHED", "supervisor died", [])
+        self.assertEqual(crashed_in_queue.escalation.paused_from_state, State.QUEUED)
+        self.assertEqual(crashed_in_queue.resume_target_state, State.REVIEWING)
+
+        re_resumed = apply_resume(crashed_in_queue, cfg, extra_rounds=2)
+        self.assertEqual(re_resumed.state, State.REVIEWING)
+        self.assertEqual(re_resumed.extra_budgets.review_rounds, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
