@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from typing import Any
 
 from factory.models import (
     ActiveAgentRef,
@@ -400,6 +401,109 @@ class TestModelsAndProtocols(unittest.TestCase):
         bad_spec.overrides.merge_method = "fast-forward"
         with self.assertRaises(ValueError):
             bad_spec.validate()
+
+    def test_runner_config_rejects_invalid_default_fields(self) -> None:
+        # Valid defaults and explicit non-empty values pass
+        RunnerConfig().validate()
+        RunnerConfig.from_dict(
+            {
+                "default_provider": "codex",
+                "default_model": "gpt-5",
+                "default_thinking": "high",
+                "provider_modes": {"codex": "Full Access"},
+                "stage_timeout_sec": 600,
+            }
+        )
+
+        invalid_payloads: list[tuple[str, dict[str, object]]] = [
+            ("blank type empty", {"type": ""}),
+            ("blank type spaces", {"type": "   "}),
+            ("int type", {"type": 123}),
+            ("blank default_provider empty", {"default_provider": ""}),
+            ("blank default_provider spaces", {"default_provider": "   "}),
+            ("blank default_model empty", {"default_model": ""}),
+            ("blank default_model spaces", {"default_model": "  "}),
+            ("int default_model", {"default_model": 123}),
+            ("bool default_model", {"default_model": True}),
+            ("bool default_thinking", {"default_thinking": True}),
+            ("int default_thinking", {"default_thinking": 123}),
+            ("empty default_thinking", {"default_thinking": ""}),
+            ("spaces default_thinking", {"default_thinking": "   "}),
+            ("zero stage_timeout_sec", {"stage_timeout_sec": 0}),
+            ("negative stage_timeout_sec", {"stage_timeout_sec": -5}),
+            ("bool stage_timeout_sec", {"stage_timeout_sec": True}),
+            ("blank provider_modes key", {"provider_modes": {"": "auto"}}),
+            ("spaces provider_modes key", {"provider_modes": {"   ": "auto"}}),
+            ("blank provider_modes value", {"provider_modes": {"codex": ""}}),
+            ("spaces provider_modes value", {"provider_modes": {"codex": "   "}}),
+        ]
+        for label, payload in invalid_payloads:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                RunnerConfig.from_dict(payload)
+
+        # Direct construction also fails validate() for bool/non-str values
+        bad_int: Any = 123
+        bad_bool: Any = True
+        direct_cases = [
+            RunnerConfig(default_provider="  "),
+            RunnerConfig(default_model=bad_int),
+            RunnerConfig(default_thinking=bad_bool),
+            RunnerConfig(stage_timeout_sec=True),
+            RunnerConfig(provider_modes={"codex": "   "}),
+        ]
+        for cfg in direct_cases:
+            with self.subTest(direct_cfg=cfg), self.assertRaises(ValueError):
+                cfg.validate()
+
+    def test_runner_config_rejects_invalid_stage_overrides(self) -> None:
+        # None values in stage_overrides fields are explicitly accepted
+        valid_cfg = RunnerConfig.from_dict(
+            {
+                "stage_overrides": {
+                    "planning": {
+                        "provider": None,
+                        "model": None,
+                        "thinking": None,
+                        "mode": None,
+                        "timeout_sec": None,
+                    },
+                    "implementing": {
+                        "provider": "codex",
+                        "model": "o3",
+                        "thinking": "high",
+                        "mode": "Full Access",
+                        "timeout_sec": 900,
+                    },
+                }
+            }
+        )
+        valid_cfg.validate()
+
+        invalid_overrides: list[tuple[str, dict[str, object]]] = [
+            ("non-dict entry str", {"planning": "high"}),
+            ("non-dict entry list", {"planning": ["high"]}),
+            ("blank stage key", {"   ": {}}),
+            ("thinking True", {"planning": {"thinking": True}}),
+            ("thinking False", {"planning": {"thinking": False}}),
+            ("thinking int", {"planning": {"thinking": 123}}),
+            ("thinking list", {"planning": {"thinking": ["high"]}}),
+            ("thinking empty", {"planning": {"thinking": ""}}),
+            ("thinking spaces", {"planning": {"thinking": "   "}}),
+            ("provider int", {"planning": {"provider": 123}}),
+            ("provider blank", {"planning": {"provider": "  "}}),
+            ("model bool", {"planning": {"model": True}}),
+            ("model empty", {"planning": {"model": ""}}),
+            ("mode int", {"planning": {"mode": 42}}),
+            ("mode blank", {"planning": {"mode": "   "}}),
+            ("timeout_sec True", {"planning": {"timeout_sec": True}}),
+            ("timeout_sec False", {"planning": {"timeout_sec": False}}),
+            ("timeout_sec zero", {"planning": {"timeout_sec": 0}}),
+            ("timeout_sec negative", {"planning": {"timeout_sec": -1}}),
+            ("timeout_sec str", {"planning": {"timeout_sec": "60"}}),
+        ]
+        for label, overrides in invalid_overrides:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                RunnerConfig.from_dict({"stage_overrides": overrides})
 
 
 if __name__ == "__main__":

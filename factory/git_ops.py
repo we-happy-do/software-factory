@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from factory.cmd_runner import run_logged_command
+from factory.cmd_runner import clean_subprocess_env, run_logged_command
 from factory.store import ensure_factory_excluded
 
 _SAFE_ENV_SUFFIXES: tuple[str, ...] = (".example", ".sample")
@@ -48,8 +48,7 @@ def _run_git_bytes(
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     cmd.extend(args)
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=cwd)
     try:
         proc = subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
@@ -263,8 +262,7 @@ def check_git_credential_for_host(host: str, *, timeout_sec: int = 10) -> tuple[
     clean_host = host.strip()
     if not clean_host:
         return False, "host must be non-empty"
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"})
     try:
         proc = subprocess.run(
             ["git", "credential", "fill"],

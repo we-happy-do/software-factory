@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from factory.models import AgentLaunchSpec, AgentStatus
+from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig, RunnerConfig
 from factory.runner import (
     create_runner,
     register_runner,
@@ -377,6 +377,246 @@ class TestPaseoRunner(unittest.TestCase):
 
         _, _, plan_thinking, _, _ = engine._resolve_runner_params(intake, "planning")
         self.assertEqual(plan_thinking, "high")
+
+    def test_check_runner_configs_valid_and_caches_models_call(self) -> None:
+        runner = PaseoRunner()
+        providers_payload = [
+            {"provider": "codex", "status": "available", "modes": "Read Only, Full Access"},
+            {"provider": "claude", "status": "available", "modes": ["auto", "plan"]},
+        ]
+        models_payload = [
+            {"id": "gpt-5.4", "model": "GPT 5.4", "thinkingOptionIds": ["low", "medium", "high"]},
+        ]
+        repo_a = RepoConfig(
+            name="repo-a",
+            root="/tmp/repo-a",
+            runner=RunnerConfig(
+                default_provider="codex",
+                default_model="gpt-5.4",
+                default_thinking="medium",
+                provider_modes={"codex": "full access", "claude": "AUTO"},
+                stage_overrides={"planning": {"thinking": "high", "mode": "read only"}},
+            ),
+        )
+        repo_b = RepoConfig(
+            name="repo-b",
+            root="/tmp/repo-b",
+            runner=RunnerConfig(
+                default_provider="codex",
+                default_thinking="low",
+                provider_modes={"codex": "Full Access"},
+            ),
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["paseo", "provider", "ls"]:
+                return _completed(stdout=json.dumps(providers_payload), args=cmd)
+            if cmd[:4] == ["paseo", "provider", "models", "codex"]:
+                return _completed(stdout=json.dumps(models_payload), args=cmd)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_a, repo_b])
+
+        self.assertTrue(ok, detail)
+        models_calls = [c for c in calls if c[:3] == ["paseo", "provider", "models"]]
+        self.assertEqual(len(models_calls), 1)
+        self.assertEqual(models_calls[0], ["paseo", "provider", "models", "codex", "--json"])
+
+    def test_check_runner_configs_rejects_unavailable_or_unknown_provider(self) -> None:
+        runner = PaseoRunner()
+        providers_payload = [
+            {"provider": "codex", "status": "unavailable", "modes": "Full Access"},
+        ]
+        repo_unknown = RepoConfig(
+            name="repo-unknown",
+            root="/tmp/repo-unknown",
+            runner=RunnerConfig(default_provider="ghost-provider"),
+        )
+        repo_unavail = RepoConfig(
+            name="repo-unavail",
+            root="/tmp/repo-unavail",
+            runner=RunnerConfig(
+                default_provider="codex",
+                stage_overrides={"planning": {"provider": "codex"}},
+            ),
+        )
+
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(stdout=json.dumps(providers_payload)),
+        ):
+            ok, detail = runner.check_runner_configs([repo_unknown, repo_unavail])
+
+        self.assertFalse(ok)
+        self.assertIn("ghost-provider", detail)
+        self.assertIn("codex", detail)
+
+    def test_check_runner_configs_rejects_invalid_effective_and_provider_modes(self) -> None:
+        runner = PaseoRunner()
+        providers_payload = [
+            {"provider": "codex", "status": "available", "modes": "Read Only, Full Access"},
+            {"provider": "claude", "status": "available", "modes": ["auto", "plan"]},
+        ]
+        models_payload = [{"id": "gpt-5.4", "model": "GPT 5.4", "thinkingOptionIds": ["medium"]}]
+        repo = RepoConfig(
+            name="demo",
+            root="/tmp/demo",
+            runner=RunnerConfig(
+                default_provider="codex",
+                provider_modes={"codex": "Full Access", "claude": "stale-mode"},
+                stage_overrides={"planning": {"mode": "bad-stage-mode"}},
+            ),
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["paseo", "provider", "ls"]:
+                return _completed(stdout=json.dumps(providers_payload), args=cmd)
+            if cmd[:4] == ["paseo", "provider", "models", "codex"]:
+                return _completed(stdout=json.dumps(models_payload), args=cmd)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo])
+
+        self.assertFalse(ok)
+        self.assertIn("bad-stage-mode", detail)
+        self.assertIn("stale-mode", detail)
+
+    def test_check_runner_configs_validates_model_and_thinking(self) -> None:
+        runner = PaseoRunner()
+        providers_payload = [
+            {"provider": "codex", "status": "available", "modes": "Full Access"},
+        ]
+        models_payload = [
+            {"id": "gpt-5.4", "model": "GPT 5.4", "thinkingOptionIds": ["low", "medium"]},
+            {"id": "o3", "model": "O3 Pro", "thinkingOptionIds": ["high"]},
+        ]
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["paseo", "provider", "ls"]:
+                return _completed(stdout=json.dumps(providers_payload), args=cmd)
+            if cmd[:4] == ["paseo", "provider", "models", "codex"]:
+                return _completed(stdout=json.dumps(models_payload), args=cmd)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        # 1. Match model by display name ("GPT 5.4") + valid thinking -> PASS
+        repo_display = RepoConfig(
+            name="r-disp",
+            root="/tmp/r-disp",
+            runner=RunnerConfig(default_provider="codex", default_model="GPT 5.4", default_thinking="medium"),
+        )
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_display])
+        self.assertTrue(ok, detail)
+
+        # 2. Unknown model -> FAIL
+        repo_bad_model = RepoConfig(
+            name="r-bad-model",
+            root="/tmp/r-bad-model",
+            runner=RunnerConfig(default_provider="codex", default_model="nonexistent-model"),
+        )
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_bad_model])
+        self.assertFalse(ok)
+        self.assertIn("nonexistent-model", detail)
+
+        # 3. Valid model + thinking not in that model's thinkingOptionIds -> FAIL
+        repo_bad_thinking = RepoConfig(
+            name="r-bad-think",
+            root="/tmp/r-bad-think",
+            runner=RunnerConfig(default_provider="codex", default_model="gpt-5.4", default_thinking="high"),
+        )
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_bad_thinking])
+        self.assertFalse(ok)
+        self.assertIn("high", detail)
+
+        # 4. effective_model=None + thinking in union across models -> PASS
+        repo_union_ok = RepoConfig(
+            name="r-union-ok",
+            root="/tmp/r-union-ok",
+            runner=RunnerConfig(default_provider="codex", default_model=None, default_thinking="high"),
+        )
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_union_ok])
+        self.assertTrue(ok, detail)
+
+        # 5. effective_model=None + thinking outside union -> FAIL
+        repo_union_bad = RepoConfig(
+            name="r-union-bad",
+            root="/tmp/r-union-bad",
+            runner=RunnerConfig(default_provider="codex", default_model=None, default_thinking="xhigh"),
+        )
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_run):
+            ok, detail = runner.check_runner_configs([repo_union_bad])
+        self.assertFalse(ok)
+        self.assertIn("xhigh", detail)
+
+    def test_check_runner_configs_handles_wrapped_json_and_cli_failures(self) -> None:
+        runner = PaseoRunner()
+        repo = RepoConfig(
+            name="demo",
+            root="/tmp/demo",
+            runner=RunnerConfig(
+                default_provider="codex",
+                default_model="gpt-5.4",
+                default_thinking="medium",
+                provider_modes={"codex": "full access"},
+            ),
+        )
+
+        # Wrapped JSON objects: {"providers": [...]} and {"models": [...]}
+        def fake_wrapped(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["paseo", "provider", "ls"]:
+                return _completed(
+                    stdout=json.dumps(
+                        {"providers": [{"provider": "codex", "status": "available", "modes": "Full Access"}]}
+                    ),
+                    args=cmd,
+                )
+            if cmd[:4] == ["paseo", "provider", "models", "codex"]:
+                return _completed(
+                    stdout=json.dumps(
+                        {"models": [{"id": "gpt-5.4", "thinkingOptionIds": ["medium"]}]}
+                    ),
+                    args=cmd,
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with patch("factory.runner.paseo.subprocess.run", side_effect=fake_wrapped):
+            ok, detail = runner.check_runner_configs([repo])
+        self.assertTrue(ok, detail)
+
+        # Non-zero exit code
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(stderr="daemon refused", returncode=1),
+        ):
+            ok, detail = runner.check_runner_configs([repo])
+        self.assertFalse(ok)
+        self.assertIn("daemon refused", detail)
+
+        # Malformed JSON
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(stdout="{not-json"),
+        ):
+            ok, detail = runner.check_runner_configs([repo])
+        self.assertFalse(ok)
+        self.assertTrue(bool(detail))
+
+        # TimeoutExpired
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["paseo", "provider", "ls"], timeout=15),
+        ):
+            ok, detail = runner.check_runner_configs([repo])
+        self.assertFalse(ok)
+        self.assertIn("timed out", detail.lower())
 
 
 if __name__ == "__main__":

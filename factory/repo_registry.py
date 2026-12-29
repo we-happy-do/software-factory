@@ -262,6 +262,7 @@ def load_repo_config(
 
     try:
         cfg = RepoConfig.from_dict(merged)
+        cfg.runner.validate()
     except (ValueError, TypeError, KeyError) as exc:
         raise ConfigError(f"Invalid RepoConfig for {repo_name!r}: {exc}") from exc
 

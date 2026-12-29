@@ -420,6 +420,74 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_safe_env_template(repo, ["escape.env.example"], forbidden)
 
+    def test_load_repo_config_wraps_invalid_runner_config_as_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target_repo = tmp_path / "demo-repo"
+            target_repo.mkdir()
+
+            bad_stage_thinking_path = tmp_path / "bad-stage-thinking.json"
+            bad_stage_thinking_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "demo": {
+                                "root": str(target_repo),
+                                "runner": {
+                                    "stage_overrides": {
+                                        "planning": {"thinking": True},
+                                    }
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_repo_config(
+                    "demo",
+                    user_config_path=bad_stage_thinking_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+
+            bad_default_thinking_path = tmp_path / "bad-default-thinking.json"
+            bad_default_thinking_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {
+                            "demo": {
+                                "root": str(target_repo),
+                                "runner": {
+                                    "default_thinking": "   ",
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_repo_config(
+                    "demo",
+                    user_config_path=bad_default_thinking_path,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+
+    def test_example_config_sets_planning_thinking_high(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_nonexistent = Path(tmp) / "nonexistent-repos.json"
+            with mock.patch.dict(os.environ, {"HOME": tmp}):
+                cfg = load_repo_config(
+                    "software-factory",
+                    user_config_path=tmp_nonexistent,
+                    example_config_path=EXAMPLE_CONFIG_PATH,
+                )
+            self.assertEqual(cfg.runner.default_thinking, "medium")
+            self.assertEqual(cfg.runner.stage_overrides["planning"], {"thinking": "high"})
+
 
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:
