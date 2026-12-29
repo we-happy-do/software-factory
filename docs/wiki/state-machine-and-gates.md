@@ -73,9 +73,10 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列与零守护进程接力、VERIFYI
 
 L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和面向发起会话的尽力而为（best-effort）Paseo 异步回调：
 
-- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）以及 `PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events` 且 runner 提供可调用的 `send_message` 时派发。
-- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保 `run_dir`、`state`、`report_path` 以及末尾只读操作护栏（要求仅只读阅读报告向用户汇报并等待决策，严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码）完整保留。
-- **容错与失败日志**：回调过程中 `send_message` 抛出 `RunnerError` 或 `OSError` 时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
+- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当 `state.caller_agent_id` 非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
+- **长阶段只读心跳（`HEARTBEAT`）机制**：仅包围 `factory/engine.py` 中新派与续接运行中阶段 Agent 的 `runner.wait`（覆盖 `IMPLEMENTING`、`REVIEWING` 等全部 LLM 阶段）。必须满一个 `heartbeat_interval_sec` 间隔才发出首次心跳（短阶段不发），按单调时钟计算本次等待耗时并在消息中标明口径（`本次等待耗时（单调时钟）`），崩溃续接重新计时且不补发错过节拍；单次等待期间最多只有一个发送在途，若发送耗时较长则跳过已经错过的时间点；`runner.wait` 退出或抛错时立即取消后续调度且不阻塞在途发送。心跳仅使用只读状态快照发送，**不改变原等待超时、停止、预算或状态流转，不写 `RunState`，也不发送桌面心跳**。
+- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保固定头部（含 `run_dir`、节点回调的 `state`/`report_path` 或心跳的 `Stage`/`Round`/单调时钟耗时）以及末尾只读操作护栏完整保留。其中节点回调要求仅只读阅读报告向用户汇报并等待决策，而 `[factory-notify] HEARTBEAT` 仅表示后台仍在等待阶段完成、**不推断 Agent 正在取得进展，无需查阅报告或人工决策，亦不承诺移动端保活**；两者均严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码。
+- **容错与失败日志**：回调（含 `HEARTBEAT`）过程中 `send_message` 抛出 `RunnerError` 或 `OSError`（或心跳调度内部捕获异常）时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
 
 ## 7. 三层崩溃保护与死进程守护
 

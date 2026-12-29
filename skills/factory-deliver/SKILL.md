@@ -274,8 +274,13 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 
 ### 6. 收到 `[factory-notify]` 异步回调时的前台纪律
 
-当后台引擎在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（或按配置启用的 `PR_OPENED`）节点向本会话推送 `[factory-notify]` 异步消息时，前台代理必须严格遵守以下只读汇报纪律：
+前台会话可能收到两类 `[factory-notify]` 异步消息，必须严格区分并遵守只读汇报纪律：
 
-1. **只读查阅报告**：按回调消息中的 `Report` 路径（如 `<run_dir>/delivery-report.md` 或 `<run_dir>/escalation-report.md`）及 `Evidence` 路径以只读方式核查现场。
-2. **简洁汇报并等待拍板**：用简体中文向用户简明总结当前状态、核心结论与可行选项，随后停下等待用户明确决策。
-3. **严禁擅自操作**：未经用户明确确认，**严禁**自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+- **节点状态回调**（`WAITING_HUMAN` / `ESCALATED` / `MERGED` / `PR_OPENED`）：
+  1. **只读查阅报告**：按回调消息中的 `Report` 路径（如 `<run_dir>/delivery-report.md` 或 `<run_dir>/escalation-report.md`）及 `Evidence` 路径以只读方式核查现场。
+  2. **简洁汇报并等待拍板**：用简体中文向用户简明总结当前状态、核心结论与可行选项，随后停下等待用户明确决策。
+  3. **严禁擅自操作**：未经用户明确确认，**严禁**自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+- **长阶段只读心跳**（`[factory-notify] HEARTBEAT`）：
+  1. **语义边界**：`HEARTBEAT` 仅供知悉后台内核仍在等待当前阶段完成（含仓库、`run_id`、阶段/子步、轮次与本次等待单调时钟耗时），**不推断 Agent 正在取得进展，也不承诺移动端保活**。
+  2. **只读告知、无需拍板**：收到 `HEARTBEAT` 无需查阅报告或征求用户拍板，前台**仅需用简体中文简洁告知用户当前等待状态**；严禁据此自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。
+  3. **开关控制**：可通过 `notifications.heartbeat_interval_sec`（默认 `300` 秒，`0` 关闭）及 `notifications.paseo_events`（已有显式列表需手工追加 `"HEARTBEAT"`）控制心跳开关。

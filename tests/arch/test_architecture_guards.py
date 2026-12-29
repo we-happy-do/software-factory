@@ -708,6 +708,36 @@ class TestArchitectureGuards(unittest.TestCase):
         for qkey in ("max_concurrent_runs", "weight", "concurrency_group", "auto_pull_on_merge"):
             self.assertIn(qkey, defaults_queue, f"[ARCH-008] defaults.queue 缺少字段 `{qkey}`。")
 
+        defaults_notifications = defaults["notifications"]
+        self.assertIsInstance(
+            defaults_notifications, dict, "[ARCH-008] defaults.notifications 必须为 JSON 对象。"
+        )
+        paseo_events = defaults_notifications.get("paseo_events")
+        self.assertIsInstance(
+            paseo_events, list, "[ARCH-008] defaults.notifications.paseo_events 必须为列表。"
+        )
+        for required_event in ("WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"):
+            self.assertIn(
+                required_event,
+                paseo_events,
+                f"[ARCH-008] defaults.notifications.paseo_events 缺少 `{required_event}`。",
+            )
+        self.assertNotIn(
+            "PR_OPENED",
+            paseo_events,
+            "[ARCH-008] defaults.notifications.paseo_events 默认不得包含 `PR_OPENED`。",
+        )
+        hb_interval = defaults_notifications.get("heartbeat_interval_sec")
+        self.assertFalse(
+            isinstance(hb_interval, bool) or not isinstance(hb_interval, int),
+            "[ARCH-008] defaults.notifications.heartbeat_interval_sec 必须为非布尔整数。",
+        )
+        self.assertEqual(
+            hb_interval,
+            300,
+            "[ARCH-008] defaults.notifications.heartbeat_interval_sec 默认须为 300。",
+        )
+
         repos = data["repos"]
         for repo_name in ("traceboard", "winwin", "code-swarm-review", "software-factory"):
             self.assertIn(repo_name, repos, f"[ARCH-008] repos 缺少目标仓条目 `{repo_name}`。")
