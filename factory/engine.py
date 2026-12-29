@@ -278,7 +278,7 @@ class FactoryEngine:
             and active.round_num == round_num
         )
         if not reusing_active and state.pr_number is not None:
-            guard_esc = check_pr_before_review(self.scm, wt, state)
+            guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
                 return guard_esc
 

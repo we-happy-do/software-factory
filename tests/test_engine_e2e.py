@@ -2511,6 +2511,172 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(scm.pr_status_calls, 0)
 
+    def test_pre_verify_rebase_skips_when_branch_already_published_on_origin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-preverify-published-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, state = _seed_frozen_run(
+                target_repo, run_id="20261229-072001-published", ui_touched=False
+            )
+            # Simulate --use-existing-worktree with an already-pushed feature branch
+            ws = git_ops.prepare_worktree(
+                target_repo, intake.run_id, "existing-published", "main", workspace_setup=repo_cfg.workspace_setup
+            )
+            (ws.worktree_path / "published.txt").write_text("initial published work\n", encoding="utf-8")
+            git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): initial published commit")
+            git_ops.push_branch(ws.worktree_path, ws.branch, force_with_lease=False)
+            published_sha = current_head_sha(ws.worktree_path)
+
+            # Advance origin/main cleanly while the branch is already published
+            upstream = tmp / "upstream-advance"
+            subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
+            _git(upstream, "config", "user.name", "Upstream")
+            _git(upstream, "config", "user.email", "upstream@example.com")
+            (upstream / "UPSTREAM_ONLY.md").write_text("upstream advance\n", encoding="utf-8")
+            _git(upstream, "add", "UPSTREAM_ONLY.md")
+            _git(upstream, "commit", "-m", "docs: advance main")
+            _git(upstream, "push", "origin", "main")
+
+            # Add one more local edit in the existing worktree and enter VERIFYING(COMMIT_AND_VERIFY)
+            (ws.worktree_path / "followup.txt").write_text("followup work\n", encoding="utf-8")
+            state.state = State.VERIFYING
+            state.verify_substep = VerifySubstep.COMMIT_AND_VERIFY
+            state.worktree_path = str(ws.worktree_path)
+            state.branch = ws.branch
+            state.created_worktree_by_factory = False
+            state.commit_message = "feat(demo): followup commit"
+            store.save_state(state)
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                stage = spec.labels["factory_stage"]
+                if stage == "reviewing":
+                    head = current_head_sha(Path(spec.cwd))
+                    csr_dir = result_path.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                    return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+                raise AssertionError(f"Unexpected stage: {stage}")
+
+            scm = StubSCM(origin_bare)
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            with mock.patch("factory.git_ops.rebase_onto_base") as mock_rebase:
+                final_state = engine.run_until_pause()
+
+            mock_rebase.assert_not_called()
+            self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(scm.pr_create_calls, 1)
+            # Published commit must still be an ancestor of HEAD (no history rewrite)
+            anc = subprocess.run(
+                ["git", "-C", str(ws.worktree_path), "merge-base", "--is-ancestor", published_sha, "HEAD"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(anc.returncode, 0)
+
+    def test_pre_review_pr_head_sha_retry_recovers_and_persistent_mismatch_escalates(self) -> None:
+        # Subtest A: transient stale head_sha with stale CONFLICTING/DIRTY recovers on retry
+        with (
+            self.subTest(case="transient_stale_sha_recovers"),
+            tempfile.TemporaryDirectory(prefix="factory-e2e-prereview-sha-retry-") as td,
+        ):
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, state = _seed_frozen_run(
+                target_repo, run_id="20261229-072002-sha-retry", ui_touched=False
+            )
+            ws = git_ops.prepare_worktree(
+                target_repo, intake.run_id, "prereview-sha-retry", "main", workspace_setup=repo_cfg.workspace_setup
+            )
+            (ws.worktree_path / "README.md").write_text("# Demo Repo\nsha-retry\n", encoding="utf-8")
+            git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): sha retry")
+            git_ops.push_branch(ws.worktree_path, ws.branch, force_with_lease=False)
+
+            scm = StubSCM(origin_bare)
+            pr = scm.create_or_update_pr(ws.worktree_path, "main", ws.branch, "feat(demo): sha retry", "body")
+            stale_sha = "0" * 40
+            scm.pr_status_hook = (
+                lambda snap, call_num: (
+                    replace(snap, head_sha=stale_sha, mergeable="CONFLICTING", merge_state_status="DIRTY")
+                    if call_num == 1
+                    else replace(snap, mergeable="MERGEABLE", merge_state_status="CLEAN")
+                )
+            )
+
+            state.state = State.REVIEWING
+            state.worktree_path = str(ws.worktree_path)
+            state.branch = ws.branch
+            state.pr_number = pr.number
+            state.pr_url = pr.url
+            state.head_sha = pr.head_sha
+            store.save_state(state)
+
+            def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
+                del agent_id
+                head = current_head_sha(Path(spec.cwd))
+                csr_dir = result_path.parent / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
+                return {"status": "completed", "csr_run_dir": str(csr_dir), "final_json_path": str(final_p)}
+
+            sleeps: list[float] = []
+            runner = StubRunner(handle_agent)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=sleeps.append)
+
+            nxt = engine._handle_reviewing(intake, state)
+            self.assertEqual(nxt.state, State.CI_WAITING)
+            self.assertEqual(scm.pr_status_calls, 2)
+            self.assertEqual(len(sleeps), 1)
+            self.assertEqual(runner.launch_count_for_stage("reviewing"), 1)
+
+        # Subtest B: persistent stale head_sha fails closed with REVIEW_GATE_SHA_MISMATCH and zero CSR
+        with (
+            self.subTest(case="persistent_stale_sha_escalates"),
+            tempfile.TemporaryDirectory(prefix="factory-e2e-prereview-sha-mismatch-") as td,
+        ):
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, state = _seed_frozen_run(
+                target_repo, run_id="20261229-072003-sha-mismatch", ui_touched=False
+            )
+            ws = git_ops.prepare_worktree(
+                target_repo, intake.run_id, "prereview-sha-mismatch", "main", workspace_setup=repo_cfg.workspace_setup
+            )
+            (ws.worktree_path / "README.md").write_text("# Demo Repo\nsha-mismatch\n", encoding="utf-8")
+            git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): sha mismatch")
+            git_ops.push_branch(ws.worktree_path, ws.branch, force_with_lease=False)
+
+            scm = StubSCM(origin_bare)
+            pr = scm.create_or_update_pr(ws.worktree_path, "main", ws.branch, "feat(demo): sha mismatch", "body")
+            stale_sha = "1" * 40
+            scm.pr_status_hook = lambda snap, _n: replace(
+                snap, head_sha=stale_sha, mergeable="MERGEABLE", merge_state_status="CLEAN"
+            )
+
+            state.state = State.REVIEWING
+            state.worktree_path = str(ws.worktree_path)
+            state.branch = ws.branch
+            state.pr_number = pr.number
+            state.pr_url = pr.url
+            state.head_sha = pr.head_sha
+            store.save_state(state)
+
+            sleeps2: list[float] = []
+            runner = StubRunner(lambda spec, res_p, aid: (_ for _ in ()).throw(AssertionError("CSR should not run")))
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=sleeps2.append)
+
+            esc = engine._handle_reviewing(intake, state)
+            self.assertEqual(esc.state, State.ESCALATED)
+            self.assertIsNotNone(esc.escalation)
+            assert esc.escalation is not None
+            self.assertEqual(esc.escalation.code, "REVIEW_GATE_SHA_MISMATCH")
+            self.assertGreaterEqual(scm.pr_status_calls, 2)
+            self.assertEqual(len(sleeps2), scm.pr_status_calls - 1)
+            self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

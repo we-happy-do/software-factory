@@ -7,13 +7,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
-from factory.cmd_runner import load_safe_env_template, run_logged_command
+from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
 from factory.models import IntakeSpec, RepoConfig, RunState, UploadedAsset
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
@@ -23,6 +24,8 @@ from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
 _GATE_KEYS: tuple[str, ...] = ("wiki_index_check", "pr_docs_check")
+_PR_SHA_SYNC_MAX_ATTEMPTS = 4
+_PR_SHA_SYNC_RETRY_DELAY_SEC = 2.0
 
 
 @dataclass
@@ -133,6 +136,29 @@ def run_gates_and_redlines(
     return (False, redline_err, logs, "REDLINE_VIOLATION") if redline_err else (True, "", logs, None)
 
 
+def _remote_branch_exists(wt: Path, branch: str) -> bool:
+    """Return True if `origin` already publishes `refs/heads/<branch>`; raise GitError on failure."""
+    env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=wt)
+    remote = subprocess.run(
+        ["git", "-C", str(wt), "remote", "get-url", "origin"],
+        capture_output=True, text=True, env=env, check=False, timeout=30,
+    )
+    if remote.returncode != 0:
+        return False
+    ref = f"refs/heads/{branch}"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(wt), "ls-remote", "--heads", "origin", ref],
+            capture_output=True, text=True, env=env, check=False, timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise git_ops.GitError(f"git ls-remote --heads origin {ref} timed out after 60s") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise git_ops.GitError(f"git ls-remote --heads origin {ref} failed (rc={proc.returncode}): {detail}")
+    return any(len(parts := ln.split()) >= 2 and parts[-1] == ref for ln in proc.stdout.splitlines())
+
+
 def commit_and_verify(
     ctx: StageContext,
     wt: Path,
@@ -153,23 +179,39 @@ def commit_and_verify(
         return False, commit_msg, str(exc), [], None
     if rebase_before_verify:
         rlog = rebase_log_name or f"pre-verify-rebase-{log_name}"
-        try:
-            rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
-        except git_ops.GitError as exc:
-            log_p = ctx.store.write_log(rlog, str(exc))
-            return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
-        if not rebased_ok:
-            log_p = ctx.store.write_log(rlog, detail)
-            return False, commit_msg, detail, [str(log_p)], "MERGE_CONFLICT"
-        try:
-            changed = git_ops.changed_files_from_base(wt, base)
-        except git_ops.GitError as exc:
-            log_p = ctx.store.write_log(rlog, str(exc))
-            return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
-        if not changed:
-            msg = f"Rebase onto {base!r} left no net changes relative to base branch"
-            log_p = ctx.store.write_log(rlog, msg)
-            return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
+        branch = (state.branch or "").strip()
+        if not branch:
+            rc_br, cur_br = git_stdout(wt, "rev-parse", "--abbrev-ref", "HEAD")
+            branch = cur_br if rc_br == 0 and cur_br and cur_br != "HEAD" else ""
+        published = False
+        if branch:
+            try:
+                published = _remote_branch_exists(wt, branch)
+            except git_ops.GitError as exc:
+                log_p = ctx.store.write_log(rlog, str(exc))
+                return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
+        if published:
+            ctx.store.write_log(
+                rlog, f"Skipped pre-verify rebase: remote branch origin/{branch} already exists\n"
+            )
+        else:
+            try:
+                rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
+            except git_ops.GitError as exc:
+                log_p = ctx.store.write_log(rlog, str(exc))
+                return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
+            if not rebased_ok:
+                log_p = ctx.store.write_log(rlog, detail)
+                return False, commit_msg, detail, [str(log_p)], "MERGE_CONFLICT"
+            try:
+                changed = git_ops.changed_files_from_base(wt, base)
+            except git_ops.GitError as exc:
+                log_p = ctx.store.write_log(rlog, str(exc))
+                return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
+            if not changed:
+                msg = f"Rebase onto {base!r} left no net changes relative to base branch"
+                log_p = ctx.store.write_log(rlog, msg)
+                return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
     ok, err, log_p = run_cmd(ctx, wt, "verify", log_name)
     return ok, commit_msg, err, ([log_p] if log_p else []), None
 
@@ -239,24 +281,50 @@ def run_csr_resolve_comments(
     )
 
 
-def check_pr_before_review(scm: SCMAdapter, wt: Path, state: RunState) -> RunState | None:
-    """Read-only PR state/conflict guard before launching a fresh CSR review agent."""
+def check_pr_before_review(
+    scm: SCMAdapter,
+    wt: Path,
+    state: RunState,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = _PR_SHA_SYNC_MAX_ATTEMPTS,
+    retry_delay_sec: float = _PR_SHA_SYNC_RETRY_DELAY_SEC,
+) -> RunState | None:
+    """Read-only PR state/SHA/conflict guard before launching a fresh CSR review agent."""
     if state.pr_number is None:
         return None
-    try:
-        pr = scm.get_pr_status(wt, state.pr_number)
-    except SCMError as exc:
-        return machine.escalate(state, exc.code, str(exc), [])
-    pr_state = pr.state.strip().upper()
-    mergeable = pr.mergeable.strip().upper()
-    merge_st = pr.merge_state_status.strip().upper()
-    if pr_state != "OPEN":
+    expected_sha = (state.head_sha or "").strip()
+    attempts = max(1, max_attempts)
+    pr = None
+    for attempt in range(attempts):
+        try:
+            pr = scm.get_pr_status(wt, state.pr_number)
+        except SCMError as exc:
+            return machine.escalate(state, exc.code, str(exc), [])
+        pr_state = pr.state.strip().upper()
+        if pr_state != "OPEN":
+            return machine.escalate(
+                state,
+                "REVIEW_GATE_PR_NOT_OPEN",
+                f"PR #{pr.number} state is {pr.state!r}",
+                [],
+            )
+        if not expected_sha or pr.head_sha.strip() == expected_sha:
+            break
+        if attempt + 1 < attempts:
+            sleep_fn(retry_delay_sec)
+    else:
+        assert pr is not None
         return machine.escalate(
             state,
-            "REVIEW_GATE_PR_NOT_OPEN",
-            f"PR #{pr.number} state is {pr.state!r}",
+            "REVIEW_GATE_SHA_MISMATCH",
+            f"PR #{pr.number} head_sha {pr.head_sha!r} != expected state.head_sha {expected_sha!r} "
+            f"after {attempts} attempts",
             [],
         )
+    assert pr is not None
+    mergeable = pr.mergeable.strip().upper()
+    merge_st = pr.merge_state_status.strip().upper()
     if mergeable == "CONFLICTING" or merge_st == "DIRTY":
         return machine.escalate(
             state,
