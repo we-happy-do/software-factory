@@ -192,14 +192,12 @@ class TestUIFlow(unittest.TestCase):
         self.assertEqual(handle_verifying(self.ctx, self.state).state, State.IMPLEMENTING)
         for origin, target in [(ReverifyOrigin.RESOLVING, State.LOCAL_FIXING),
                                (ReverifyOrigin.CI_FIXING, State.CI_FIXING),
-                               (ReverifyOrigin.MERGING_REBASE, State.ESCALATED)]:
+                               (ReverifyOrigin.MERGING_REBASE, State.LOCAL_FIXING)]:
             with self.subTest(origin=origin), patch("factory.engine_stages.commit_and_verify",
                                                  return_value=(True, "title", "", [], None)):
                 self.reverify(origin)
                 out = handle_reverifying(self.ctx, self.state)
                 self.assertEqual(out.state, target)
-                if target == State.ESCALATED:
-                    self.assertEqual(out.escalation.code, "POST_REBASE_VERIFY_FAILED")
                 self.state = out
 
     def test_rebase_human(self):

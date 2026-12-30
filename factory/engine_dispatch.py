@@ -30,6 +30,7 @@ from factory.models import (
     RepoConfig,
     RunState,
 )
+from factory.review_budget import effective_budget_limit
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_payloads import check_activity, check_inspect_fields
@@ -45,6 +46,12 @@ from factory.stage_archive import (
 )
 from factory.states import State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
+
+_FINAL_BUDGET_STAGE_COUNTERS: dict[str, tuple[str, str]] = {
+    "implementing": ("dev_fix_rounds", "max_dev_fix_rounds"),
+    "local_fixing": ("local_fix_rounds", "max_local_fix_rounds"),
+    "ci_fixing": ("ci_fix_rounds", "max_ci_fix_rounds"),
+}
 
 
 def _utc_now_iso() -> str:
@@ -168,13 +175,19 @@ class StageDispatcher:
         return self.store.write_log(log_name, content)
 
     def _resolve_runner_params(
-        self, intake: IntakeSpec, stage_key: str
+        self, intake: IntakeSpec, stage_key: str, *, state: RunState | None = None
     ) -> tuple[str, str | None, str | None, str | None, int]:
         rcfg = self.repo_cfg.runner
         override = rcfg.stage_overrides.get(stage_key, {})
         provider = str(intake.overrides.provider or override.get("provider") or rcfg.default_provider)
         model = override.get("model") or rcfg.default_model
         thinking = override.get("thinking") or rcfg.default_thinking
+        if state is not None and stage_key in _FINAL_BUDGET_STAGE_COUNTERS:
+            counter, max_attr = _FINAL_BUDGET_STAGE_COUNTERS[stage_key]
+            used = int(getattr(state.budgets, counter))
+            limit = effective_budget_limit(state, self.repo_cfg, counter, max_attr)
+            if used > 0 and used >= limit and (thinking or "").strip().lower() != "high":
+                thinking = "high"
         mode = override.get("mode") or rcfg.provider_modes.get(provider)
         timeout_sec = int(override.get("timeout_sec") or rcfg.stage_timeout_sec)
         return provider, model, thinking, mode, timeout_sec
@@ -325,7 +338,7 @@ class StageDispatcher:
             stem = f"{stage_key}-scope-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
         result_path = self.store.results_dir / f"{stem}.json"
-        provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
+        provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key, state=state)
 
         try:
             if not state.active_agent and not state.pending_dispatch:

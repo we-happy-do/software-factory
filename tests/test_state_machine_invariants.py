@@ -633,11 +633,11 @@ class TestStateMachineInvariants(unittest.TestCase):
             last_stage_tree_fp="tree1",
         )
 
-        # Conflict during rebase immediately escalates MERGE_CONFLICT
+        # Conflict during rebase routes to LOCAL_FIXING (preserving MERGING_REBASE origin)
         conflict = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=True)
-        self.assertEqual(conflict.state, State.ESCALATED)
-        assert conflict.escalation is not None
-        self.assertEqual(conflict.escalation.code, "MERGE_CONFLICT")
+        self.assertEqual(conflict.state, State.LOCAL_FIXING)
+        self.assertEqual(conflict.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+        self.assertEqual(conflict.budgets.local_fix_rounds, 1)
 
         # Rebase round 1 -> REVERIFYING(MERGING_REBASE)
         rv1 = on_merge_behind_rebased(state, repo_cfg=cfg, head_sha="sha2", tree_fp="tree2")
@@ -645,16 +645,16 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(rv1.reverify_origin, ReverifyOrigin.MERGING_REBASE)
         self.assertEqual(rv1.budgets.rebase_rounds, 1)
 
-        # Post-rebase verify failure immediately escalates POST_REBASE_VERIFY_FAILED
+        # Post-rebase verify failure routes to LOCAL_FIXING within local_fix_rounds budget
         post_fail = on_reverify_done(
             rv1,
             passed=False,
             repo_cfg=cfg,
             failure_summary="tests broke after rebase",
         )
-        self.assertEqual(post_fail.state, State.ESCALATED)
-        assert post_fail.escalation is not None
-        self.assertEqual(post_fail.escalation.code, "POST_REBASE_VERIFY_FAILED")
+        self.assertEqual(post_fail.state, State.LOCAL_FIXING)
+        self.assertEqual(post_fail.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+        self.assertEqual(post_fail.budgets.local_fix_rounds, 1)
 
         # Complete round 1 -> back to MERGING -> Rebase round 2 -> back to MERGING -> Round 3 exhausts budget
         s = on_reverify_done(rv1, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="t2")
@@ -1827,17 +1827,21 @@ class TestStateMachineInvariants(unittest.TestCase):
                     conflict_source="merging_pr_conflict",
                 )
                 expected_source = "merging_pr_conflict"
+                self.assertEqual(state.state, State.ESCALATED)
             else:
                 state = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=True)
                 expected_source = "merging_rebase_conflict"
+                self.assertEqual(state.state, State.LOCAL_FIXING)
 
-            self.assertEqual(state.state, State.ESCALATED)
             self.assertIsNotNone(state.pending_conflict_review_compensation)
             assert state.pending_conflict_review_compensation is not None
             self.assertEqual(state.pending_conflict_review_compensation.invalidated_head_sha, cur_sha)
             self.assertEqual(state.pending_conflict_review_compensation.source, expected_source)
 
-            state = apply_resume(state, cfg, reverify=True)
+            if state.state == State.ESCALATED:
+                state = apply_resume(state, cfg, reverify=True)
+            else:
+                state = on_local_fix_done(state, tree_fp=f"fix-tree-{idx + 2}")
             self.assertEqual(state.state, State.REVERIFYING)
             self.assertEqual(state.reverify_origin, ReverifyOrigin.MERGING_REBASE)
 
@@ -1921,7 +1925,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         s0 = on_review_done(s0, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg_disabled)
         s0 = on_ci_result(s0, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg_disabled)
         s0 = on_merge_behind_rebased(s0, repo_cfg=cfg_disabled, conflict=True)
-        s0 = apply_resume(s0, cfg_disabled, reverify=True)
+        s0 = on_local_fix_done(s0, tree_fp="tree2")
         s0 = on_reverify_done(s0, passed=True, repo_cfg=cfg_disabled, head_sha="sha2", tree_sha="t2")
         self.assertEqual(s0.conflict_review_compensations, 0)
         self.assertIsNone(s0.pending_conflict_review_compensation)
@@ -1936,14 +1940,14 @@ class TestStateMachineInvariants(unittest.TestCase):
             s = on_review_done(s, CSRReviewOutcome(head_sha=cur, merge_allowed=True, score=5), cfg3)
             s = on_ci_result(s, ci_status=CIStatus(head_sha=cur, state="SUCCESS"), repo_cfg=cfg3)
             s = on_merge_behind_rebased(s, repo_cfg=cfg3, conflict=True)
-            s = apply_resume(s, cfg3, reverify=True)
+            s = on_local_fix_done(s, tree_fp=f"fix-tree-{idx + 2}")
             s = on_reverify_done(s, passed=True, repo_cfg=cfg3, head_sha=nxt, tree_sha=f"t{idx + 2}")
         self.assertEqual(s.conflict_review_compensations, 2)
 
         cfg1 = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=1)
         s = on_review_done(s, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg1)
         s = on_ci_result(s, ci_status=CIStatus(head_sha="sha3", state="SUCCESS"), repo_cfg=cfg1)
-        s = on_merge_behind_rebased(s, repo_cfg=cfg1, conflict=True)
+        s = escalate(s, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
         s = apply_resume(s, cfg1, reverify=True)
         s = on_reverify_done(s, passed=True, repo_cfg=cfg1, head_sha="sha4", tree_sha="t4")
         self.assertEqual(s.conflict_review_compensations, 2)
@@ -2039,7 +2043,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         s = on_ci_result(s, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
 
         # MERGING MERGE_CONFLICT arms pending without granting yet
-        paused = on_merge_behind_rebased(s, repo_cfg=cfg, conflict=True)
+        paused = escalate(s, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
         self.assertEqual(paused.conflict_review_compensations, 0)
         self.assertIsNotNone(paused.pending_conflict_review_compensation)
 
@@ -2066,11 +2070,12 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(rv.conflict_review_compensations, 0)
         self.assertIsNotNone(rv.pending_conflict_review_compensation)
 
-        # POST_REBASE_VERIFY_FAILED, GIT_PUSH_FAILED, WORKER_CRASHED preserve pending and grant 0
+        # Verify failure (budget=0), GIT_PUSH_FAILED, WORKER_CRASHED preserve pending and grant 0
+        cfg_no_local = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3, max_local_fix_rounds=0)
         for fail_step in ("verify", "push", "crash"):
             if fail_step == "verify":
-                failed = on_reverify_done(rv, passed=False, repo_cfg=cfg, failure_summary="test failed")
-                self.assertEqual(failed.escalation.code, "POST_REBASE_VERIFY_FAILED")
+                failed = on_reverify_done(rv, passed=False, repo_cfg=cfg_no_local, failure_summary="test failed")
+                self.assertEqual(failed.escalation.code, "BUDGET_EXHAUSTED")
             elif fail_step == "push":
                 failed = escalate(rv, "GIT_PUSH_FAILED", "push rejected", [])
             else:
@@ -2107,7 +2112,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         base = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
         base = on_review_done(base, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg)
         base = on_ci_result(base, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
-        paused = on_merge_behind_rebased(base, repo_cfg=cfg, conflict=True)
+        paused = escalate(base, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
         self.assertIsNotNone(paused.pending_conflict_review_compensation)
 
         # 1) Unchanged HEAD clears pending and does not leak to later RESOLVING -> REVERIFYING
@@ -2161,7 +2166,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         s = on_review_done(s, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg)
         s = on_ci_result(s, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
         s = on_merge_behind_rebased(s, repo_cfg=cfg, conflict=True)
-        s = apply_resume(s, cfg, reverify=True)
+        s = on_local_fix_done(s, tree_fp="tree2")
         s = on_reverify_done(s, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
 
         # 1) Stale approval from sha1 is invalidated on re-entering REVIEWING
