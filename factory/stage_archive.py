@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_payloads import Agent, check_activity
 from factory.states import PAUSED_STATES, State
-from factory.store import RunStore
+from factory.store import RunStore, StoreCorruptionError
 
 _UNCERTAIN = "PASEO_DISPATCH_UNCERTAIN"
 _RECOVERY = "核对原 daemon、工作区、Agent 标签和执行目录，恢复唯一可核验记录后 resume。无法确认时请人工检查后 abort。"
@@ -84,7 +85,31 @@ def _inventory(state: RunState, runner: PaseoRunner) -> list[Agent]:
     )
 
 
-def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, strict: bool = False) -> list[Agent]:
+def _has_result_evidence(store: RunStore | None, agent: Agent) -> bool:
+    if store is None:
+        return False
+    stage = agent.labels.get("factory_stage", "")
+    round_str = agent.labels.get("factory_round", "")
+    if not re.fullmatch(r"[a-z0-9_]+", stage) or not round_str.isdigit() or int(round_str) <= 0:
+        return False
+    path = store.results_dir / f"{stage}-r{round_str}.json"
+    if not path.is_file():
+        return False
+    try:
+        RunStore.read_json_strict(path)
+        return True
+    except (OSError, ValueError, StoreCorruptionError):
+        return False
+
+
+def _members(
+    state: RunState,
+    runner: PaseoRunner,
+    *,
+    attention: bool = False,
+    strict: bool = False,
+    store: RunStore | None = None,
+) -> list[Agent]:
     binding = state.paseo_workspace
     expected = set(binding.agent_ids)
     seen = set()
@@ -99,8 +124,9 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
             and agent.labels.get("factory_stage") == stage_config_key(row.stage, row.substep)
             and agent.labels.get("factory_round") == str(row.round_num)
             for row in state.stage_archives
-        )
-        allow_bg = has_evidence and agent.status.lower() in {"idle", "closed"}
+        ) or _has_result_evidence(store, agent)
+        status = agent.status.lower()
+        allow_bg = has_evidence and status in {"idle", "completed", "closed"}
         if (
             agent.id not in expected
             or agent.id in seen
@@ -112,7 +138,7 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
             or not agent.labels.get("factory_dispatch")
             or binding.dispatch_tokens.get(agent.id, agent.labels["factory_dispatch"]) != agent.labels["factory_dispatch"]
             or (agent.background and not allow_bg)
-            or agent.status.lower() not in {"idle", "closed", "error"}
+            or (status not in {"idle", "closed", "error"} and not (allow_bg and status == "completed"))
         ):
             raise ValueError("Unsafe workspace member")
         for row in state.stage_archives:
@@ -123,11 +149,16 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
             ):
                 raise ValueError("Changed dispatch evidence")
         inspected = runner.inspect(agent.id)
-        if strict and (not {"Archived", "ArchivedAt", "PendingPermissions"} <= inspected.raw.keys()
-                       or agent.status != ("closed" if agent.archived_at else "idle")):
+        if strict and (
+            not {"Archived", "ArchivedAt", "PendingPermissions"} <= inspected.raw.keys()
+            or (
+                agent.status != ("closed" if agent.archived_at else "idle")
+                and not (allow_bg and not agent.archived_at and status == "completed")
+            )
+        ):
             raise ValueError("Incomplete stage inspection")
         _check_inspection(state, inspected, agent.id, agent.labels, allow_background=allow_bg)
-        if inspected.status.lower() != agent.status.lower():
+        if inspected.status.lower() != status:
             raise ValueError("Agent status changed")
         check_activity(
             agent, inspected.raw, archived=binding.archive_status == "archived",
@@ -271,7 +302,7 @@ def _observe(store: RunStore, cfg: RepoConfig, st: RunState, runner: PaseoRunner
         ws = verify_cleanup_binding(st, cfg, runner)
         if ws.status not in {"done", "attention"}:
             raise ValueError("Unsafe workspace")
-    members = _members(st, runner, strict=True)
+    members = _members(st, runner, strict=True, store=store)
     if archived and any(not m.archived_at for m in members):
         raise ValueError("Unconfirmed workspace closure")
     agent, = [m for m in members if m.id == row.agent_id]

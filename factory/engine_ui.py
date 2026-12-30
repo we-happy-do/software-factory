@@ -78,6 +78,14 @@ def _check_clean_worktree(wt: Path, expected_head: str) -> str | None:
     return None
 
 
+def _clear_ui_dir_pngs(ui_dir: Path) -> None:
+    if not ui_dir.is_dir():
+        return
+    for path in ui_dir.rglob("*.png"):
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+
+
 def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
     if not ui_dir.is_dir():
         return []
@@ -202,6 +210,7 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
             out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
             sync_err: str | None = None
             with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+                _clear_ui_dir_pngs(ui_dir)
                 before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
                 ok, err, log_p = run_cmd(
                     ctx, wt, "ui_evidence", log_name, state=state, guard_fds=fds,

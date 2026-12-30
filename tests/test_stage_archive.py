@@ -81,6 +81,73 @@ class InspectionTests(unittest.TestCase):
             members = _members(st_with_evidence, runner, strict=True)
         self.assertEqual([m.id for m in members], ["a1"])
 
+    def test_members_allows_background_with_result_json_and_completed_status(self):
+        import tempfile
+
+        from factory.models import AgentStatus, PaseoWorkspace, RunState
+        from factory.runner.paseo import PaseoRunner
+        from factory.runner.paseo_payloads import Agent
+        from factory.stage_archive import _members
+        from factory.store import RunStore
+
+        labels = {
+            "factory_run": "r",
+            "factory_stage": "implementing",
+            "factory_round": "1",
+            "factory_dispatch": "tok-1",
+        }
+        binding = PaseoWorkspace(
+            "r", "target", "/", "/tmp", "title",
+            workspace_id="ws-1", agent_ids=["a1"], dispatch_tokens={"a1": "tok-1"},
+        )
+        runner = PaseoRunner()
+        with tempfile.TemporaryDirectory() as td:
+            store = RunStore(Path(td) / "run")
+            store.results_dir.mkdir(parents=True, exist_ok=True)
+            st = RunState("r", "repo", State.MERGED, worktree_path="/tmp", paseo_workspace=binding)
+
+            for status in ("idle", "completed"):
+                agent = Agent("a1", "ws-1", "/tmp", status, labels, background_work=None, waiting_on=0, background=True)
+                inspected = AgentStatus(
+                    "a1", status,
+                    raw={
+                        "Id": "a1", "WorkspaceId": "ws-1", "Cwd": "/tmp", "Status": status,
+                        "Labels": labels, "Background": True, "WaitingOn": 0,
+                        "PendingPermissions": [], "Archived": False, "ArchivedAt": None,
+                    },
+                )
+                # Without result.json on disk -> still rejected
+                res_file = store.results_dir / "implementing-r1.json"
+                if res_file.exists():
+                    res_file.unlink()
+                with (
+                    patch.object(runner, "list_agents", return_value=[agent]),
+                    patch.object(runner, "inspect", return_value=inspected),
+                    self.assertRaises(ValueError),
+                ):
+                    _members(st, runner, strict=True, store=store)
+
+                # With valid result.json on disk -> allowed
+                res_file.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+                with (
+                    patch.object(runner, "list_agents", return_value=[agent]),
+                    patch.object(runner, "inspect", return_value=inspected),
+                ):
+                    members = _members(st, runner, strict=True, store=store)
+                self.assertEqual([m.id for m in members], ["a1"])
+
+                # With pending_permissions non-empty -> rejected even when result.json exists
+                inspected_perm = AgentStatus(
+                    "a1", status,
+                    raw={**inspected.raw, "PendingPermissions": [{"id": "perm-1"}]},
+                )
+                with (
+                    patch.object(runner, "list_agents", return_value=[agent]),
+                    patch.object(runner, "inspect", return_value=inspected_perm),
+                    self.assertRaises(ValueError),
+                ):
+                    _members(st, runner, strict=True, store=store)
+
 
 class ArchiveTests(unittest.TestCase):
     setUp = cleanup.CleanupTests.setUp

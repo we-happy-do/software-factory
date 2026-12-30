@@ -186,7 +186,7 @@ def finish_cleanup(
                 step = "MEMBERS"
                 if ws.status not in {"done", "failed", "attention"}:
                     raise ValueError("Workspace not settled")
-                members = _members(state, runner, attention=ws.status == "attention")
+                members = _members(state, runner, attention=ws.status == "attention", store=store)
 
                 def preflight() -> None:
                     if ws != verify_cleanup_binding(state, cfg, runner) or members != _inventory(
@@ -209,7 +209,7 @@ def finish_cleanup(
                 raise ValueError("Project identity changed")
             if Path(binding.path).exists() and str(_checkout(state, cfg)[0]) != binding.root:
                 raise ValueError("Checkout identity changed")
-            members = _members(state, runner)
+            members = _members(state, runner, store=store)
             if any(
                 w.id == binding.workspace_id or str(Path(w.path).resolve()) == binding.path
                 for w in runner.list_workspaces()

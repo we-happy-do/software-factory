@@ -300,3 +300,48 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertEqual(out.state, State.ESCALATED)
         self.assertIn("工作区被污染", out.escalation.reason)
         self.assertIn("ui_evidence", out.escalation.reason)
+
+    def test_verified_retry_capture_clears_stale_pngs_before_running_command(self) -> None:
+        origin_bare, target_repo, store, cfg = self._setup_env(with_command=False, embed=False)
+        out_dir = store.run_dir / "external-ui-out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg.ui_evidence.output_dir = str(out_dir)
+        fresh_png = ui_fixtures.png(99)
+        cfg.commands["ui_evidence"] = [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                f"Path({str(out_dir / 'shot-0.png')!r}).write_bytes({fresh_png!r})"
+            ),
+        ]
+        intake = store.load_intake()
+        state = store.load_state()
+        state.state = State.VERIFYING
+        state.worktree_path = str(target_repo)
+
+        def fake_dispatch(_st, _stage, _substep, seq, **_kw):
+            res = store.results_dir / f"verifying_visual-r{seq}.json"
+            return (
+                type("Res", (), {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"})(),
+                res,
+            )
+
+        ctx = StageContext(
+            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+            sync_skills_script=None, dispatch_agent=fake_dispatch, save_state=store.save_state,
+        )
+        begin_cycle(ctx, state, "feat(demo): ui retry", required=True)
+        cp = state.ui_checkpoint
+        ui_dir = store.run_dir / cp["ui_dir"]
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        # Seed stale PNGs from a prior failed/aborted capture attempt
+        (ui_dir / "stale-old.png").write_bytes(ui_fixtures.png(1))
+        (ui_dir / "shot-0.png").write_bytes(ui_fixtures.png(2))
+
+        out = check_ui(ctx, state)
+        self.assertIsInstance(out, dict)
+        self.assertEqual(out["images"], [f"{cp['ui_dir']}/shot-0.png"])
+        self.assertFalse((ui_dir / "stale-old.png").exists())
+        self.assertEqual((ui_dir / "shot-0.png").read_bytes(), fresh_png)
