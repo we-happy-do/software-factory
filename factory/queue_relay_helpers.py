@@ -16,6 +16,7 @@ from factory.concurrency_models import PhaseLockSnapshot
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
 from factory.operation_locks import probe_operation_locks
 from factory.phase_locks import PhaseLockManager
+from factory.progress import build_progress, render_progress_tables
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot, QueueValidationError
 from factory.queue_policy import (
     CapacityTracker,
@@ -351,7 +352,14 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -
         {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num}
         if st.active_agent else None
     )
+    view = build_progress(st, repo_cfg or RepoConfig(name=st.repo_name, root="."))
     return {
+        "progress": {
+            "summary": view.summary,
+            "tables": render_progress_tables(view, max_chars=1500),
+            "limits_source": "config" if repo_cfg else "defaults",
+        },
+        "pr_number": st.pr_number,
         "ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value,
         "pr_url": st.pr_url, "head_sha": st.head_sha, "depends_on": st.depends_on,
         "queued_at": st.queued_at, "queue_block_reason": st.queue_block_reason,
@@ -394,4 +402,4 @@ def load_run_status(run_dir: Path, *, config_path: Path | None = None) -> dict[s
         except ConfigError as exc:
             if not str(exc).startswith("Unknown repository or non-existent directory:"):
                 raise
-    return build_run_status_payload(st, repo_cfg)
+    return {**build_run_status_payload(st, repo_cfg), "title": intake.title if intake else None}

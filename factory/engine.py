@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -52,11 +51,9 @@ from factory.models import (
     StageResult,
 )
 from factory.phase_locks import PhaseLockManager
+from factory.progress_dispatch import ProgressDispatch
 from factory.queue_scheduler import activate_queued_resume
-from factory.reporting import (
-    finalize_run_reports_and_notify,
-    notify_paseo_caller,
-)
+from factory.reporting import finalize_run_reports_and_notify, log_notify_error
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
@@ -78,13 +75,12 @@ class FactoryEngine(StageDispatcher):
         sleep_fn: Callable[[float], None] = time.sleep,
         sync_skills_script: Path | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
-        heartbeat_wait_fn: Callable[[threading.Event, float], bool] | None = None,
         queue_dir: Path | None = None,
         phase_locks: PhaseLockManager | None = None,
     ) -> None:
         self.store, self.repo_cfg, self.runner, self.scm = store, repo_cfg, runner, scm
         self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
-        self.clock_fn, self.heartbeat_wait_fn = clock_fn, heartbeat_wait_fn
+        self.clock_fn = clock_fn
         self.queue_dir = queue_dir
         self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
 
@@ -270,37 +266,46 @@ class FactoryEngine(StageDispatcher):
                 dispatch_agent=lambda st, stage, sub, r, **kw: self._dispatch_stage_agent(intake, st, stage, sub, r, **kw),
                 save_state=self._save_state, phase_locks=self.phase_locks,
             )
-            while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
-                prev_state = state.state
-                try:
-                    state = self._step(ctx, state)
-                except Exception as exc:
-                    tb_text = (
-                        f"[{_utc_now_iso()}] state={state.state.value} "
-                        f"error={type(exc).__name__}: {exc}\n"
-                        f"{traceback.format_exc()}"
-                    )
+            try:
+                dispatch = ProgressDispatch(self.store, self.repo_cfg, intake, self.runner)
+            except Exception as exc:
+                log_notify_error(self.store, "PROGRESS", state.caller_agent_id or "", exc)
+                dispatch = None
+            try:
+                last = state.history[-1] if state.history else None
+                if (dispatch is not None and not state.active_agent
+                        and isinstance(last, dict) and last.get("event") == "resume"):
+                    dispatch.submit(state)
+                while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
+                    prev_state, size = state.state, len(state.history)
                     try:
-                        log_path = self.store.write_log("runtime-error.log", tb_text)
-                        evidence = [str(log_path)]
-                    except OSError:
-                        evidence = [str(self.store.logs_dir)]
-                    state = escalate(
-                        state,
-                        "RUNTIME_ERROR",
-                        f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
-                        evidence,
-                    )
-                self._save_state(state)
-                if prev_state == State.PR_OPENING and state.state == State.REVIEWING and state.pr_url:
-                    notify_paseo_caller(
-                        "PR_OPENED",
-                        store=self.store,
-                        repo_cfg=self.repo_cfg,
-                        intake=intake,
-                        state=state,
-                        runner=self.runner,
-                    )
+                        state = self._step(ctx, state)
+                    except Exception as exc:
+                        tb_text = (
+                            f"[{_utc_now_iso()}] state={state.state.value} "
+                            f"error={type(exc).__name__}: {exc}\n"
+                            f"{traceback.format_exc()}"
+                        )
+                        try:
+                            log_path = self.store.write_log("runtime-error.log", tb_text)
+                            evidence = [str(log_path)]
+                        except OSError:
+                            evidence = [str(self.store.logs_dir)]
+                        state = escalate(
+                            state,
+                            "RUNTIME_ERROR",
+                            f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
+                            evidence,
+                        )
+                    self._save_state(state)
+                    if (dispatch is not None and state.state != prev_state and state.state not in PAUSED_STATES
+                            and state.state not in TERMINAL_STATES and len(state.history) > size):
+                        last = state.history[-1]
+                        if isinstance(last, dict) and last.get("from") == prev_state and last.get("to") == state.state:
+                            dispatch.submit(state)
+            finally:
+                if dispatch is not None:
+                    dispatch.close()
             self._finalize(intake, state)
             return state
 

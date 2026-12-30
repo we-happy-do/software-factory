@@ -3,7 +3,7 @@
 Exercises the real `factory.cli`, `FactoryEngine`, `PaseoRunner`, `GitHubAdapter`,
 `queue_relay`, and `watchdog` (NO `FACTORY_TEST_STUB_MODE`), using deterministic
 fake `paseo` and `gh` executables on `PATH` that record actual subprocess
-environments seen by `paseo run` and every `paseo send` callback/heartbeat.
+environments seen by `paseo run` and every `paseo send` callback/progress update.
 """
 
 from __future__ import annotations
@@ -1544,7 +1544,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
         )
 
-    def test_07_cross_dialogue_resume_notifications_and_heartbeats(self) -> None:
+    def test_07_cross_dialogue_resume_notifications_and_progress(self) -> None:
         cases = [
             ("default", [], "dialogue-alpha", True),
             ("redirected", ["--notify-agent", "dialogue-notify"], "dialogue-notify", True),
@@ -1579,14 +1579,6 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
 
                 pre_resume_run_count = len(harness.read_run_events(run_a))
                 pre_resume_send_count = len(harness.read_send_events(run_a))
-
-                # Add >1s wait delay on implementing so at least one real HEARTBEAT fires
-                harness.set_behavior(
-                    {
-                        "needs_human_once": [f"{run_a}:planning"],
-                        "wait_delay_sec": {f"{run_a}:implementing": 1.6},
-                    }
-                )
 
                 rc_res, out_res = harness.invoke_cli(
                     [
@@ -1627,7 +1619,8 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                 post_resume_sends = harness.read_send_events(run_a)[pre_resume_send_count:]
                 if expect_callbacks:
                     events_sent = {ev["event"] for ev in post_resume_sends}
-                    self.assertIn("HEARTBEAT", events_sent, post_resume_sends)
+                    self.assertNotIn("HEARTBEAT", events_sent, post_resume_sends)
+                    self.assertIn("PROGRESS", events_sent, post_resume_sends)
                     self.assertIn("MERGED", events_sent, post_resume_sends)
                     for ev in post_resume_sends:
                         self.assertEqual(ev["target_agent_id"], expected_caller, ev)

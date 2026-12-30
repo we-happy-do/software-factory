@@ -1,7 +1,7 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、关键步骤通知与轮次、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
@@ -80,20 +80,82 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
   - `MERGE_CONFLICT` 手工恢复与 `--reverify` 路由：**`resume --reverify` 复验本身不会代为解决冲突**。标准恢复清单为：① 只读核对 `<run_dir>/escalation-report.md`、冲突日志（如 `*-rebase-conflict.log`）、目标基线分支（`origin/<base_branch>`）与远端 HEAD；② 由人工在目标 worktree 完成冲突解决、清理冲突标记并确认代码与提交状态符合预期；③ 执行 `resume --run <run_dir> --reverify --detach`。`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）：已有 PR（`pr_number` 非空）路由至 `REVERIFYING`（其中 `MERGING` / `MERGE_CONFLICT` 恢复后置 `reverify_origin=MERGING_REBASE`，执行追加提交、全量 `verify` 印章、门禁、`--force-with-lease` 推送并重入 `REVIEWING`）；开 PR 前（`pr_number` 为空）路由至 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）。
 - **会话归属（`origin_agent_id`）与通知目标（`caller_agent_id`）分离及 `resume` 保持语义**：
   - `RunState.origin_agent_id` 由 `factory.cli init` 独立捕获去首尾空白的 `PASEO_AGENT_ID`（空/纯空白为 `None`），跨越 `run`、排队、暂停、`resume`、重试与崩溃接力全程持久化且不可变，并在 `init`、`status --run` 与 `resume` 返回 JSON 中暴露。
-  - `RunState.caller_agent_id` 专用于异步回调与长阶段心跳目标：`init` 默认将其设为 `origin_agent_id`；`--notify-agent` / `--no-notify-agent` 仅影响 `caller_agent_id`，绝不修改 `origin_agent_id`。
-  - `resume` 默认**原样保留**既有 `caller_agent_id`（包括曾通过 `--no-notify-agent` 禁用的 `None` 状态），不会从恢复操作发起会话的 `PASEO_AGENT_ID` 自动刷新；传入 `--notify-agent <id>` 或 `--no-notify-agent` 仅修改/禁用后续通知与心跳，绝不改变 `origin_agent_id`（可在 `status --run` 与 `resume` 输出中核验 `origin_agent_id` 与 `caller_agent_id`）。
+  - `RunState.caller_agent_id` 专用于异步回调目标：`init` 默认将其设为 `origin_agent_id`；`--notify-agent` / `--no-notify-agent` 仅影响 `caller_agent_id`，绝不修改 `origin_agent_id`。
+  - `resume` 默认**原样保留**既有 `caller_agent_id`（包括曾通过 `--no-notify-agent` 禁用的 `None` 状态），不会从恢复操作发起会话的 `PASEO_AGENT_ID` 自动刷新；传入 `--notify-agent <id>` 或 `--no-notify-agent` 仅修改/禁用后续通知，绝不改变 `origin_agent_id`（可在 `status --run` 与 `resume` 输出中核验 `origin_agent_id` 与 `caller_agent_id`）。
   - **向后兼容**：旧版缺失 `origin_agent_id` 字段的 `state.json` 加载为 `None`（绝不从 `caller_agent_id` 推断回填），使后续阶段启动保持未绑定状态并剥离派发进程的 `PASEO_AGENT_ID` 与 `PASEO_WORKSPACE_ID`。
 
 ## 6. 交付/熔断报告与 Paseo 异步回调通知
 
-L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和面向发起会话的尽力而为（best-effort）Paseo 异步回调：
+L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和发给所绑定通知会话的尽力而为（best-effort）Paseo 异步回调：
 
 - **检视额度明细与可观测性**：`factory.cli status --run` 同步输出结构化 `review_budget` 拆解（`base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining`、`pending_compensation`）；`delivery-report.md` 与 `escalation-report.md` 均包含 `## 检视额度明细` 章节及冲突补偿触发原因与新旧 HEAD SHA 追踪记录（含跳过原因），便于审计每次额度变化。
 
-- **触发时机与事件过滤**：在 `WAITING_HUMAN`、`ESCALATED`、`MERGED`（经 `finalize_run_reports_and_notify`）、`PR_OPENING` 打开 PR 后（`PR_OPENED`，经 `notify_paseo_caller`）以及运行中阶段等待期间（`HEARTBEAT`，经 `wait_for_agent_with_heartbeat`）触发；仅当通知/心跳目标 `state.caller_agent_id`（与阶段归属字段 `state.origin_agent_id` 相互独立）非空、事件命中 `repo_cfg.paseo_notify_events`（且 `HEARTBEAT` 需 `repo_cfg.heartbeat_interval_sec > 0`）且 runner 提供可调用的 `send_message` 时派发。
-- **长阶段只读心跳（`HEARTBEAT`）机制**：仅包围 `factory/engine.py` 中新派与续接运行中阶段 Agent 的 `runner.wait`（覆盖 `IMPLEMENTING`、`REVIEWING` 等全部 LLM 阶段）。必须满一个 `heartbeat_interval_sec` 间隔才发出首次心跳（短阶段不发），按单调时钟计算本次等待耗时并在消息中标明口径（`本次等待耗时（单调时钟）`），崩溃续接重新计时且不补发错过节拍；单次等待期间最多只有一个发送在途，若发送耗时较长则跳过已经错过的时间点；`runner.wait` 退出或抛错时立即取消后续调度且不阻塞在途发送。心跳仅使用只读状态快照发送，**不改变原等待超时、停止、预算或状态流转，不写 `RunState`，也不发送桌面心跳**。
-- **`[factory-notify]` 消息格式与只读护栏**：消息以 `[factory-notify]` 开头并受 1500 字符上限约束；详情超长时按确定性截断详情段，确保固定头部（含 `run_dir`、节点回调的 `state`/`report_path` 或心跳的 `Stage`/`Round`/单调时钟耗时）以及末尾只读操作护栏完整保留。其中节点回调要求仅只读阅读报告向用户汇报并等待决策，而 `[factory-notify] HEARTBEAT` 仅表示后台仍在等待阶段完成、**不推断 Agent 正在取得进展，无需查阅报告或人工决策，亦不承诺移动端保活**；两者均严禁未经确认自动执行 `factory.cli resume`、`factory.cli abort` 或改码。
-- **容错与失败日志**：回调（含 `HEARTBEAT`）过程中 `send_message` 抛出 `RunnerError` 或 `OSError`（或心跳调度内部捕获异常）时，将时间戳、事件、目标 `caller_agent_id` 与异常摘要追加至 `<run_dir>/logs/notify.log`（写日志本身遇 `OSError` 亦静默容错），绝不中断或改变主状态机流转。
+排查漏报时，先查 `<run_dir>/logs/notify.log` 和 `status --run`。引擎在渲染前排他创建 `logs/notify-<历史条数>-<状态>.claimed`，同一转换只尝试一次。标记仅说明已认领，无法证明会话收到消息。渲染失败、发送失败或认领后进程中断时，重连不会补发。
+
+关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。 进度视图根据持久化历史与当前状态生成。真实回退、新一轮和从暂停恢复后的实际推进可以再次通知。变基或改码后的过期审查、CI 与合入资格在表中标明失效，合入后移除待办。
+
+`notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
+
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、五项额度、必要告警和只读要求。五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前三轮均进入整改，第四轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第五轮审查，审查返工为 3 / 4。第五轮通过时仍为 3 / 4。
+
+变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
+
+**开 PR 前**
+
+[factory-notify] PROGRESS · demo · Add toolbar filter presets · 规划 · 🔄 进行中
+
+| 环节 | 当前进展 |
+| --- | --- |
+| 准备工作区 | ✅ 已准备 |
+| 规划 | 🔄 进行中 |
+| 开发 | ⏳ 待完成 |
+| 初验 | ⏳ 待完成 |
+| 建 PR | ⏳ 待完成 |
+| 审查 | ⏳ 待完成 |
+| 远端 CI | ⏳ 待完成 |
+| 最终合入 | ⏳ 待完成 |
+
+| 轮次额度 | 已用 / 有效上限 |
+| --- | --- |
+| 开发返工 | 0 / 2 |
+| 审查返工 | 0 / 3 |
+| 本地修复 | 0 / 2 |
+| CI 修复 | 0 / 2 |
+| 变基 | 0 / 2 |
+
+**开 PR 后**
+
+[factory-notify] PROGRESS · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
+
+| 环节 | 当前进展 |
+| --- | --- |
+| 准备工作区 | ✅ 已准备 |
+| 规划 | ✅ 已完成 |
+| 开发 | ✅ 已完成 |
+| 初验 | ✅ 通过 |
+| 建 PR | ✅ 已创建 |
+| 第一轮审查 | ❌ 未通过，1 个阻塞项，进入整改 |
+| 审查整改 | ✅ 已修改 |
+| 全量复验 | ❌ 复验失败 |
+| 本地修复 | ✅ 已完成 |
+| 全量复验 | ✅ 通过 |
+| 第二轮审查 | ✅ 通过，评分 96（代码已修改，已失效） |
+| 远端 CI | ❌ 未通过 |
+| CI 修复 | ✅ 已完成 |
+| 全量复验 | 🔄 进行中 |
+| 重新审查 | ⏳ 待完成 |
+| 远端 CI | ⏳ 待完成 |
+| 最终合入 | ⏳ 待完成 |
+
+| 轮次额度 | 已用 / 有效上限 |
+| --- | --- |
+| 开发返工 | 0 / 2 |
+| 审查返工 | 1 / 3 |
+| 本地修复 | 1 / 2 |
+| CI 修复 | 1 / 2 |
+| 变基 | 0 / 2 |
+
+`WAITING_HUMAN` 和 `ESCALATED` 先只读核查报告及证据，再等待用户明确决策。`PROGRESS`、`PR_OPENED` 和 `MERGED` 汇报后无需拍板。未经用户确认，禁止执行 `factory.cli resume`、`factory.cli abort` 或改码。 进度仅发给 `caller_agent_id`，无绑定时不发。`origin_agent_id` 记录任务归属。进度渲染、发送和通知日志故障不改变交付结果，普通进度发送与阶段等待独立执行。可查 `<run_dir>/logs/notify.log`；日志追加失败时静默容错。已启用的宿主机 watchdog 每 5 分钟巡检继续运行。
 
 ## 7. 三层崩溃保护与死进程守护
 

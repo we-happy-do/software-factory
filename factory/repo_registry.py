@@ -10,7 +10,13 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from factory.models import VALID_MERGE_METHODS, VALID_PASEO_NOTIFY_EVENTS, QueueConfig, RepoConfig
+from factory.models import (
+    DEFAULT_PASEO_NOTIFY_EVENTS,
+    VALID_MERGE_METHODS,
+    VALID_PASEO_NOTIFY_EVENTS,
+    QueueConfig,
+    RepoConfig,
+)
 
 DEFAULT_EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "repos.example.json"
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "software-factory" / "repos.json"
@@ -234,10 +240,8 @@ def list_registered_repo_names(
     """Return sorted repository names from user config, falling back to example config."""
     example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
     user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
-
     example_raw = reader(example_path, required=True)
     _validate_registry_envelope(example_raw, example_path)
-
     user_raw = reader(user_path, required=False)
     _validate_registry_envelope(user_raw, user_path)
 
@@ -365,11 +369,12 @@ def _load_merged_layers(
 
     example_raw = reader(example_path, required=True)
     _validate_registry_envelope(example_raw, example_path)
-
     user_raw = reader(user_path, required=False)
     _validate_registry_envelope(user_raw, user_path)
 
     merged_defaults = _normalize_repo_layer(example_raw.get("defaults") or {})
+    if merged_defaults.get("paseo_notify_events") == list(DEFAULT_PASEO_NOTIFY_EVENTS):
+        del merged_defaults["paseo_notify_events"]
     if user_raw.get("defaults"):
         merged_defaults = _deep_merge(
             merged_defaults, _normalize_repo_layer(user_raw["defaults"])
@@ -386,7 +391,6 @@ def _load_merged_layers(
                 merged_repos[repo_name] = _deep_merge(merged_repos[repo_name], normalized_entry)
             else:
                 merged_repos[repo_name] = normalized_entry
-
     return merged_defaults, merged_repos
 
 
@@ -409,7 +413,6 @@ def _build_repo_config(
             repo_override_raw.get("queue"), repo_name, str(repo_override_path)
         )
         merged = _deep_merge(merged, _normalize_repo_layer(repo_override_raw))
-
     merged["name"] = str(merged.get("name") or repo_name)
     merged["root"] = str(Path(str(merged.get("root") or repo_root)).expanduser().resolve())
     if isinstance(merged.get("csr_home"), str) and merged["csr_home"].strip():
@@ -425,7 +428,6 @@ def _build_repo_config(
             cfg.ui_evidence.validate()
     except (ValueError, TypeError, KeyError) as exc:
         raise ConfigError(f"Invalid RepoConfig for {repo_name!r}: {exc}") from exc
-
     if not cfg.name.strip() or not cfg.root.strip():
         raise ConfigError("RepoConfig.name and RepoConfig.root must be non-empty")
     if cfg.merge_method not in VALID_MERGE_METHODS:
@@ -442,7 +444,8 @@ def _build_repo_config(
             f"Invalid notifications.heartbeat_interval_sec for {cfg.name!r}: "
             f"expected int >= 0, got {cfg.heartbeat_interval_sec!r}"
         )
-
+    if "paseo_notify_events" not in merged and cfg.heartbeat_interval_sec == 0:
+        cfg.paseo_notify_events.remove("PROGRESS")
     _validate_queue_config(cfg.queue, cfg.name)
     cfg.queue.max_concurrent_runs = defaults_queue.max_concurrent_runs
     cfg.queue.max_concurrent_verifications = defaults_queue.max_concurrent_verifications

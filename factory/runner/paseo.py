@@ -10,9 +10,11 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from factory.cmd_runner import CancellableCommand
 from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig
 from factory.paseo_locks import exclusive_lock
 from factory.runner import paseo_payloads as payloads
@@ -33,6 +35,7 @@ from factory.runner.paseo_helpers import (
     validate_runner_models,
 )
 
+progress_command: ContextVar[CancellableCommand | None] = ContextVar("progress_command", default=None)
 DEFAULT_LAUNCH_MAX_RETRIES: int = 2
 DEFAULT_LAUNCH_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
 LAUNCH_LOCK_DIR_ENV: str = "FACTORY_PASEO_LOCK_DIR"
@@ -194,10 +197,13 @@ class PaseoRunner:
         allow_timeout: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         cmd = self._build_cmd(subargs)
+        env = build_paseo_launch_env(os.environ, None)
         try:
+            if context == "send" and (command := progress_command.get()) is not None:
+                return command.run(cmd, timeout, env=env)
             return subprocess.run(
                 cmd,
-                env=build_paseo_launch_env(os.environ, None),
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -397,16 +403,9 @@ class PaseoRunner:
 
     def send_message(self, agent_id: str, message: str, *, behavior: str = "queue") -> None:
         """Send an asynchronous prompt message to an existing Paseo agent session."""
-        if not isinstance(agent_id, str) or not agent_id.strip():
-            raise RunnerError(
-                "send_message requires a non-empty agent_id",
-                code="INVALID_SEND_ARGS",
-            )
-        if not isinstance(message, str) or not message.strip():
-            raise RunnerError(
-                "send_message requires a non-empty message",
-                code="INVALID_SEND_ARGS",
-            )
+        for name, value in (("agent_id", agent_id), ("message", message)):
+            if not isinstance(value, str) or not value.strip():
+                raise RunnerError(f"send_message requires a non-empty {name}", code="INVALID_SEND_ARGS")
         if behavior not in VALID_SEND_BEHAVIORS:
             raise RunnerError(
                 f"Invalid send_message behavior {behavior!r}; expected one of {sorted(VALID_SEND_BEHAVIORS)}",

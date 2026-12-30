@@ -42,9 +42,16 @@ def _leader_running(proc: subprocess.Popen[bytes]) -> bool:
 def main() -> int:
     """Hold inherited lock FDs through command cleanup, even if the worker disappears."""
     parent = select.poll()
-    parent.register(int(sys.argv[1]), select.POLLIN)
-    timeout = float(sys.argv[2])
-    cmd = sys.argv[3:]
+    parent_fd = int(sys.argv[1])
+    parent.register(parent_fd, select.POLLIN)
+    # Gated senders must register with their dispatcher before launching the CLI.
+    args = sys.argv[2:]
+    if args[0] == "--gated":
+        if os.read(parent_fd, 1) != b"1":
+            return 125
+        args = args[1:]
+    timeout = float(args[0])
+    cmd = args[1:]
     if parent.poll(0):
         return 125
     _adopt_orphans()
@@ -60,10 +67,10 @@ def main() -> int:
         while _leader_running(proc):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                print(f"\n[factory:cmd_runner] Command timed out after {sys.argv[2]}s", file=sys.stderr)
+                print(f"\n[factory:cmd_runner] Command timed out after {args[0]}s", file=sys.stderr)
                 print("timeout")
                 return 124
-            if parent.poll(min(50, max(1, int(remaining * 1000)))):
+            if parent.poll(max(1, int(min(50, remaining * 1000)))):
                 return 125
     finally:
         # A successful wrapper can exit while commands it spawned are still running.

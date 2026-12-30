@@ -1169,6 +1169,59 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertIsNone(legacy_loaded.pending_conflict_review_compensation)
             self.assertEqual(legacy_loaded.compensated_review_keys, [])
 
+    def test_legacy_event_layers(self) -> None:
+        from factory import machine, progress
+
+        state = machine.start_planning(RunState(
+            run_id="test", repo_name="demo", state=State.WORKSPACE_READY,
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user_path = root / "repos.json"
+            repo_root = root / "demo"
+            override = repo_root / ".factory" / "repo.json"
+            override.parent.mkdir(parents=True)
+
+            for layer in ("user_defaults", "repo_entry", "repo_override"):
+                for interval, events, expected in [
+                    (300, ["HEARTBEAT"], "PROGRESS"),
+                    (0, ["HEARTBEAT"], None),
+                    (0, None, None),
+                    (0, ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"], "PROGRESS"),
+                    (0, ["PROGRESS"], "PROGRESS"),
+                    (300, [], None),
+                    (300, ["WAITING_HUMAN", "ESCALATED", "MERGED"], None),
+                    (300, ["UNKNOWN"], ConfigError),
+                ]:
+                    with self.subTest(layer=layer, interval=interval, events=events):
+                        notifications = {"heartbeat_interval_sec": interval}
+                        if events is not None:
+                            notifications["paseo_events"] = events
+                        payload = {"notifications": notifications}
+                        user = {"repos": {"demo": {"root": str(repo_root)}}}
+                        if layer == "user_defaults":
+                            user["defaults"] = payload
+                        if layer == "repo_entry":
+                            user["repos"]["demo"].update(payload)
+                        user_bytes = json.dumps(user, indent=2).encode()
+                        override_bytes = json.dumps(
+                            payload if layer == "repo_override" else {}, indent=2,
+                        ).encode()
+                        user_path.write_bytes(user_bytes)
+                        override.write_bytes(override_bytes)
+                        if expected is ConfigError:
+                            with self.assertRaises(ConfigError):
+                                load_repo_config("demo", user_path, EXAMPLE_CONFIG_PATH)
+                        else:
+                            cfg = load_repo_config("demo", user_path, EXAMPLE_CONFIG_PATH)
+                            self.assertEqual(
+                                cfg.paseo_notify_events, events if events is not None
+                                else ["WAITING_HUMAN", "ESCALATED", "MERGED"],
+                            )
+                            self.assertEqual(progress.select_event(state, cfg), expected)
+                        self.assertEqual(user_path.read_bytes(), user_bytes)
+                        self.assertEqual(override.read_bytes(), override_bytes)
+
     def test_paseo_notify_events_config_merge_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1181,7 +1234,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 )
             self.assertEqual(
                 default_cfg.paseo_notify_events,
-                ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
+                ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
             )
             self.assertNotIn("PR_OPENED", default_cfg.paseo_notify_events)
 
@@ -1306,7 +1359,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(defaults_cfg.heartbeat_interval_sec, 120)
             self.assertEqual(
                 defaults_cfg.paseo_notify_events,
-                ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
+                ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
             )
 
             user_cfg_path.write_text(
