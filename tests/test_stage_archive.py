@@ -197,6 +197,23 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(len(self.h.read_run_events()), 2)
 
+    def test_unbound_stub_abort_preserves_former_recipient(self):
+        from factory.cli_stubs import StubRunner
+        from factory.engine_cleanup import abort_locked
+        from factory.models import ActiveAgentRef
+
+        cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
+        runner = StubRunner()
+        with self.store.acquire_lock(), patch.object(runner, "stop") as stop:
+            state = self.store.load_state()
+            state.state = State.PLANNING
+            state.active_agent = ActiveAgentRef("former-caller", State.PLANNING)
+            state.protected_agent_ids.append("former-caller")
+            self.store.save_state(state)
+            aborted, _ = abort_locked(self.store, cfg, runner, "cancel")
+            self.assertEqual(aborted.state, State.ABORTED)
+            stop.assert_not_called()
+
     def test_former_recipient_blocks_stop_and_workspace_archive(self):
         from factory.models import ActiveAgentRef
         paused = cleanup.CleanupTests.pause(self)

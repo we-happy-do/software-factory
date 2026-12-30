@@ -262,9 +262,9 @@ def abort_locked(
             state.active_agent
             and not isinstance(runner, PaseoRunner)
             and not state.pending_dispatch
+            and not state.protects(state.active_agent.agent_id)
         ):
-            if not state.protects(state.active_agent.agent_id):
-                runner.stop(state.active_agent.agent_id)
+            runner.stop(state.active_agent.agent_id)
     except Exception as exc:
         failure = exc
     finalize_interrupted_phase_wait(
