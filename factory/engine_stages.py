@@ -8,19 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
-from factory.engine_cleanup import finish_cleanup
 from factory.engine_concurrency import (
-    hold_merge_lock,
     hold_operation,
-    record_auto_rebase,
-    record_conflict_escalation,
 )
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     commit_and_verify,
     dispatch_round,
-    git_stdout,
     render_pr_body,
     run_csr_resolve_comments,
     slugify_run_id,
@@ -33,9 +28,18 @@ from factory.engine_helpers import (
 from factory.engine_helpers import (
     run_gates_and_redlines as _run_gates_and_redlines,
 )
+from factory.engine_merge import (
+    _execute_merging_under_lock as _execute_merging_under_lock,
+)
+from factory.engine_merge import (
+    _validate_pr_merge_snapshot as _validate_pr_merge_snapshot,
+)
+from factory.engine_merge import (
+    handle_merging,
+)
 from factory.engine_ui_flow import begin_cycle, check_cycle_identity, check_ui
+from factory.execution_probe import operation
 from factory.models import CIStatus, PRSnapshot, RunState, StageResult
-from factory.repo_identity import fetch_and_check_base_included
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.ui_contract import require_scope
@@ -63,6 +67,13 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
     existing = Path(state.worktree_path) if state.worktree_path and not state.created_worktree_by_factory else None
     base = base_branch_for(state, ctx.repo_cfg)
 
+    @contextlib.contextmanager
+    def setup_guard(wt: Path):
+        with hold_operation(ctx, wt, state, "workspace_setup") as fds:
+            if ctx.probe:
+                ctx.probe.record(state, "setup")
+            yield fds
+
     def record_ownership(workspace: git_ops.WorkspaceResult) -> None:
         # Setup can block or be interrupted. Keep the stage retryable until it succeeds.
         state.worktree_path = str(workspace.worktree_path)
@@ -71,13 +82,14 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
         ctx.save_state(state)
 
     try:
-        ws = git_ops.prepare_worktree(
-            Path(ctx.repo_cfg.root), ctx.intake.run_id, state.branch or slugify_run_id(ctx.intake.run_id), base,
-            existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
-            workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
-            on_worktree=record_ownership,
-            setup_guard=lambda wt: hold_operation(ctx, wt, state, "workspace_setup"),
-        )
+        with operation(ctx.probe, state, "setup"):
+            ws = git_ops.prepare_worktree(
+                Path(ctx.repo_cfg.root), ctx.intake.run_id, state.branch or slugify_run_id(ctx.intake.run_id), base,
+                existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
+                workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
+                on_worktree=record_ownership,
+                setup_guard=setup_guard,
+            )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])
     ready = machine.on_workspace_ready(
@@ -212,15 +224,17 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
     if isinstance(section, RunState):
         return section
     try:
-        git_ops.push_branch(wt, branch, force_with_lease=False)
+        with operation(ctx.probe, state, "push"):
+            git_ops.push_branch(wt, branch, force_with_lease=False)
     except git_ops.GitError as exc:
         return machine.escalate(state, "GIT_PUSH_FAILED", str(exc), [])
     title = state.commit_message or machine.validate_commit_message(None, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
-            pr = _publish_ui(ctx, state, base, branch, title, section)
-        else:
-            pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))
+        with operation(ctx.probe, state, "pr"):
+            if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
+                pr = _publish_ui(ctx, state, base, branch, title, section)
+            else:
+                pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
     if state.ui_checkpoint:
@@ -269,7 +283,8 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
     if isinstance(section, RunState):
         return section
     try:
-        git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
+        with operation(ctx.probe, state, "push"):
+            git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
     except git_ops.GitError as exc:
         return _fail(str(exc), code="GIT_PUSH_FAILED")
 
@@ -282,7 +297,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
     if state.ui_checkpoint:
         state.ui_checkpoint["published"] = bool(section)
     if state.csr_post_push_resolve and state.reverify_origin == ReverifyOrigin.RESOLVING:
-        rc_ok, rc_err, rc_log = run_csr_resolve_comments(ctx, wt, state.csr_post_push_resolve, tag)
+        rc_ok, rc_err, rc_log = run_csr_resolve_comments(ctx, wt, state.csr_post_push_resolve, tag, state=state)
         if not rc_ok:
             return _fail(rc_err, [rc_log] if rc_log else [], "CSR_RESOLVE_COMMENTS_FAILED")
 
@@ -324,159 +339,6 @@ def handle_ci_waiting(ctx: StageContext, state: RunState) -> RunState:
                 state, repo_cfg=ctx.repo_cfg,
                 ci_status=CIStatus(head_sha=state.head_sha, state="TIMED_OUT", summary=f"CI timed out after {ctx.repo_cfg.budgets.ci_timeout_sec}s: {ci.summary}"),
             )
-        ctx.sleep_fn(ctx.repo_cfg.budgets.ci_poll_interval_sec)
-
-
-def _validate_pr_merge_snapshot(
-    pr: Any, *, local_head: str, expected_base: str, state: RunState
-) -> RunState | None:
-    if pr.head_sha != local_head:
-        return machine.escalate(state, "MERGE_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
-    if pr.state.strip().upper() != "OPEN":
-        return machine.escalate(state, "MERGE_GATE_PR_NOT_OPEN", f"PR #{pr.number} state is {pr.state!r}", [])
-    if pr.is_draft:
-        return machine.escalate(state, "MERGE_GATE_PR_DRAFT", f"PR #{pr.number} is still a draft", [])
-    if pr.base_branch.strip().removeprefix("origin/") != expected_base:
-        return machine.escalate(
-            state, "MERGE_GATE_BASE_MISMATCH",
-            f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [],
-        )
-    mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
-    if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-        record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
-        return machine.escalate(
-            state,
-            "MERGE_CONFLICT",
-            f"PR #{pr.number} has merge conflicts",
-            [],
-            conflict_source="merging_pr_conflict",
-            conflict_head_sha=local_head,
-        )
-    return None
-
-
-def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: RunState) -> RunState:
-    assert state.pr_number is not None
-    try:
-        pr = ctx.scm.get_pr_status(wt, state.pr_number)
-    except SCMError as exc:
-        return machine.escalate(state, exc.code, str(exc), [])
-
-    # Gate 1: clean worktree & HEAD == PR head_sha
-    rc_st, porcelain = git_stdout(wt, "status", "--porcelain")
-    if rc_st != 0 or porcelain:
-        return machine.escalate(state, "MERGE_GATE_DIRTY_WORKTREE", "Worktree is not clean before merge", [])
-    local_head, local_tree = git_ops.current_head_sha(wt), git_ops.current_head_tree(wt)
-    if local_head != pr.head_sha or (state.head_sha and local_head != state.head_sha):
-        return machine.escalate(state, "MERGE_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
-
-    # Gate 2: latest CSR review matches current head_sha & merge_allowed
-    if not state.last_review_merge_allowed or state.last_review_head_sha != local_head:
-        return machine.escalate(state, "MERGE_GATE_REVIEW_STALE", f"CSR review not approved for {local_head}", [])
-
-    # Gate 3: local verify SHA/tree match & verify-pass-tree stamp valid when present
-    if state.last_verified_head_sha != local_head or state.last_verified_tree_sha != local_tree:
-        return machine.escalate(state, "MERGE_GATE_VERIFY_STALE", f"Verified refs mismatch for {local_head}", [])
-    rc_sp, raw_sp = git_stdout(wt, "rev-parse", "--git-path", "verify-pass-tree")
-    stamp = (Path(raw_sp) if Path(raw_sp).is_absolute() else (wt / raw_sp).resolve()) if rc_sp == 0 and raw_sp else None
-    if stamp is not None and stamp.is_file():
-        stamp_ok, stamp_msg = git_ops.check_verify_stamp(wt)
-        if not stamp_ok:
-            return machine.escalate(state, "MERGE_GATE_STAMP_INVALID", stamp_msg, [str(stamp)])
-
-    # Gates 4 & 5: gate scripts & redlines
-    tag = f"merge-gate-r{stage_attempt_num(state, State.MERGING)}"
-    ok, err, logs, esc_code = _run_gates_and_redlines(ctx, wt, base, state, tag)
-    if not ok:
-        return machine.escalate(state, esc_code or "MERGE_GATE_CHECKS_FAILED", err, logs)
-
-    # Gate 6: OPEN, non-draft, matching base_branch, non-conflicting, fresh base ancestry, CI SUCCESS
-    expected_base = base.strip().removeprefix("origin/")
-    if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
-        return err_st
-    merge_st = pr.merge_state_status.strip().upper()
-
-    try:
-        base_included, base_sha, _base_ref = fetch_and_check_base_included(wt, base)
-    except RuntimeError as exc:
-        return machine.escalate(state, "MERGE_GATE_BASE_CHECK_FAILED", str(exc), [])
-
-    if base_included and merge_st == "BEHIND":
-        for _ in range(2):
-            ctx.sleep_fn(1.0)
-            try:
-                pr = ctx.scm.get_pr_status(wt, state.pr_number)
-            except SCMError as exc:
-                return machine.escalate(state, exc.code, str(exc), [])
-            if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
-                return err_st
-            merge_st = pr.merge_state_status.strip().upper()
-            try:
-                base_included, base_sha, _base_ref = fetch_and_check_base_included(wt, base)
-            except RuntimeError as exc:
-                return machine.escalate(state, "MERGE_GATE_BASE_CHECK_FAILED", str(exc), [])
-            if not base_included or merge_st != "BEHIND":
-                break
-        if base_included and merge_st == "BEHIND":
-            return machine.escalate(
-                state,
-                "MERGE_GATE_STALE_BEHIND",
-                f"PR #{pr.number} still reports BEHIND after refresh although {base} ({base_sha[:12]}) is included",
-                [],
-            )
-
-    if not base_included:
-        max_rebases = ctx.repo_cfg.budgets.max_rebase_rounds + state.extra_budgets.rebase_rounds
-        if state.budgets.rebase_rounds >= max_rebases:
-            return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=False)
-        try:
-            rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
-        except git_ops.GitError as exc:
-            log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
-            return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
-        if not rebased_ok:
-            record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
-            log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
-            return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=True, evidence_paths=[str(log_p)])
-        head_after = git_ops.current_head_sha(wt)
-        record_auto_rebase(state, old_sha=local_head, new_sha=head_after, kind="merging_rebase")
-        nxt = machine.on_merge_behind_rebased(
-            state, repo_cfg=ctx.repo_cfg, head_sha=head_after,
-            tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
-        )
-        if nxt.state == State.REVERIFYING:
-            nxt.concurrency_metrics.awaiting_baseline_rereview = True
-        return nxt
-
-    try:
-        ci = ctx.scm.get_ci_status(wt, state.pr_number, local_head)
-    except SCMError as exc:
-        return machine.escalate(state, exc.code, str(exc), [])
-    if ci.state.strip().upper() != "SUCCESS":
-        return machine.escalate(state, "MERGE_GATE_CI_NOT_GREEN", f"CI state is {ci.state!r}: {ci.summary}", [])
-
-    try:
-        merge_sha = ctx.scm.merge_pr(
-            wt, state.pr_number, ctx.intake.overrides.merge_method or ctx.repo_cfg.merge_method,
-            ctx.repo_cfg.delete_branch_on_merge, expected_head_sha=local_head,
-        )
-    except SCMError as exc:
-        return machine.escalate(state, exc.code, str(exc), [])
-
-    merged = machine.on_merged(state, merge_commit_sha=merge_sha)
-    ctx.save_state(merged)
-    return merged
-
-
-def handle_merging(ctx: StageContext, state: RunState) -> RunState:
-    wt, base = wt_path(state), base_branch_for(state, ctx.repo_cfg)
-    if state.pr_number is None:
-        return machine.escalate(state, "MERGE_GATE_MISSING_PR", "MERGING missing pr_number", [])
-    try:
-        with hold_merge_lock(ctx, wt, base, state):
-            result = _execute_merging_under_lock(ctx, wt, base, state)
-    except ValueError as exc:
-        return machine.escalate(state, "MERGE_LOCK_IDENTITY_UNRESOLVED", str(exc), [])
-    if result.state != State.MERGED:
-        return result
-    return finish_cleanup(ctx.store, ctx.repo_cfg, result, ctx.runner)
+        same_head = ci.observed_head_sha == ci.head_sha == state.head_sha
+        with operation(ctx.probe if same_head else None, state, "ci_pending", observed_at=ci.observed_at):
+            ctx.sleep_fn(ctx.repo_cfg.budgets.ci_poll_interval_sec)

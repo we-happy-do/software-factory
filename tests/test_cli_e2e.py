@@ -16,6 +16,7 @@ from unittest import mock
 
 from factory.git_ops import prepare_worktree
 from factory.models import ActiveAgentRef, EscalationInfo, IntakeSpec, RunState
+from factory.queue_store import is_pid_alive
 from factory.runner import register_runner, unregister_runner
 from factory.scm import register_scm_adapter, unregister_scm_adapter
 from factory.states import State
@@ -87,17 +88,13 @@ def _invoke_cli(argv: list[str]) -> tuple[int, dict[str, object], str]:
 def _wait_for_pid_exit(pid: int, timeout_sec: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
         # Reap if direct child (in case test spawned it)
         with contextlib.suppress(ChildProcessError, OSError):
             waited_pid, _ = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
                 return True
+        if not is_pid_alive(pid):
+            return True
         time.sleep(0.05)
     return False
 
@@ -165,8 +162,27 @@ class _HealthRunnerStub:
 
 
 class TestFactoryCLIE2E(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux zombie detection")
+    def test_non_child_exit_before_parent_reaps(self):
+        script = """
+import os, subprocess, sys
+child = subprocess.Popen(["true"])
+os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+print(child.pid, flush=True)
+sys.stdin.readline()
+child.wait()
+"""
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as parent:
+            try:
+                self.assertTrue(_wait_for_pid_exit(int(parent.stdout.readline()), timeout_sec=.3))
+            finally:
+                parent.communicate("\n", timeout=3)
+
     def test_cli_init_freeze_status_outputs_compact_json(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp, mock.patch.dict(
+            os.environ, FACTORY_QUEUE_DIR=str(Path(tmp) / "queue")
+        ):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "demo-repo")
             design_src = tmp_path / "approved-design.md"

@@ -10,16 +10,16 @@ from typing import Any
 
 from factory import git_ops, repo_registry, watchdog
 from factory.engine_concurrency import finalize_interrupted_phase_wait
-from factory.engine_dispatch import _check_inspection, _reconcile, _utc_now_iso
+from factory.engine_dispatch import _reconcile, _utc_now_iso
 from factory.engine_helpers import slugify_run_id
-from factory.engine_workspace import _checkout, _project, verify_binding
+from factory.engine_workspace import _checkout, _project, verify_cleanup_binding
 from factory.machine import on_aborted
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.paseo_locks import exclusive_lock
 from factory.repo_identity import WorktreeOwner, cleanup_fingerprint
 from factory.runner import AgentRunner
 from factory.runner.paseo import PaseoRunner
-from factory.runner.paseo_payloads import Agent, check_activity
+from factory.stage_archive import _check_run, _inventory, _members, reconcile_archives
 from factory.states import TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -39,70 +39,27 @@ def load_run_repo_config(intake: IntakeSpec, config_path: Path | None) -> RepoCo
     return cfg
 
 
-def _inventory(state: RunState, runner: PaseoRunner) -> list[Agent]:
-    binding = state.paseo_workspace
-    return sorted(
-        (
-            a
-            for a in runner.list_agents()
-            if a.id in binding.agent_ids
-            or a.workspace_id == binding.workspace_id
-            or Path(a.cwd).resolve().is_relative_to(binding.path)
-        ),
-        key=lambda a: a.id,
-    )
-
-
-def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False) -> list[Agent]:
-    binding = state.paseo_workspace
-    expected = set(binding.agent_ids)
-    seen = set()
-    members = _inventory(state, runner)
-    if attention and not members:
-        raise ValueError("Unexplained workspace attention")
-    for agent in members:
-        if (
-            agent.id not in expected
-            or agent.id in seen
-            or agent.workspace_id != binding.workspace_id
-            or agent.cwd != binding.path
-            or agent.labels.get("factory_run") != state.run_id
-            or not agent.labels.get("factory_dispatch")
-            or agent.background
-            or agent.status.lower() not in _SETTLED
-        ):
-            raise ValueError("Unsafe workspace member")
-        inspected = runner.inspect(agent.id)
-        _check_inspection(state, inspected, agent.id, agent.labels)
-        if inspected.status.lower() != agent.status.lower():
-            raise ValueError("Agent status changed")
-        check_activity(
-            agent, inspected.raw, archived=binding.archive_status == "archived", attention=attention
-        )
-        seen.add(agent.id)
-    if seen != expected or len(seen) != len(binding.agent_ids):
-        raise ValueError("Incomplete membership")
-    return members
-
-
 def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     if not state.active_agent and not state.pending_dispatch:
         return
     binding = state.paseo_workspace
     if not binding or not isinstance(runner, PaseoRunner):
         raise ValueError("Missing Paseo ownership")
-    verify_binding(state, cfg, runner)
-    active, inspected = _reconcile(state, runner)
+    verify_cleanup_binding(state, cfg, runner)
+    active, inspected = _reconcile(state, runner, stopping=True)
     aid = active.agent_id
     if inspected.status.lower() in {"initializing", "running"}:
+        verify_cleanup_binding(state, cfg, runner)
+        _checkout(state, cfg)
         runner.stop(aid)
-        stopped, inspected = _reconcile(state, runner)
+        stopped, inspected = _reconcile(state, runner, stopping=True)
         if stopped.agent_id != aid:
             raise ValueError("Agent changed during stop")
     if inspected.status.lower() not in _SETTLED:
         raise ValueError("Unconfirmed stop")
     if state.pending_dispatch:
         binding.agent_ids.append(aid)
+        binding.dispatch_tokens[aid] = state.pending_dispatch.token
     state.active_agent = state.pending_dispatch = None
 
 
@@ -204,25 +161,6 @@ def _failed(store: RunStore, state: RunState, step: str, exc: Exception) -> RunS
     return state
 
 
-def _check_run(store: RunStore, state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
-    intake = store.load_intake()
-    binding = state.paseo_workspace
-    if (
-        not binding
-        or not isinstance(runner, PaseoRunner)
-        or intake.run_id != state.run_id
-        or store.run_dir.name != state.run_id
-        or Path(intake.target_repo.root).resolve() != Path(cfg.root).resolve()
-        or binding.run_id != state.run_id
-        or binding.path != state.worktree_path
-        or binding.target_key != runner.target_key()
-        or binding.phase != "bound"
-        or not binding.workspace_id
-        or binding.workspace_id != binding.receipt_id
-    ):
-        raise ValueError("Invalid cleanup identity")
-
-
 def finish_cleanup(
     store: RunStore, cfg: RepoConfig, state: RunState, runner: AgentRunner, *, retry: bool = False
 ) -> RunState:
@@ -243,14 +181,15 @@ def finish_cleanup(
                     _stop_owned(state, cfg, runner)
                 if state.active_agent or state.pending_dispatch:
                     raise ValueError("Unresolved dispatch")
-                ws = verify_binding(state, cfg, runner)
+                reconcile_archives(store, cfg, state, runner, retry=retry)
+                ws = verify_cleanup_binding(state, cfg, runner)
                 step = "MEMBERS"
                 if ws.status not in {"done", "failed", "attention"}:
                     raise ValueError("Workspace not settled")
                 members = _members(state, runner, attention=ws.status == "attention")
 
                 def preflight() -> None:
-                    if ws != verify_binding(state, cfg, runner) or members != _inventory(
+                    if ws != verify_cleanup_binding(state, cfg, runner) or members != _inventory(
                         state, runner
                     ):
                         raise ValueError("Membership changed during inspection")
@@ -323,6 +262,7 @@ def abort_locked(
             state.active_agent
             and not isinstance(runner, PaseoRunner)
             and not state.pending_dispatch
+            and not state.protects(state.active_agent.agent_id)
         ):
             runner.stop(state.active_agent.agent_id)
     except Exception as exc:
@@ -349,9 +289,12 @@ def retry_cleanup(
         if state.state not in TERMINAL_STATES:
             raise ValueError("retry-cleanup requires MERGED or ABORTED")
         binding = state.paseo_workspace
-        if binding and binding.archive_status != "done":
+        if binding and (binding.archive_status != "done" or state.stage_archives):
             cfg = load_run_repo_config(store.load_intake(), config_path)
-            finish_cleanup(store, cfg, state, adapters(cfg)[0], retry=True)
+            runner = adapters(cfg)[0]
+            if binding.archive_status in {"archived", "done"}:
+                reconcile_archives(store, cfg, state, runner, retry=True)
+            finish_cleanup(store, cfg, state, runner, retry=True)
         retained = not binding and state.created_worktree_by_factory and (
             not state.worktree_path or Path(state.worktree_path).exists()
         )

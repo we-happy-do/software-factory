@@ -14,6 +14,7 @@ from unittest import mock
 from factory import machine
 from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
+from factory.execution import Observation
 from factory.git_ops import current_head_sha
 from factory.models import (
     ActiveAgentRef,
@@ -21,6 +22,8 @@ from factory.models import (
     CIStatus,
     CSRResolveOutcome,
     CSRReviewOutcome,
+    PaseoWorkspace,
+    PendingDispatch,
 )
 from factory.queue_scheduler import park_resumed_in_queue
 from factory.states import State, VerifySubstep
@@ -59,6 +62,230 @@ class DispatchTests(unittest.TestCase):
         cfg = _make_repo_cfg(repo, csr, ui=False)
         return FactoryEngine(store, cfg, StubRunner(handler), StubSCM(origin), queue_dir=Path(tmp.name) / "queue",
                              sleep_fn=lambda _: None)
+
+    def planning_dispatch(self):
+        from factory.progress_dispatch import ProgressDispatch
+        engine = self.engine()
+        store = engine.store
+        st = store.load_state()
+        st.state = State.WORKSPACE_READY
+        dispatch = ProgressDispatch(store, engine.repo_cfg, store.load_intake(), engine.runner)
+        self.addCleanup(dispatch.close)
+        return engine, dispatch, machine.start_planning(st)
+
+    def test_first_evidence_or_deadline(self):
+        for delay in (0.249, 0.250, 0.251):
+            with self.subTest(delay=delay):
+                engine, dispatch, st = self.planning_dispatch()
+                now = [0.0]
+                with mock.patch("factory.progress_dispatch.monotonic", lambda now=now: now[0]):
+                    dispatch.submit(st)
+                    st.pending_dispatch = PendingDispatch("secret", st.state, None, 1, "codex", "path")
+                    dispatch.observe(st, Observation("alive", "starting", fresh=True, consistent=True))
+                    receipt = st.pending_dispatch.token
+                    st.pending_dispatch = None
+                    st.active_agent = ActiveAgentRef("first-agent", st.state, dispatch_token=receipt)
+                    now[0] = delay
+                    dispatch.observe(st, Observation("alive", "agent", "running", fresh=True, consistent=True))
+                    dispatch.close()
+                [(caller, msg, _)] = engine.runner.sent_messages
+                self.assertEqual(caller, "caller")
+                self.assertNotIn("secret", msg)
+                if delay < 0.250:
+                    self.assertIn("first-agent", msg)
+                    self.assertIn("主体：阶段代理", msg)
+                    self.assertIn("正在规划", msg)
+                else:
+                    self.assertIn("等待回执", msg)
+                    self.assertNotIn("进行中", msg)
+                    self.assertNotIn("first-agent", msg)
+
+    def test_next_round_cannot_fill_previous(self):
+        engine, dispatch, st = self.planning_dispatch()
+        blocked, release = threading.Event(), threading.Event()
+        send = engine.runner.send_message
+
+        def hold(*args, **kwargs):
+            blocked.set()
+            release.wait(3)
+            send(*args, **kwargs)
+
+        engine.runner.send_message = hold
+        obs = Observation("alive", "agent", "running", fresh=True, consistent=True)
+        try:
+            dispatch.submit(st)
+            st.active_agent = ActiveAgentRef("A", st.state)
+            dispatch.observe(st, obs)
+            self.assertTrue(blocked.wait(1))
+            st.active_agent = None
+            st.history.extend([{"from": "PLANNING"}, dict(st.history[-1])])
+            dispatch.submit(st)
+            st.caller_agent_id = "changed"
+            st.active_agent = ActiveAgentRef("old-agent", st.state, round_num=2)
+            dispatch.observe(st, obs)
+            st.history.extend([{"from": "PLANNING"}, dict(st.history[-1])])
+            st.active_agent = ActiveAgentRef("new-agent", st.state, round_num=3)
+            dispatch.observe(st, obs)
+        finally:
+            release.set()
+            dispatch.close()
+        self.assertEqual(len(engine.runner.sent_messages), 2)
+        caller, msg, _ = engine.runner.sent_messages[-1]
+        self.assertEqual(caller, "caller")
+        self.assertIn("上次观测", msg)
+        self.assertNotIn("正在", msg)
+        self.assertNotIn("进行中", msg)
+        self.assertNotIn("new-agent", msg)
+        self.assertNotIn("paseo://", msg)
+
+    def test_fifo_delay_expires_confirmed_action_without_transition(self):
+        engine, dispatch, st = self.planning_dispatch()
+        blocked, release = threading.Event(), threading.Event()
+
+        def hold(*_):
+            blocked.set()
+            release.wait(3)
+
+        engine.runner.send_hook = hold
+        obs = Observation("alive", "agent", "running", fresh=True, consistent=True)
+        now = [0.0]
+        with mock.patch("factory.progress_dispatch.monotonic", lambda: now[0]):
+            try:
+                dispatch.submit(st)
+                st.active_agent = ActiveAgentRef("first", st.state)
+                dispatch.observe(st, obs)
+                self.assertTrue(blocked.wait(1))
+                st.active_agent = None
+                st.history.extend([{"from": "PLANNING"}, dict(st.history[-1])])
+                dispatch.submit(st)
+                st.active_agent = ActiveAgentRef("delayed", st.state, round_num=2)
+                now[0] = 0.100
+                dispatch.observe(st, obs)
+                now[0] = 0.251
+            finally:
+                release.set()
+                dispatch.close()
+        [_, (_, msg, _)] = engine.runner.sent_messages
+        self.assertIn("上次观测", msg)
+        self.assertIn("规划", msg)
+        for text in ("等待回执", "正在", "进行中", "paseo://", "delayed"):
+            self.assertNotIn(text, msg)
+
+    def test_same_observation_in_three_views(self):
+        from types import SimpleNamespace
+
+        from factory.navigation import TargetProof
+        from factory.overview import _row
+        from factory.queue_relay_helpers import build_run_status_payload
+
+        engine, dispatch, st = self.planning_dispatch()
+        st.worktree_path = "/checkout"
+        st.paseo_workspace = PaseoWorkspace(
+            st.run_id, "target", "/main", st.worktree_path, "title", phase="bound",
+            project_id="project", workspace_id="workspace01", receipt_id="workspace01", server_id="server01",
+        )
+        dispatch.submit(st)
+        st.active_agent = ActiveAgentRef("inspected-id", st.state, dispatch_token=st.run_id)
+        st.paseo_workspace.agent_ids = [st.active_agent.agent_id]
+        obs = Observation("alive", "agent", "running", "已核实名", fresh=True, consistent=True, parent="verified")
+        proof = TargetProof("verified", "server01", "workspace01", "inspected-id", "verified")
+        args = SimpleNamespace(pending=False, history=False, budgets=True)
+        with mock.patch("factory.navigation.CAPABILITIES", frozenset(("agent",))):
+            dispatch.observe(st, obs, proof)
+            dispatch.close()
+            payload = build_run_status_payload(st, engine.repo_cfg, obs=obs, proof=proof)
+        with mock.patch("factory.overview._observation", return_value=obs):
+            row = _row(st, engine.store.load_intake(), engine.repo_cfg, str(engine.store.run_dir), args, {})
+        [(_, msg, _)] = engine.runner.sent_messages
+        self.assertEqual(row["execution"], payload["execution"])
+        self.assertIn(payload["navigation"]["links"]["agent"], msg)
+        self.assertIn("主体：阶段代理", msg)
+        self.assertEqual(row["execution"]["actor"], "agent")
+        for field in ("action", "agent_id", "name"):
+            self.assertIn(row["execution"][field], msg)
+        for item in row["budgets"]:
+            line = "| {label} | {used} / {limit} |".format(**item)
+            self.assertIn(line, msg)
+            self.assertIn(line, payload["progress"]["tables"])
+
+    def test_first_binding(self):
+        engine, dispatch, st = self.planning_dispatch()
+        st.worktree_path = "/checkout"
+        st.management_mode = "project"
+        dispatch.submit(st)
+        st.active_agent = ActiveAgentRef("first-agent", st.state, dispatch_token=st.run_id)
+        st.paseo_workspace = PaseoWorkspace(
+            st.run_id, "target", "/main", st.worktree_path, "新工作区", phase="bound",
+            project_id="project", workspace_id="workspace-123", receipt_id="workspace-123",
+            agent_ids=["first-agent"], dispatch_tokens={"first-agent": st.run_id},
+        )
+        dispatch.observe(st, Observation("alive", "agent", "running", fresh=True, consistent=True))
+        st.paseo_workspace.title = "later"
+        dispatch.close()
+        [(_, msg, _)] = engine.runner.sent_messages
+        self.assertIn("新工作区", msg)
+        self.assertIn("workspace-123", msg)
+
+    def test_existing_binding_must_still_match_when_inspected(self):
+        for change in ({}, {"phase": "creating"}, {"receipt_id": "changed"}, {"agent_ids": []},
+                       {"dispatch_tokens": {"inspected-id": "changed"}}):
+            with self.subTest(change=change):
+                engine, dispatch, st = self.planning_dispatch()
+                st.worktree_path = "/checkout"
+                st.paseo_workspace = PaseoWorkspace(
+                    st.run_id, "target", "/main", st.worktree_path, "title", phase="bound",
+                    project_id="project", workspace_id="ws", receipt_id="ws", server_id="server",
+                )
+                dispatch.submit(st)
+                st.pending_dispatch = PendingDispatch(st.run_id, st.state, None, 1, "codex", "path")
+                dispatch.observe(st, Observation())
+                st.pending_dispatch = None
+                st.active_agent = ActiveAgentRef("inspected-id", st.state, dispatch_token=st.run_id)
+                st.paseo_workspace.agent_ids = [st.active_agent.agent_id]
+                for key, value in change.items():
+                    setattr(st.paseo_workspace, key, value)
+                dispatch.observe(st, Observation("alive", "agent", "running", fresh=True, consistent=True))
+                dispatch.close()
+                [(_, msg, _)] = engine.runner.sent_messages
+                self.assertEqual("inspected-id" in msg, not change)
+
+    def test_changed_dispatch_token_cannot_supply_receipt(self):
+        engine, dispatch, st = self.planning_dispatch()
+        dispatch.submit(st)
+        st.pending_dispatch = PendingDispatch("original", st.state, None, 1, "codex", "path")
+        dispatch.observe(st, Observation())
+        st.pending_dispatch = None
+        st.active_agent = ActiveAgentRef("wrong-agent", st.state, dispatch_token=st.run_id)
+        dispatch.observe(st, Observation("alive", "agent", "running", fresh=True, consistent=True))
+        dispatch.close()
+        [(_, msg, _)] = engine.runner.sent_messages
+        self.assertNotIn("wrong-agent", msg)
+        engine.runner.sent_messages.clear()
+        from factory.progress_dispatch import ProgressDispatch
+        replay = ProgressDispatch(engine.store, engine.repo_cfg, engine.store.load_intake(), engine.runner)
+        replay.submit(st)
+        replay.close()
+        self.assertEqual(engine.runner.sent_messages, [])
+
+    def test_probe_wait_reaches_claimed_transition(self):
+        engine = self.engine()
+        sent = threading.Event()
+        engine.runner.send_hook = lambda *_: sent.set()
+        step = engine._step
+
+        def wait_for_slot(ctx, st):
+            if st.state != State.PLANNING:
+                return step(ctx, st)
+            st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT")
+            engine._save_state(st)
+            engine.probe.record(st, "WAITING_VERIFY_SLOT")
+            self.assertTrue(sent.wait(2))
+            raise KeyboardInterrupt
+
+        with mock.patch.object(engine, "_step", wait_for_slot), self.assertRaises(KeyboardInterrupt):
+            engine.run_until_pause()
+        [(_, msg, _)] = engine.runner.sent_messages
+        self.assertIn("等待验证槽", msg)
 
     def test_saved_edges_only(self):
         engine = self.engine()
@@ -127,7 +354,8 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn("demo · Add toolbar filter presets" if i < 3 else
                               "[PR #101](https://github.com/example/demo/pull/101)", msg)
                 rows = [f"| {label} | ✅ {value} |" for label, value in completed[:[1, 2, 3, 5, 6, 7, 7][i]]]
-                rows.append(f"| {stages[i]} | 🔄 进行中 |" if i < 6 else "| 最终合入 | ✅ 已合入 |")
+                detail = "当时进入" if "上次观测" in msg else "进行中"
+                rows.append(f"| {stages[i]} | 🔄 {detail} |" if i < 6 else "| 最终合入 | ✅ 已合入 |")
                 rows.extend(f"| {label} | ⏳ 待完成 |" for label in pending[[0, 1, 2, 4, 5, 5, 6][i]:])
                 self.assertEqual(msg.split("| --- | --- |")[1].strip().splitlines()[0:-2], rows)
                 self.assertEqual(msg.split("| --- | --- |")[2].strip().split("\n\n")[0].splitlines(), [

@@ -50,6 +50,10 @@ def main() -> int:
         if os.read(parent_fd, 1) != b"1":
             return 125
         args = args[1:]
+    ready_fd = None
+    if args[0] == "--ready":
+        ready_fd = int(args[1])
+        args = args[2:]
     timeout = float(args[0])
     cmd = args[1:]
     if parent.poll(0):
@@ -64,6 +68,10 @@ def main() -> int:
 
     deadline = time.monotonic() + timeout
     try:
+        if ready_fd is not None:
+            with contextlib.suppress(OSError):
+                os.write(ready_fd, f"{proc.pid}\n".encode("ascii"))
+            os.close(ready_fd)
         while _leader_running(proc):
             remaining = deadline - time.monotonic()
             if remaining <= 0:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,7 +20,7 @@ class ProgressView:
 
 
 _BUDGET_LABELS = ("开发返工", "审查返工", "本地修复", "CI 修复", "变基")
-_STAGE_LABELS = {
+STAGE_LABELS = {
     State.INTAKE: "需求受理",
     State.DESIGNING: "设计",
     State.DESIGN_FROZEN: "准备工作区",
@@ -39,7 +40,7 @@ _STAGE_LABELS = {
     State.MERGED: "最终合入",
     State.ABORTED: "交付",
 }
-_WAIT_LABELS = {
+WAIT_LABELS = {
     "WAITING_GROUP_LOCK": "操作组锁",
     "WAITING_VERIFY_SLOT": "验证槽",
     "WAITING_MERGE_LOCK": "合入锁",
@@ -233,7 +234,7 @@ def _stage_label(stage: State | None, timeline: _Timeline, st: RunState) -> str:
         return "全量复验"
     if stage == State.IMPLEMENTING and timeline.dev_retry:
         return "开发返工"
-    return _STAGE_LABELS.get(stage, "交付")
+    return STAGE_LABELS.get(stage, "交付")
 
 
 def _remaining(stage: State | None, *, pr_exists: bool) -> tuple[str, ...]:
@@ -261,7 +262,7 @@ def _remaining(stage: State | None, *, pr_exists: bool) -> tuple[str, ...]:
     return ()
 
 
-def _current(st: RunState, timeline: _Timeline) -> tuple[str, str, str, State | None]:
+def _current(st: RunState, timeline: _Timeline, confidence: str) -> tuple[str, str, str, State | None]:
     state = st.state
     stage = state
     if state in {State.WAITING_HUMAN, State.ESCALATED}:
@@ -286,10 +287,11 @@ def _current(st: RunState, timeline: _Timeline) -> tuple[str, str, str, State | 
         return label, detail, f"{label} · {detail}", stage
     label = _stage_label(stage, timeline, st)
     if st.phase_wait:
-        kind = _WAIT_LABELS.get(st.phase_wait.kind, display_text(st.phase_wait.kind, 40))
-        detail = f"⏳ 等待资源（{kind}）"
+        kind = WAIT_LABELS.get(st.phase_wait.kind, display_text(st.phase_wait.kind, 40))
+        verb = "等待资源" if confidence == "confirmed" else "上次等待资源"
+        detail = f"⏳ {verb}（{kind}）"
     else:
-        detail = "🔄 进行中"
+        detail = {"confirmed": "🔄 进行中", "last_seen": "🔄 当时进入"}.get(confidence, "🔄 已进入")
     summary = f"{label} · {detail}"
     if timeline.rows and st.history:
         edge = st.history[-1]
@@ -305,14 +307,14 @@ def _current(st: RunState, timeline: _Timeline) -> tuple[str, str, str, State | 
     return label, detail, summary, stage
 
 
-def build_progress(st: RunState, cfg: RepoConfig) -> ProgressView:
+def build_progress(st: RunState, cfg: RepoConfig, *, confidence: str = "unknown") -> ProgressView:
     """Read the stored run snapshot without modifying it or consulting external state."""
     timeline = _Timeline()
     for i, entry in enumerate(st.history):
         if isinstance(entry, dict):
             timeline.record(entry, current_escalation=st.state == State.ESCALATED and i == len(st.history) - 1)
 
-    label, detail, summary, stage = _current(st, timeline)
+    label, detail, summary, stage = _current(st, timeline, confidence)
     timeline.rows.append((label, detail))
     if st.state == State.ESCALATED and stage == State.REVERIFYING and label == "合入终检":
         timeline.rows.append(("变基后复验", "⏳ 待完成"))
@@ -331,8 +333,11 @@ def build_progress(st: RunState, cfg: RepoConfig) -> ProgressView:
 
 def display_text(value: str, limit: int) -> str:
     """Keep untrusted fields on one line and neutralize Markdown controls."""
-    text = " ".join(value.split()).translate(str.maketrans("|[]`<>\\", "｜［］｀＜＞＼"))
-    text = re.sub(r"(?i)https?://", lambda m: m[0].replace(":", "："), text)
+    cleaned = "".join(" " if unicodedata.category(c) in {"Cc", "Cf", "Cs"} else c for c in value)
+    text = " ".join(cleaned.split()).translate(str.maketrans("|[]`<>\\:*~@&", "｜［］｀＜＞＼：＊～＠＆"))
+    text = re.sub(r"(?i)www\.", "www．", text)
+    # Neutralize opening emphasis delimiters without damaging trailing underscores in paths.
+    text = re.sub(r"(?<!\w)_+(?=[^\s_])", lambda m: "＿" * len(m[0]), text)
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 

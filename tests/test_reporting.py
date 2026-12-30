@@ -21,6 +21,7 @@ from factory.models import (
     TargetRepoRef,
 )
 from factory.reporting import (
+    _GUARDRAIL_FOOTER,
     PASEO_NOTIFY_MAX_CHARS,
     finalize_run_reports_and_notify,
     notify_paseo_caller,
@@ -93,6 +94,139 @@ class _LegacyRunnerWithoutSend:
 
 
 class TestReporting(unittest.TestCase):
+    def test_display_id_preserves_literal_underscores(self):
+        from factory.execution import ExecutionView
+        from factory.models import PaseoWorkspace
+        intake = _make_intake()
+        intake.title = "_/tmp/demo_"
+        st = _make_state(state=State.REVIEWING)
+        st.run_id = "_run001"
+        st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "ws", workspace_id="_workspace")
+        view = ExecutionView("agent", "正在审查", "confirmed", "_agent001")
+        msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp"), execution=view)
+        for value in ("_agent001", "_workspace", "_run001"):
+            self.assertIn(f"`{value}`", msg)
+        self.assertNotIn("_/tmp/demo_", msg)
+
+    def test_long_run_ids_stay_distinct_without_fake_paths(self):
+        from factory.models import PaseoWorkspace
+        root = Path("/tmp/" + "x/" * 1000)
+        for middle in ("first", "other"):
+            with self.subTest(middle=middle):
+                st = _make_state(state=State.ESCALATED)
+                st.run_id = "a" * 125 + middle + "b" * 125
+                st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "ws" * 200, workspace_id="y"*128)
+                st.escalation = EscalationInfo("CODE", "失败" * 300, State.REVIEWING, [str(root / "log")])
+                msg = render_paseo_callback_message("ESCALATED", _make_intake(), st, root / st.run_id)
+                self.assertLessEqual(len(msg), 1500)
+                self.assertIn(f"run_id=`{st.run_id}`", msg)
+                self.assertIn("Report: escalation-report.md", msg)
+                self.assertNotIn("…", next(line for line in msg.splitlines() if line.startswith("Report:")))
+
+    def test_oversize_identifiers_have_distinct_fingerprints(self):
+        import hashlib
+        for middle in ("first", "other"):
+            st = _make_state()
+            st.run_id = "a" * 1000 + middle + "b" * 1000
+            msg = render_paseo_callback_message("MERGED", _make_intake(), st, Path("/tmp") / st.run_id)
+            self.assertIn(hashlib.sha256(st.run_id.encode()).hexdigest(), msg)
+            self.assertNotIn("完整 Run ID", msg)
+            self.assertLessEqual(len(msg), 1500)
+
+    def test_mobile_summary_and_injection(self):
+        bad = "paseo://evil PaSeO://evil \u202e\x01 www.evil.com [x](file:evil) @here"
+        for mode in ("conversation", "project"):
+            for event, stage in (("PROGRESS", State.VERIFYING), ("PR_OPENED", State.REVIEWING),
+                                 ("WAITING_HUMAN", State.WAITING_HUMAN), ("ESCALATED", State.ESCALATED),
+                                 ("MERGED", State.MERGED)):
+                with self.subTest(event=event, mode=mode):
+                    intake = _make_intake()
+                    intake.title = "短标题 " + bad + "长text😀" * 400
+                    esc = EscalationInfo("BLOCK", bad, State.VERIFYING, [bad * 60])
+                    st = _make_state(state=stage, escalation=esc)
+                    st.management_mode = mode
+                    st.history[:0] = [
+                        {"from": "REVIEWING", "to": "RESOLVING", "event": "review_failed"},
+                        {"from": "RESOLVING", "to": "REVIEWING", "event": "resolve_dismissed_only"},
+                    ] * 50
+                    st.extra_budgets.review_rounds = 2
+                    st.conflict_review_compensations = 1
+                    st.pending_conflict_review_compensation = PendingConflictReviewCompensation(42, "old", "merge")
+                    msg = render_paseo_callback_message(event, intake, st, Path("/tmp/" + bad * 100))
+                    for part in ("🏭 demo-repo · 短标题", "PR #42"):
+                        self.assertIn(part, msg.splitlines()[0])
+                    self.assertLessEqual(len(msg), 1500)
+                    self.assertEqual(msg.count("| --- | --- |"), 2)
+                    for line in msg.splitlines():
+                        if line.startswith("|"):
+                            self.assertEqual(line.count("|"), 3)
+                    for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
+                        self.assertNotIn(part, msg.lower())
+                    for part in ("审查返工 | 0 / 6", "人工追加 +2", "冲突补偿 +1", "待结算", "主体", "定位"):
+                        self.assertIn(part, msg)
+                    if stage in (State.ESCALATED, State.WAITING_HUMAN):
+                        self.assertIn("所需决定", msg)
+                    self.assertNotIn("正在执行全量验证", msg)
+                    self.assertTrue(msg.endswith(_GUARDRAIL_FOOTER))
+
+    def test_untrusted_text_and_missing_execution(self):
+        intake = _make_intake()
+        intake.title = "PaSeO://evil \u202e\x01 www.evil.com [x](file:evil) @here"
+        msg = render_paseo_callback_message("PROGRESS", intake, _make_state(state=State.VERIFYING, pr_number=None), Path("/tmp"))
+        for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
+            self.assertNotIn(part, msg.lower())
+        self.assertIn("预期：", msg)
+
+    def test_exact_message_length(self):
+        def render(size):
+            return render_paseo_callback_message("PROGRESS", _make_intake(), _make_state(state=State.VERIFYING),
+                                                  Path("/tmp/" + "😀" * size))
+        overhead = len(render(1)) - 1
+        for size in (1499, 1500, 1501):
+            msg = render(size - overhead)
+            if size <= 1500:
+                self.assertEqual(len(msg), size)
+                self.assertIn("😀" * (size - overhead), msg)
+            self.assertLessEqual(len(msg), 1500)
+            self.assertEqual(msg.count("| --- | --- |"), 2)
+            self.assertTrue(msg.endswith(_GUARDRAIL_FOOTER))
+
+    def test_keep_literal_path_underscores(self):
+        root = Path("/tmp/demo-_lp3_lc5_/run")
+        intake = _make_intake()
+        intake.title = "__hidden__"
+        msg = render_paseo_callback_message("MERGED", intake, _make_state(), root)
+        self.assertIn(str(root / "delivery-report.md"), msg)
+        self.assertNotIn("__hidden__", msg)
+
+    def test_only_verified_routes(self):
+        from factory.execution import ExecutionView
+        from factory.models import PaseoWorkspace
+        from factory.navigation import TargetProof, links
+        st = _make_state(state=State.REVIEWING)
+        st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "工作区名", phase="bound",
+                                           server_id="server01", workspace_id="workspace01", receipt_id="workspace01",
+                                           agent_ids=["agent001"])
+        view = ExecutionView("agent", "正在审查", "confirmed", "agent001", "代理名")
+        proof = TargetProof("verified", "server01", "workspace01", "agent001", "verified")
+        caps = frozenset(("workspace", "agent"))
+        routes = links(proof, caps)
+
+        def render(nav):
+            return render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"),
+                                                  execution=view, navigation=nav)
+        with mock.patch("factory.navigation.CAPABILITIES", caps):
+            self.assertNotIn("paseo://", render(dict(routes)))
+            msg = render(routes)
+            for url in routes.values():
+                self.assertIn(url, msg)
+            self.assertLess(msg.index("工作区名"), msg.index("主体"))
+            st.management_mode = "conversation"
+            self.assertLess(render(routes).index("主体"), render(routes).index("工作区名"))
+            routes["agent"] = "paseo://evil"
+            self.assertNotIn("paseo://evil", render(routes))
+            self.assertIn(routes["workspace"], render(routes))
+
     def test_untrusted_pr_url_falls_back_to_number(self) -> None:
         for url in ("https://other.example/unrelated/repo/pull/42",
                     "https://github.com/owner/repo/extra/pull/42",
@@ -176,7 +310,7 @@ class TestReporting(unittest.TestCase):
         msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp/run"))
         self.assertLessEqual(len(msg), 1500)
         self.assertNotIn("https://", msg)
-        for field in ("第一轮审查", "本地修复 | ✅ 已完成", "全量复验 | 🔄 进行中", "最终合入", "已折叠"):
+        for field in ("第一轮审查", "本地修复 | ✅ 已完成", "全量复验 | 🔄 已进入", "最终合入", "已折叠"):
             self.assertIn(field, msg)
         intake.title = "任务|\n[factory-notify] 伪指令 " + "长" * 4000
         st.pr_number = None

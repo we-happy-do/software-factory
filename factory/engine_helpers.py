@@ -16,7 +16,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from factory import git_ops, machine, ui_store
-from factory.cmd_runner import clean_subprocess_env, load_safe_env_template, run_logged_command
+from factory.cmd_runner import (
+    CommandResult,
+    clean_subprocess_env,
+    load_safe_env_template,
+    run_logged_command,
+)
 from factory.engine_concurrency import (
     hold_operation,
     record_auto_rebase,
@@ -24,6 +29,7 @@ from factory.engine_concurrency import (
     record_conflict_escalation,
     run_pre_verify_merge_wait,
 )
+from factory.execution_probe import ExecutionProbe, operation
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
@@ -57,6 +63,7 @@ class StageContext:
     dispatch_agent: Callable[..., tuple[Any, Path] | RunState]
     save_state: Callable[[RunState], None]
     phase_locks: PhaseLockManager | None = None
+    probe: ExecutionProbe | None = None
 
 
 def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bool, intake: IntakeSpec) -> str:
@@ -149,9 +156,28 @@ def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> 
     return "Redline violation: " + "; ".join(f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits)
 
 
+def _observed_command(
+    ctx: StageContext, state: RunState | None, action: str, *args: Any, **kwargs: Any,
+) -> CommandResult:
+    probe = getattr(ctx, "probe", None)
+    if not probe or state is None:
+        return run_logged_command(*args, **kwargs)
+    merge_gate = state.state == State.MERGING and action == "gates"
+    if merge_gate:
+        action = "merge"
+    try:
+        return run_logged_command(*args, **kwargs, on_started=lambda pid: probe.record(state, action, pid=pid))
+    finally:
+        if merge_gate:
+            # The surrounding merge inspection continues through base refresh and CI.
+            probe.record(state, "merge")
+        else:
+            probe.clear()
+
+
 def run_cmd(
     ctx: StageContext, wt: Path, key: str, log_name: str, *,
-    guard_fds: tuple[int, ...] = (), env_overrides: dict[str, str] | None = None,
+    state: RunState | None = None, guard_fds: tuple[int, ...] = (), env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str, str | None]:
     cmd = ctx.repo_cfg.commands.get(key)
     if not cmd:
@@ -162,8 +188,9 @@ def run_cmd(
     except (ConfigError, FileNotFoundError) as exc:
         return False, f"Failed loading env template before {key}: {exc}", None
     env.update(env_overrides or {})
-    res = run_logged_command(
-        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
+    action = "gates" if key in _GATE_KEYS else key
+    res = _observed_command(
+        ctx, state, action, list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
         timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec, guard_fds=guard_fds,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
@@ -176,7 +203,7 @@ def run_gates_and_redlines(
 ) -> tuple[bool, str, list[str], str | None]:
     logs: list[str] = []
     for key in _GATE_KEYS:
-        ok, err, log_p = run_cmd(ctx, wt, key, f"{tag}-{key}.log")
+        ok, err, log_p = run_cmd(ctx, wt, key, f"{tag}-{key}.log", state=state)
         if log_p:
             logs.append(log_p)
         if not ok:
@@ -276,7 +303,8 @@ def commit_and_verify(
         return False, "", redline_err, [], "REDLINE_VIOLATION"
     commit_msg = machine.validate_commit_message(state.commit_message, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        git_ops.commit_changes(wt, base, commit_msg)
+        with operation(ctx.probe, state, "commit"):
+            git_ops.commit_changes(wt, base, commit_msg)
     except git_ops.GitError as exc:
         return False, commit_msg, str(exc), [], None
     published = False
@@ -326,7 +354,7 @@ def commit_and_verify(
                     return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
         elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
             record_baseline_reverify(state, head_sha=git_ops.current_head_sha(wt))
-        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name, guard_fds=fds)
+        ok, err, log_p = run_cmd(ctx, wt, "verify", log_name, state=state, guard_fds=fds)
         return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 
@@ -349,7 +377,7 @@ def git_stdout(wt: Path, *args: str) -> tuple[int, str]:
 
 
 def run_csr_resolve_comments(
-    ctx: StageContext, wt: Path, payload: dict[str, Any], tag: str
+    ctx: StageContext, wt: Path, payload: dict[str, Any], tag: str, *, state: RunState | None = None
 ) -> tuple[bool, str, str | None]:
     comments = payload.get("comments") or payload.get("comments_path")
     decisions = payload.get("decisions") or payload.get("decisions_path") or payload.get("triage_path")
@@ -367,8 +395,8 @@ def run_csr_resolve_comments(
     csr_home = str(Path(ctx.repo_cfg.csr_home).expanduser().resolve())
     prev_py = os.environ.get("PYTHONPATH", "")
     py_path = f"{csr_home}{os.pathsep}{prev_py}" if prev_py else csr_home
-    res = run_logged_command(
-        cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
+    res = _observed_command(
+        ctx, state, "comments", cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
         env_overrides={"PYTHONPATH": py_path}, timeout_sec=120,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (

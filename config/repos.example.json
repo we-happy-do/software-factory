@@ -70,6 +70,7 @@
       "forbidden_path_globs": [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     },
     "notifications": {
+      "management_mode": "conversation",
       "desktop_notify": true,
       "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
       "heartbeat_interval_sec": 300

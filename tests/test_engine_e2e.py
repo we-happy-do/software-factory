@@ -773,6 +773,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
             messages = [msg for _, msg, _ in runner.sent_messages]
             self.assertEqual([msg.split()[1] for msg in messages],
                              ["PROGRESS"] * 5 + ["WAITING_HUMAN"] + ["PROGRESS"] * 11 + ["MERGED"])
+            self.assertIn("所需决定", messages[5])
+            self.assertIn("主体：人工", messages[5])
+            self.assertIn("主体：已结束", messages[-1])
             self.assertNotIn("等待复验", messages[-1])
             self.assertIn("| 审查整改 | ✅ 已修改 |", messages[-1])
             self.assertIn("| 全量复验 | 🔄 进行中 |", messages[7])

@@ -9,7 +9,7 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -41,19 +41,22 @@ __all__ = [
 def resolve_queue_dir(
     defaults_queue: QueueConfig | None = None,
     config_path: Path | None = None,
+    *, follow_symlinks: bool = True,
 ) -> Path:
     """Resolve queue state directory: FACTORY_QUEUE_DIR > defaults.state_dir > config parent > home."""
+    # Read-only discovery must retain every component for O_NOFOLLOW traversal.
+    normalize = Path.resolve if follow_symlinks else Path.absolute
     env_dir = os.environ.get("FACTORY_QUEUE_DIR", "").strip()
     if env_dir:
-        return Path(env_dir).expanduser().resolve()
+        return normalize(Path(env_dir).expanduser())
     if defaults_queue is not None and defaults_queue.state_dir and defaults_queue.state_dir.strip():
-        return Path(defaults_queue.state_dir.strip()).expanduser().resolve()
-    default_home_dir = (Path.home() / ".config" / "software-factory").resolve()
+        return normalize(Path(defaults_queue.state_dir.strip()).expanduser())
+    default_home_dir = normalize(Path.home() / ".config" / "software-factory")
     if config_path is not None:
-        resolved_cfg = Path(config_path).expanduser().resolve()
+        resolved_cfg = normalize(Path(config_path).expanduser())
         if resolved_cfg != (default_home_dir / "repos.json"):
-            return (resolved_cfg.parent / ".factory-queue").resolve()
-    return (default_home_dir / "queue").resolve()
+            return normalize(resolved_cfg.parent / ".factory-queue")
+    return normalize(default_home_dir / "queue")
 
 
 def resolve_run_repo_config(
@@ -301,11 +304,11 @@ class QueueStore:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def load_registry(self) -> dict[str, QueueRegistryEntry]:
+    def load_registry(self, *, reader: Callable[[Path], dict] | None = None) -> dict[str, QueueRegistryEntry]:
         """Load `<queue_dir>/registry.json` as a dict keyed by `run_id`."""
-        if not self.registry_path.is_file():
+        if reader is None and not self.registry_path.is_file():
             return {}
-        raw = RunStore.read_json_strict(self.registry_path)
+        raw = (reader or RunStore.read_json_strict)(self.registry_path)
         raw_entries = raw.get("entries")
         if raw_entries is None:
             return {}

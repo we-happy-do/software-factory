@@ -33,6 +33,7 @@ from factory.engine_stages import (
     handle_workspace_ready,
     stage_attempt_num,
 )
+from factory.execution_probe import ExecutionProbe, operation
 from factory.git_ops import current_head_sha, working_tree_fingerprint
 from factory.machine import (
     escalate,
@@ -56,6 +57,7 @@ from factory.queue_scheduler import activate_queued_resume
 from factory.reporting import finalize_run_reports_and_notify, log_notify_error
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
+from factory.stage_archive import decide_archives, reconcile_archives
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -81,6 +83,7 @@ class FactoryEngine(StageDispatcher):
         self.store, self.repo_cfg, self.runner, self.scm = store, repo_cfg, runner, scm
         self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
         self.clock_fn = clock_fn
+        self.probe = ExecutionProbe(store)
         self.queue_dir = queue_dir
         self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
 
@@ -135,7 +138,8 @@ class FactoryEngine(StageDispatcher):
             and active.round_num == round_num
         )
         if not reusing_active and not state.pending_dispatch and state.pr_number is not None:
-            guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
+            with operation(self.probe, state, "pre_review"):
+                guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
                 if guard_esc.escalation and guard_esc.escalation.code == "MERGE_CONFLICT":
                     record_conflict_escalation(guard_esc, key=f"pre_review:{state.pr_number}:{state.head_sha or ''}")
@@ -251,6 +255,7 @@ class FactoryEngine(StageDispatcher):
     def run_until_pause(self) -> RunState:
         """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
         with self.store.acquire_lock():
+            self.probe.clear()
             intake = self.store.load_intake()
             state = self.store.load_state()
             if state.phase_wait and state.phase_wait.kind in {"WAITING_GROUP_LOCK", "WAITING_VERIFY_SLOT"}:
@@ -264,7 +269,7 @@ class FactoryEngine(StageDispatcher):
                 store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
                 sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
                 dispatch_agent=lambda st, stage, sub, r, **kw: self._dispatch_stage_agent(intake, st, stage, sub, r, **kw),
-                save_state=self._save_state, phase_locks=self.phase_locks,
+                save_state=self._save_state, phase_locks=self.phase_locks, probe=self.probe,
             )
             try:
                 dispatch = ProgressDispatch(self.store, self.repo_cfg, intake, self.runner)
@@ -272,10 +277,15 @@ class FactoryEngine(StageDispatcher):
                 log_notify_error(self.store, "PROGRESS", state.caller_agent_id or "", exc)
                 dispatch = None
             try:
+                if dispatch is not None:
+                    self.probe.observer = dispatch.observe
+                    self.probe.invalidate = dispatch.invalidate
                 last = state.history[-1] if state.history else None
                 if (dispatch is not None and not state.active_agent
                         and isinstance(last, dict) and last.get("event") == "resume"):
                     dispatch.submit(state)
+                if state.state not in TERMINAL_STATES:
+                    reconcile_archives(self.store, self.repo_cfg, state, self.runner)
                 while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                     prev_state, size = state.state, len(state.history)
                     try:
@@ -297,14 +307,20 @@ class FactoryEngine(StageDispatcher):
                             f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
                             evidence,
                         )
+                    self.probe.clear()
+                    decide_archives(state, prev_state, size)
                     self._save_state(state)
+                    if state.state not in TERMINAL_STATES:
+                        reconcile_archives(self.store, self.repo_cfg, state, self.runner)
                     if (dispatch is not None and state.state != prev_state and state.state not in PAUSED_STATES
                             and state.state not in TERMINAL_STATES and len(state.history) > size):
                         last = state.history[-1]
                         if isinstance(last, dict) and last.get("from") == prev_state and last.get("to") == state.state:
                             dispatch.submit(state)
             finally:
+                self.probe.clear()
                 if dispatch is not None:
+                    self.probe.observer = self.probe.invalidate = None
                     dispatch.close()
             self._finalize(intake, state)
             return state

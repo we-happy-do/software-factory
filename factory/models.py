@@ -6,19 +6,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from factory.archive_models import StageArchive
 from factory.concurrency_models import ConcurrencyMetrics, PhaseWaitState
 from factory.model_base import (
     SerializableModel,
-    _require_mode_id,
     _require_non_empty_str,
     _require_non_negative_int,
-    _require_positive_int,
 )
+from factory.runner_config import RunnerConfig
 from factory.states import ReverifyOrigin, State, VerifySubstep
 
 VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
     {"conversation", "github_issue", "scheduled_audit", "custom"}
 )
+MANAGEMENT_MODES = ("conversation", "project")
 VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
 DEFAULT_PASEO_NOTIFY_EVENTS = ("WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS")
@@ -56,6 +57,8 @@ class IntakeOverrides(SerializableModel):
     csr_resolve_skill: str | None = None
     csr_auto_resolve: bool | None = None
     merge_method: str | None = None
+    management_mode: str | None = None
+    archive_agent_on_done: bool | None = None
 
 
 @dataclass
@@ -98,6 +101,11 @@ class IntakeSpec(SerializableModel):
             raise ValueError(
                 f"IntakeSpec.overrides.csr_auto_resolve must be a bool or None, got {self.overrides.csr_auto_resolve!r}"
             )
+        if self.overrides.management_mode is not None and self.overrides.management_mode not in MANAGEMENT_MODES:
+            raise ValueError("Invalid overrides.management_mode")
+        archive = self.overrides.archive_agent_on_done
+        if archive is not None and not isinstance(archive, bool):
+            raise ValueError("overrides.archive_agent_on_done must be a bool or None")
         for dep in self.depends_on:
             if not isinstance(dep, str) or not dep.strip():
                 raise ValueError("IntakeSpec.depends_on entries must be non-empty strings")
@@ -131,51 +139,6 @@ class BudgetsConfig(SerializableModel):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> BudgetsConfig:
-        cfg = super().from_dict(data)
-        cfg.validate()
-        return cfg
-
-
-@dataclass
-class RunnerConfig(SerializableModel):
-    type: str = "paseo"
-    default_provider: str = "better-paseo-antigravity"
-    default_model: str | None = None
-    default_thinking: str | None = None
-    provider_modes: dict[str, str] = field(default_factory=dict)
-    stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
-    stage_timeout_sec: int = 1800
-    archive_agent_on_done: bool = False
-
-    def validate(self) -> None:
-        _require_non_empty_str(self.type, "RunnerConfig.type")
-        _require_non_empty_str(self.default_provider, "RunnerConfig.default_provider")
-        if self.default_model is not None:
-            _require_non_empty_str(self.default_model, "RunnerConfig.default_model")
-        if self.default_thinking is not None:
-            _require_non_empty_str(self.default_thinking, "RunnerConfig.default_thinking")
-        _require_positive_int(self.stage_timeout_sec, "RunnerConfig.stage_timeout_sec")
-        if not isinstance(self.provider_modes, dict):
-            raise ValueError("RunnerConfig.provider_modes must be a mapping")
-        for provider, mode in self.provider_modes.items():
-            _require_non_empty_str(provider, "RunnerConfig.provider_modes key")
-            _require_mode_id(mode, f"RunnerConfig.provider_modes[{provider!r}]")
-        if not isinstance(self.stage_overrides, dict):
-            raise ValueError("RunnerConfig.stage_overrides must be a mapping")
-        for stage_name, override in self.stage_overrides.items():
-            _require_non_empty_str(stage_name, "RunnerConfig.stage_overrides key")
-            if not isinstance(override, dict):
-                raise ValueError(f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}")
-            for key in ("provider", "model", "thinking"):
-                if key in override and override[key] is not None:
-                    _require_non_empty_str(override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}")
-            if "mode" in override and override["mode"] is not None:
-                _require_mode_id(override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode")
-            if "timeout_sec" in override and override["timeout_sec"] is not None:
-                _require_positive_int(override["timeout_sec"], f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec")
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RunnerConfig:
         cfg = super().from_dict(data)
         cfg.validate()
         return cfg
@@ -249,6 +212,19 @@ class RepoConfig(SerializableModel):
         default_factory=lambda: list(DEFAULT_PASEO_NOTIFY_EVENTS)
     )
     heartbeat_interval_sec: int = 300
+    management_mode: str = "conversation"
+
+
+def freeze_management(cfg: RepoConfig, overrides: IntakeOverrides) -> tuple[str, bool]:
+    mode = overrides.management_mode if overrides.management_mode is not None else cfg.management_mode
+    archive = overrides.archive_agent_on_done
+    if archive is None:
+        archive = cfg.runner.archive_agent_on_done
+    if mode not in MANAGEMENT_MODES:
+        raise ValueError("Invalid management_mode")
+    if not isinstance(archive, bool):
+        raise ValueError("archive_agent_on_done must be a bool")
+    return mode, archive
 
 
 @dataclass
@@ -305,6 +281,8 @@ class PaseoWorkspace(SerializableModel):
     cleanup_head: str | None = None
     cleanup_fingerprint: str | None = None
     agent_ids: list[str] = field(default_factory=list)
+    server_id: str | None = None
+    dispatch_tokens: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -372,6 +350,14 @@ class RunState(SerializableModel):
     paseo_workspace: PaseoWorkspace | None = None
     pending_dispatch: PendingDispatch | None = None
     worktree_receipt_required: bool = False
+    management_mode: str | None = None
+    archive_agent_on_done: bool | None = None
+
+    stage_archives: list[StageArchive] = field(default_factory=list)
+    protected_agent_ids: list[str] = field(default_factory=list)
+
+    def protects(self, aid: str) -> bool:
+        return aid in (self.origin_agent_id, self.caller_agent_id) or aid in self.protected_agent_ids
 
     def dispatch_matches(self, stage: State | None) -> bool:
         """Match in-flight work to the stage and its UI checkpoint before resuming."""
@@ -459,6 +445,8 @@ class CIStatus(SerializableModel):
     failed_checks: list[dict[str, Any]] = field(default_factory=list)
     pending_checks: list[str] = field(default_factory=list)
     summary: str = ""
+    observed_head_sha: str | None = None
+    observed_at: str | None = None
 
 
 @dataclass
@@ -490,3 +478,4 @@ class AgentStatus(SerializableModel):
     status: str
     exit_code: int | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    observed_at: str | None = None

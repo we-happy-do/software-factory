@@ -1,7 +1,7 @@
 ---
 title: Runner、SCM 适配与 Superpowers / CSR 嵌入
 category: 集成与适配
-summary: Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
+summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
 ---
 
 # Runner、SCM 适配与 Superpowers / CSR 嵌入
@@ -10,7 +10,7 @@ summary: Paseo 主仓归组、工作区绑定、派发核验与故障续接、Gi
 
 `factory/runner/base.py`（L0）定义 `AgentRunner` Protocol（`launch` / `wait` / `inspect` / `logs` / `stop` / `archive`），通过 `factory/runner/__init__.py`（L3）注册工厂解耦宿主实现；全库仅 `factory/runner/paseo.py` 允许调用 `paseo` CLI（`ARCH-005`），其纯 JSON 解析、启动错误抽取与重试判定、锁文件名归一化及配置校验辅助拆分为 L3 `factory/runner/paseo_helpers.py`（零 `paseo` CLI、`subprocess` 与 `fcntl` 调用）。
 
-此外，`PaseoRunner` 提供异步消息发送能力 `send_message(agent_id, message, *, behavior="queue")`（底层调用 `paseo send <agent_id> --behavior <behavior> --no-wait --prompt <message>`，超时 15 秒；为保持既有 `@runtime_checkable` fake 兼容，不扩展 L0 `AgentRunner` Protocol，由调用点通过 `callable(getattr(runner, "send_message", None))` 防护），用于后台引擎向前台发起会话推送 `[factory-notify]` 进度回调。
+此外，`PaseoRunner` 提供异步消息发送能力 `send_message(agent_id, message, *, behavior="queue")`（底层调用 `paseo send <agent_id> --behavior <behavior> --no-wait --prompt <message>`，超时 15 秒；为保持既有 `@runtime_checkable` fake 兼容，不扩展 L0 `AgentRunner` Protocol，由调用点通过 `callable(getattr(runner, "send_message", None))` 防护），用于后台引擎向绑定的回调会话推送 `[factory-notify]` 进度回调。
 
 ### 主仓项目与工作区
 
@@ -73,6 +73,18 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
   - `queue status` 的 `queued[].blocking_reason` 解释待派发的 `QUEUED`，已派发任务的 `phase_wait` 显示等待的组或验证槽、操作及持有者。
   - 升级或回退前先排空旧 worker，同一队列目录的所有入口统一切换版本和全局策略。显式上限 2 或 4 继续生效，删除旧上限或显式设为 6 才会放宽。回退 B+ 可合并 `{"defaults":{"queue":{"max_concurrent_runs":4,"group_policies":{"heavy-web":"run"}}}}`。
   - **规范仓库标识边界（Canonical Repo Identity）**：同仓并发配额与同仓串行 `MERGING` 锁按规范化 Git `--git-common-dir` 聚合识别，覆盖同一本地 clone 下的全部 worktree、符号链接与配置别名（别名间若有效 `max_concurrent_runs_per_repo`、`weight` 或 `concurrency_group` 冲突，调度器以 `REPO_CONFIG_CONFLICT` 拒绝；无法解析仓库标识时强制降级单并发且合入锁 fail-closed）。**同一远端仓库的不同独立本地 clone 或不同宿主机之间不共享同仓配额与合入锁**。
+### 会话总览与项目视图
+
+`overview` 只读枚举已登记主仓。默认按发起会话精确过滤，缺少身份时提示指定 `--repo` 或 `--all`，不猜测项目。指定项目或全局查询需用户明确要求。`--pending` 查看待处理任务，`--history` 包括历史，`--budgets` 列出五项额度。发起会话保持不变，改绑和关闭只影响收件人。同名任务以项目和运行目录区分。
+
+配置 `notifications.management_mode` 支持 `conversation` 和 `project`。前者是新任务默认值，消息先列主体，后者先列项目工作区定位。旧状态没有该字段时按项目展示。顶层 `management_mode` 在同一层配置中优先。阶段归档独立配置 `runner.archive_agent_on_done`，默认为 `false`。初始化可用 `--management-mode`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖，旧任务未保存归档选项时使用恢复时生效的仓库配置。恢复前请核对归档开关，升级后启用归档也会影响旧任务的后续阶段。切换视图不迁移任务。
+
+查看 `status --run` 的 `execution` 与 `navigation`。只有证据新鲜且与当前轮次一致时才按已确认主体汇报，`starting`、`awaiting_receipt`、`last_seen` 和 `unknown` 不代表某个代理仍在工作。原生父 ID 比对固定的发起会话。主仓项目复用、独立可见工作区、跨阶段绑定及两端快捷入口须分别核验，离线用例无法证明客户端支持。手机和桌面的代理、工作区入口均未实测放行，当前使用文本定位。通过 `navigation.location` 在原 daemon 核对项目、工作区、阶段和完整代理 ID。禁止按标题猜测对象、拼接链接或以展示结果授权控制操作。
+
+当前 `PaseoRunner.readonly_snapshot()` 返回 `None`，详情查询不会为了刷新定位而启动 daemon。总览读取本地观测。代理和 CI 等待的观测超过 15 秒即失去时效，即使 worker 仍持锁，也只能报告上次观测或预期动作。排查空链接时，分别核对适配器能否提供只读身份快照和客户端是否通过[分端验收](./verification-and-ci.md#跨仓管理回调与客户端验收)。
+
+升级或回退前暂停新任务接入和自动接力，排空在途任务、队列与通知，逐项核对暂停任务及待清理现场。有未决派发、未确认的归档或仍需原版本恢复的任务时，保留原版本处理这些任务，禁止新旧 worker 共写。保存原配置，按[隔离验收规程](./verification-and-ci.md)验证目标版本。仅需恢复原展示时给新任务选择 `project` 并关闭阶段归档。回退程序时恢复兼容配置，保留新版记录，不删除字段或伪造旧状态。
+
 ### Paseo 关键步骤回调与配置迁移
 
 普通进度与 `PR_OPENED` 由每次运行独立的发送线程依序投递。阶段推进不等网络，单次发送仍有 15 秒超时。退出主循环时最多等待 1 秒排空队列。排空超时后丢弃未开始的消息，并终止该线程的本地 Paseo 发送进程组，包括包装脚本和同组子进程。单次发送超时也会终止整组。启动中的进程必须先登记再执行发送，取消无需等待启动完成。普通发送复用命令守卫监视 worker 独占的管道，worker 被强杀时管道关闭，守卫会终止本地发送进程组。包装脚本提前退出时也会清理同组子进程。随后按订阅单独尝试 `WAITING_HUMAN`、`ESCALATED` 或 `MERGED` 回调。已被远端接收的请求无法撤回，外部服务的送达顺序和自定义 Runner 的在途调用不受本地取消控制。
@@ -100,9 +112,9 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 
 用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
 
-**开 PR 前**
+**开 PR 前**（节选，已确认规划代理）
 
-[factory-notify] PROGRESS · demo · Add toolbar filter presets · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
@@ -123,9 +135,15 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
 
-**开 PR 后**
+审查返工：人工追加 +0 · 冲突补偿 +0
 
-[factory-notify] PROGRESS · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
+主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+
+定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+
+**开 PR 后**（节选）
+
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |

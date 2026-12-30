@@ -90,6 +90,15 @@ def record_queued_wait(state: RunState, *, now_iso: str) -> None:
     state.concurrency_metrics.queued_wait_sec += elapsed
 
 
+def _save_wait(ctx: Any, state: RunState) -> None:
+    ctx.save_state(state)
+    if probe := getattr(ctx, "probe", None):
+        if state.phase_wait:
+            probe.record(state, state.phase_wait.kind)
+        else:
+            probe.clear()
+
+
 def run_pre_verify_merge_wait(
     ctx: Any,
     wt: Path,
@@ -130,7 +139,7 @@ def run_pre_verify_merge_wait(
             resource_key=repo_id,
             reason="waiting_for_active_merge",
         )
-        ctx.save_state(state)
+        _save_wait(ctx, state)
 
     try:
         res: PreVerifyWaitResult = ctx.phase_locks.wait_for_active_merge(
@@ -149,7 +158,7 @@ def run_pre_verify_merge_wait(
             metrics.pre_verify_merge_wait_reason = res.reason
             metrics.pre_verify_merge_wait_sec += res.waited_sec
             finalized = True
-            ctx.save_state(state)
+            _save_wait(ctx, state)
         elif not metrics.pre_verify_merge_waited:
             metrics.pre_verify_merge_wait_reason = res.reason
         return res
@@ -159,7 +168,7 @@ def run_pre_verify_merge_wait(
             metrics.pre_verify_merge_wait_sec += max(0.0, ctx.clock_fn() - wait_t0)
             metrics.pre_verify_merge_wait_reason = "interrupted"
             with contextlib.suppress(Exception):
-                ctx.save_state(state)
+                _save_wait(ctx, state)
 
 
 @contextmanager
@@ -188,12 +197,12 @@ def hold_verify_slot(
             resource_key="verify_slot",
             reason="waiting_for_verify_slot",
         )
-        ctx.save_state(state)
+        _save_wait(ctx, state)
 
     def _on_wait_poll(holders: list[str]) -> None:
         if state.phase_wait is not None and state.phase_wait.holders != list(holders):
             state.phase_wait.holders = list(holders)
-            ctx.save_state(state)
+            _save_wait(ctx, state)
 
     try:
         with ctx.phase_locks.acquire_verify_slot(
@@ -210,14 +219,14 @@ def hold_verify_slot(
                 state.phase_wait = None
                 state.concurrency_metrics.verify_slot_wait_sec += acq.waited_sec
                 recorded = True
-                ctx.save_state(state)
+                _save_wait(ctx, state)
             yield acq
     finally:
         if wait_started and not recorded:
             state.phase_wait = None
             state.concurrency_metrics.verify_slot_wait_sec += max(0.0, ctx.clock_fn() - wait_t0)
             with contextlib.suppress(Exception):
-                ctx.save_state(state)
+                _save_wait(ctx, state)
 
 
 def _record_operation_wait(state: RunState, kind: str, elapsed: float) -> None:
@@ -270,7 +279,7 @@ def hold_operation(ctx: Any, wt: Path, state: RunState, operation: str) -> Itera
                 group=group, operation=operation,
             )
             started = now
-        ctx.save_state(state)
+        _save_wait(ctx, state)
 
     try:
         with acquire_operation(
@@ -280,13 +289,13 @@ def hold_operation(ctx: Any, wt: Path, state: RunState, operation: str) -> Itera
         ) as fds:
             if started is not None:
                 settle(ctx.clock_fn())
-                ctx.save_state(state)
+                _save_wait(ctx, state)
             yield fds
     finally:
         if started is not None:
             settle(ctx.clock_fn())
             with contextlib.suppress(Exception):
-                ctx.save_state(state)
+                _save_wait(ctx, state)
 
 
 @contextmanager
@@ -319,12 +328,12 @@ def hold_merge_lock(
             resource_key=repo_id,
             reason="waiting_for_merge_lock",
         )
-        ctx.save_state(state)
+        _save_wait(ctx, state)
 
     def _on_wait_poll(holders: list[str]) -> None:
         if state.phase_wait is not None and state.phase_wait.holders != list(holders):
             state.phase_wait.holders = list(holders)
-            ctx.save_state(state)
+            _save_wait(ctx, state)
 
     try:
         with ctx.phase_locks.acquire_merge_lock(
@@ -341,14 +350,14 @@ def hold_merge_lock(
                 state.phase_wait = None
                 state.concurrency_metrics.merge_lock_wait_sec += acq.waited_sec
                 recorded = True
-                ctx.save_state(state)
+                _save_wait(ctx, state)
             yield acq
     finally:
         if wait_started and not recorded:
             state.phase_wait = None
             state.concurrency_metrics.merge_lock_wait_sec += max(0.0, ctx.clock_fn() - wait_t0)
             with contextlib.suppress(Exception):
-                ctx.save_state(state)
+                _save_wait(ctx, state)
 
 
 def record_auto_rebase(state: RunState, *, old_sha: str, new_sha: str, kind: str) -> bool:

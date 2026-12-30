@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -28,7 +29,93 @@ from tests.test_origin_agent_binding_e2e import (
 )
 
 
+def _assert_callbacks(test, messages, mode, state):
+    """The alert has an independent delivery path. Only ordinary progress is FIFO."""
+    test.assertCountEqual([m.split()[1] for m in messages], ["PROGRESS", "PROGRESS", "WAITING_HUMAN"])
+    progress = [m for m in messages if m.split()[1] == "PROGRESS"]
+    alert = next(m for m in messages if m.split()[1] == "WAITING_HUMAN")
+    binding = state.paseo_workspace
+    plan, impl = binding.agent_ids
+    for message, stage, agent in (
+        (progress[0], "PLANNING", plan), (progress[1], "IMPLEMENTING", impl), (alert, "WAITING_HUMAN", None),
+    ):
+        lines = message.splitlines()
+        test.assertEqual([s for s in lines if s.startswith("repo=")],
+                         [f"repo={state.repo_name} run_id=`{state.run_id}` State: {stage}"])
+        locations = [s for s in lines if s.startswith("定位：")]
+        actors = [s for s in lines if s.startswith("主体：")]
+        test.assertEqual((len(locations), len(actors)), (1, 1))
+        where, who = locations[0], actors[0]
+        test.assertEqual(lines.index(who) < lines.index(where), mode == "conversation")
+        if stage == "PLANNING" and "`" not in where:
+            # Before the first binding, the saved transition only has the worktree.
+            test.assertEqual(where, f"定位：{binding.path} · PLANNING")
+        else:
+            test.assertEqual(where, f"定位：{binding.title} · {stage} · `{binding.workspace_id}`")
+        if agent is None:
+            test.assertTrue(who.startswith("主体：人工 · 动作：等待人工确认"))
+            test.assertNotIn("`", who)
+        elif who.startswith("主体：阶段代理"):
+            test.assertTrue(who.endswith(f" · `{agent}`"))
+        else:
+            # An expired or pending snapshot must not identify any stage agent.
+            test.assertTrue(who.startswith(("主体：未确认 · 动作：上次观测：", "主体：未确认 · 动作：等待回执")))
+            test.assertNotIn("`", who)
+
+
 class IsolationTests(unittest.TestCase):
+    def test_progress_order_mode_and_phase_identity_are_independent_of_alert_order(self):
+        from factory.models import PaseoWorkspace, RunState
+
+        binding = PaseoWorkspace("r", "daemon", "/repo", "/tree", "Smoke", workspace_id="ws",
+                                 agent_ids=["plan-agent", "impl-agent"])
+        st = RunState("r", "east", State.WAITING_HUMAN, paseo_workspace=binding)
+        plan = ("[factory-notify] PROGRESS · 规划\n主体：阶段代理 · 动作：正在规划 · `plan-agent`\n"
+                "定位：/tree · PLANNING\nrepo=east run_id=`r` State: PLANNING")
+        impl = ("[factory-notify] PROGRESS · 开发\n主体：阶段代理 · 动作：正在开发 · `impl-agent`\n"
+                "定位：Smoke · IMPLEMENTING · `ws`\nrepo=east run_id=`r` State: IMPLEMENTING")
+        alert = ("[factory-notify] WAITING_HUMAN · 开发\n主体：人工 · 动作：等待人工确认\n"
+                 "定位：Smoke · WAITING_HUMAN · `ws`\nrepo=east run_id=`r` State: WAITING_HUMAN")
+        _assert_callbacks(self, [alert, plan, impl], "conversation", st)
+        _assert_callbacks(self, [plan, alert, impl], "conversation", st)
+        project = []
+        for message in (plan, impl, alert):
+            header, actor, location, identity = message.splitlines()
+            project.append("\n".join((header, location, actor, identity)))
+        project[0] = project[0].replace("阶段代理 · 动作：正在规划 · `plan-agent`", "未确认 · 动作：上次观测：等待回执")
+        _assert_callbacks(self, project, "project", st)
+        for case, mode, messages in (
+            ("mode", "project", [plan, impl, alert]),
+            ("duplicate", "conversation", [plan, plan, alert]),
+            ("order", "conversation", [impl, plan, alert]),
+            ("agent", "conversation", [plan, impl.replace("impl-agent", "plan-agent"), alert]),
+            ("workspace", "conversation", [plan, impl, alert.replace("`ws`", "`other`")]),
+            ("run", "conversation", [plan, impl, alert.replace("`r`", "`other`")]),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                _assert_callbacks(self, messages, mode, st)
+
+
+    def test_reject_false_parent_and_partial_capabilities(self):
+        from factory.navigation import TargetProof, links
+        from factory.runner.paseo_payloads import native_parent
+
+        parent = native_parent({"ParentAgentId": "caller-id"}, "home-agent")
+        self.assertEqual(parent, "conflict")
+        proof = TargetProof("verified", "server-id", "workspace-id", "agent-id", parent)
+        self.assertEqual(links(proof, frozenset({"agent"})), {})
+        self.assertEqual(set(links(proof, frozenset({"workspace"}))), {"workspace"})
+        self.assertFalse(links(proof, frozenset()))
+
+    def test_callback_evidence_rejects_wrong_target_and_assistant_echo(self):
+        message = "[factory-notify] PROGRESS · 🏭 demo"
+        for target, kind in (("other", "user_message"), ("caller", "assistant_message")):
+            with self.subTest(target=target, kind=kind):
+                payload = {"agentId": target, "items": [{"type": kind, "text": message}]}
+                response = subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+                with patch.object(PaseoRunner, "_run_cli", return_value=response), self.assertRaises(RuntimeError):
+                    _control(PaseoRunner(), "logs", "caller", "--filter", "user_message")
+
     def test_provider_loading_until_available(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._reject_status(Path(tmp), 2, ("loading", "available"))
@@ -149,7 +236,14 @@ def _control(runner, *args):
     proc = runner._run_cli([*args, "--json"], context=args[0], timeout=90)
     if proc.returncode:
         raise RuntimeError(f"Isolated {args[0]} failed, check sandbox permissions and CLI version")
-    return json.loads(proc.stdout)
+    payload = json.loads(proc.stdout)
+    if args[0] == "logs" and (
+        payload.get("agentId") != args[1] or not isinstance(payload.get("items"), list)
+        or any(i.get("type") != "user_message" or not isinstance(i.get("text"), str)
+               for i in payload["items"])
+    ):
+        raise RuntimeError("Expected native user messages from the full receiver ID")
+    return payload
 
 
 @contextlib.contextmanager
@@ -243,12 +337,17 @@ def _init(main, config, origin):
     return store
 
 
-def _brief(*, state, result_path, **_):
+def _engine_brief(*, state, **kwargs):
+    status = {State.PLANNING: "passed", State.IMPLEMENTING: "needs_human"}[state.state]
+    return _brief(state=state, result={"status": status, "summary": "sandbox"}, **kwargs)
+
+
+def _brief(*, state, result_path, result=None, **_):
     marker = f"{state.run_id}-{state.state.value}-1"
     return (
         "Isolated test. Run this shell command exactly once in your initial cwd. "
         "Do not change directory or do any other work. Then finish.\n"
-        f"(pwd -P && echo {marker}) > {result_path}.pwd && echo '{{}}' > {result_path}"
+        f"(pwd -P && echo {marker}) > {result_path}.pwd && echo '{json.dumps(result or {})}' > {result_path}"
     )
 
 
@@ -303,6 +402,160 @@ sys.exit(cli.main(sys.argv[2:]))
 
 @unittest.skipUnless(os.environ.get("FACTORY_PASEO_INTEGRATION") == "1", "requires isolated Paseo")
 class LiveTests(unittest.TestCase):
+    def test_home_cross_repo_and_callbacks(self):
+        with _sandbox(os.environ) as (root, provider, runner):
+            home, _ = _init_git_repo_with_remote(root, "home_repo")
+            roots = {name: _init_git_repo_with_remote(root, name)[0] for name in ("east", "west")}
+            home_ws = runner.create_workspace(runner.create_project(home), home, "Home")
+            custom = runner.create_project(roots["west"])
+            _control(runner, "project", "rename", custom, "Custom west")
+            cfg = RunnerConfig(default_provider=provider, stage_timeout_sec=180, archive_agent_on_done=True)
+            config = root / "repos.json"
+            config.write_text(json.dumps({
+                "version": 1,
+                "defaults": {"runner": cfg.to_dict(), "notifications": {"desktop_notify": False},
+                             "queue": {"state_dir": str(root / "queue")}},
+                "repos": {name: {"root": str(path)} for name, path in roots.items()},
+            }))
+            design = root / "design.md"
+            design.write_text(_VALID_DESIGN_MD)
+
+            def start(prompt, title):
+                aid = runner.launch(AgentLaunchSpec(str(home), prompt, title, provider, workspace_id=home_ws))
+                self.assertEqual(runner.wait(aid, 180).status, "idle")
+                self.assertEqual(runner.inspect(aid).raw["Cwd"], str(home))
+                return aid
+
+            receiver = start("Reply OK only. No tools.", "Receiver")
+            # Let the provider supply its own native PASEO_AGENT_ID to init.
+            cases = (("east", ["--notify-agent", receiver]), ("west", ["--no-notify-agent"]),
+                     ("east", ["--management-mode", "project"]))
+            script = root / "create.sh"
+            commands = ["set -eu", 'test -n "$PASEO_AGENT_ID"', f"pwd -P > {root}/home.pwd"]
+            for i, (name, flags) in enumerate(cases):
+                args = ["env", "PYTHONPATH=" + os.environ["PYTHONPATH"], sys.executable, "-m",
+                        "factory.cli", "init", "--config", str(config), "--repo", name,
+                        "--title", "Smoke", "--design-file", str(design), *flags]
+                commands.append(f"{shlex.join(args)} > {root}/init-{i}.json")
+            script.write_text("\n".join(commands))
+            home_id = start(f"Run exactly once in the initial directory: sh {script}\nThen finish.", "Home")
+            self.assertNotEqual(receiver, home_id)
+            self.assertEqual((root / "home.pwd").read_text().strip(), str(home))
+            modes = ("conversation", "conversation", "project")
+            stores = []
+            for i, ((name, _), caller) in enumerate(zip(cases, [receiver, None, home_id], strict=True)):
+                data = json.loads((root / f"init-{i}.json").read_text())
+                self.assertEqual((data["origin_agent_id"], data["caller_agent_id"]), (home_id, caller))
+                self.assertEqual(data["management_mode"], modes[i])
+                path = roots[name] / ".factory" / "runs" / data["run_id"]
+                self.assertEqual(data["run_dir"], str(path))
+                _cli(config, "freeze", "--run", path)
+                stores.append(RunStore(path))
+                self.assertEqual(stores[-1].load_state().management_mode, modes[i])
+
+            def run(store):
+                name = store.load_state().repo_name
+                repo = RepoConfig(name, str(roots[name]), runner=cfg, desktop_notify=False)
+                return FactoryEngine(store, repo, runner, None).run_until_pause()
+
+            archive_stage = runner.archive_stage
+            before = set()
+            launch_attempts = []
+            invoke = subprocess.run
+
+            def observe_attempts(args, *pos, **kw):
+                if args[:2] == [runner.binary, "run"]:
+                    launch_attempts.append(args[args.index("--workspace") + 1])
+                return invoke(args, *pos, **kw)
+
+            def observe_archive(aid):
+                member, = [a for a in runner.list_agents() if a.id == aid]
+                self.assertIsNone(member.archived_at)
+                disk, = [s for s in (store.load_state() for store in stores)
+                         if s.run_id == member.labels["factory_run"] and s.worktree_path == member.cwd]
+                self.assertEqual(disk.state, State.IMPLEMENTING)
+                row, = disk.stage_archives
+                self.assertEqual((row.agent_id, row.decision, row.paseo), (aid, "eligible", "archiving"))
+                self.assertEqual(json.loads(Path(row.result_path).read_text())["status"], "passed")
+                before.add(aid)
+                return archive_stage(aid)
+
+            with (
+                patch("factory.engine_dispatch.render_stage_brief", _engine_brief),
+                patch.object(runner, "create_project", wraps=runner.create_project) as register,
+                patch.object(runner, "archive_stage", side_effect=observe_archive) as archive,
+                patch.object(subprocess, "run", observe_attempts),
+                patch.object(runner, "send_message", wraps=runner.send_message) as send,
+                ThreadPoolExecutor(3) as pool,
+            ):
+                states = list(pool.map(run, stores))
+            self.assertEqual([s.state for s in states], [State.WAITING_HUMAN] * 3)
+            self.assertEqual(archive.call_count, 3)
+            self.assertEqual(register.call_count, 1)
+            self.assertEqual(Path(register.call_args.args[0]), roots["east"])
+            projects = {p.path: p for p in runner.list_projects()}
+            self.assertEqual(projects[str(roots["west"])].id, custom)
+            self.assertEqual(projects[str(roots["west"])].name, "Custom west")
+            workspaces = {w.id: w for w in runner.list_workspaces()}
+            run_ids = [s.run_id for s in states]
+            workspace_ids = [s.paseo_workspace.workspace_id for s in states]
+            self.assertEqual(len(set(workspace_ids)), len(run_ids))
+            self.assertCountEqual(launch_attempts, workspace_ids * 2)
+            print("launch attempts", launch_attempts, "registration requests", register.call_count)
+            self.assertEqual(set(workspaces), {home_ws, *workspace_ids})
+            self.assertNotEqual(workspaces[workspace_ids[0]].title, workspaces[workspace_ids[2]].title)
+            self.assertEqual(len({s.worktree_path for s in states}), 3)
+            members = {a.id: a for a in runner.list_agents()}
+            self.assertEqual(set(members), {home_id, receiver, *(a for s in states for a in s.paseo_workspace.agent_ids)})
+            self.assertEqual(len(members), 8)
+            observed_parent_ids = set()
+            for store, state, mode in zip(stores, states, modes, strict=True):
+                self.assertEqual(store.load_state().management_mode, mode)
+                binding = state.paseo_workspace
+                ws = workspaces[binding.workspace_id]
+                self.assertEqual(binding.project_id, projects[str(roots[state.repo_name])].id)
+                self.assertEqual((ws.path, ws.title, ws.background), (state.worktree_path, binding.title, False))
+                plan, impl = store.load_state().stage_archives
+                self.assertEqual([plan.agent_id, impl.agent_id], binding.agent_ids)
+                self.assertEqual((plan.paseo, impl.decision), ("confirmed", "held"))
+                self.assertIn(plan.agent_id, before)
+                self.assertTrue(plan.receipt)
+                self.assertEqual(members[plan.agent_id].archived_at, plan.receipt)
+                self.assertIsNone(members[impl.agent_id].archived_at)
+                for row, stage in ((plan, "planning"), (impl, "implementing")):
+                    member = members[row.agent_id]
+                    raw = runner.inspect(row.agent_id).raw
+                    observed_parent_ids.add(raw["ParentAgentId"])
+                    self.assertEqual((raw["Id"], member.workspace_id), (row.agent_id, ws.id))
+                    self.assertEqual(member.labels["factory_dispatch"], row.token)
+                    self.assertEqual(member.labels["factory_stage"], stage)
+                    pwd, marker = (store.results_dir / f"{stage}-r1.json.pwd").read_text().splitlines()
+                    self.assertEqual({pwd, raw["Cwd"], member.cwd}, {ws.path})
+                    self.assertEqual(marker, f"{state.run_id}-{stage.upper()}-1")
+                    print("stage", state.run_id, ws.id, row.agent_id, raw["ParentAgentId"], pwd, row.paseo)
+            self.assertEqual(observed_parent_ids, {home_id})
+            with patch.dict(os.environ, {"PASEO_AGENT_ID": home_id}):
+                overview = _cli(config, "overview", "--budgets")
+                self.assertCountEqual(
+                    [(r["run_dir"], r["management_mode"]) for r in overview["runs"]],
+                    [(str(s.run_dir), mode) for s, mode in zip(stores, modes, strict=True)],
+                )
+                self.assertEqual(_cli(config, "overview", "--repo", "west")["count"], 1)
+            with patch.dict(os.environ, {"PASEO_AGENT_ID": receiver}):
+                self.assertEqual(_cli(config, "overview")["count"], 0)
+            self.assertEqual(send.call_count, 6)
+            for target, index in ((receiver, 0), (home_id, 2)):
+                notified_id = run_ids[index]
+                expected = [c.args[1] for c in send.call_args_list if c.args[0] == target]
+                _assert_callbacks(self, expected, modes[index], states[index])
+                self.assertEqual(runner.wait(target, 180).status, "idle")
+                data = _control(runner, "logs", target, "--filter", "user_message")
+                received = [i["text"] for i in data["items"] if i["text"].startswith("[factory-notify]")]
+                self.assertTrue(sorted(received) == sorted(expected), "Receipt differs from actual callback payloads")
+                _assert_callbacks(self, received, modes[index], states[index])
+                self.assertTrue(all(len(m) <= 1500 for m in received))
+                print("recipient", target, notified_id, len(received), flush=True)
+
     def test_home_alias_registration_and_warm_restart(self):
         from factory.engine_workspace import ensure_workspace
         from tests.test_paseo_workspace_binding import BindingTest
@@ -455,6 +708,7 @@ class LiveTests(unittest.TestCase):
                     (agent,) = [ag for ag in agents if ag.id == aid]
                     inspected = runner.inspect(aid)
                     self.assertEqual(inspected.agent_id, aid)
+                    self.assertEqual(inspected.raw["ParentAgentId"], source)
                     self.assertEqual(inspected.raw.get("Cwd", inspected.raw.get("cwd")), pwd)
                     self.assertEqual(marker, f"{state.run_id}-{stage}-1")
                     self.assertEqual(

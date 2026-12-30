@@ -1,7 +1,7 @@
 ---
 title: 本地验证、双钩子与 CI 门禁
 category: 工程与门禁
-summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收、工作树创建凭证与恢复检查
+summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收与 ACP 夹具、回调送达与分端导航核验、工作树创建凭证与恢复检查
 ---
 
 # 本地验证、双钩子与 CI 门禁
@@ -77,8 +77,19 @@ export FACTORY_PASEO_TEST_PROVIDER='<隔离环境中可用的 provider ID>'
 FACTORY_PASEO_INTEGRATION=1 python3 -W error -m unittest tests.test_paseo_workspace_integration -v
 ```
 
+使用本地 ACP 夹具时，只在隔离环境内设置上述变量。握手成功只表明协议可用。带父代理的阶段提示可能附有 `paseo-message`，夹具应完整匹配命令及消息格式，核对来源与本次运行的发起身份、正文长度和初始目录。仍须独立读取 daemon 的 `ParentAgentId` 和收件端用户消息，并由实际进程执行 `pwd -P`。保存各次脱敏输出与退出码，区分专用 ACP、真实 Codex 和客户端的证据。
+
 另测同一测试 daemon 的 home 规范路径和指向该目录的软链接。先通过两个入口核对同一测试项目 ID，预热两侧 CLI 能力探测，再并发绑定两个同名 run。既要核对两个工作区 ID，也要检查显示标题不同。空项目清单下还应独立统计主仓注册请求次数，最终项目数为一不能证明只请求了一次。
 
 每组新建临时 HOME、PASEO_HOME、回环端点、队列和锁，清除继承的连接和会话变量。适配器启动专用实例，核对 home、PID、监听地址、版本、空清单与 provider 后才创建测试项目。指定 provider 初始处于 `loading` 时每秒再查询一次，最多共查 10 次。仅 `available` 放行，缺失或其他状态立即失败。只关闭本次确认启动的实例。条件不符即失败，实例身份不明时销毁一次性系统，不操作生产 daemon。
 
 在空目标清单和已有自定义项目两组中，核对主仓项目增量分别为 1 和 0。保留对照工作区，两个同名 run 具有不同标题和 ID。逐阶段比对 Agent 的 `pwd -P`、本轮标识、inspect、清单及状态。记录暂停、熔断、排队、恢复时的可见集合，再确认 A 合入仅余 B，B 监督中止后增量为空。阶段提示、暂停事件、SCM 合入与监督子进程负载由夹具提供，真实适配器及监督中止回调参与验收。将脱敏结果存入运行目录的 `paseo-integration.md` 和 `logs/`，注明版本、基线、各阶段 ID、目录、回调对象及未验证项。新版本需重新核对参数、回执和清单字段再更新验收版本，无法确认兼容时停止派发。
+
+### 跨仓管理、回调与客户端验收
+
+先离线运行 `python3 -W error -m unittest tests.test_management_docs tests.test_overview tests.test_execution_probe tests.test_navigation tests.test_progress_dispatch tests.test_stage_archive tests.test_paseo_workspace_integration.IsolationTests -v`。在真实临时 Git 树和进程中复核锁等待、PID 复用、恢复与换树。单独记录模拟 provider 的覆盖范围。按上文的隔离步骤运行全组 LiveTests，缺少可销毁环境、专用 provider、原生父关系或收件端证据时标记 `needs_human` 并写明缺项。
+
+1. 从隔离的 home_repo 会话初始化两个项目的同名任务，包含同仓并发。分别核对默认总览、显式项目和历史范围、项目注册请求次数、自定义项目名称、工作区及各阶段完整 ID、原生 `ParentAgentId` 和实际 `pwd -P`。对照默认通知、改绑、关闭三种选择。查看各收件端原始用户消息，比对发送次数、内容和未收到的任务，排除助手复述或伪造消息。
+2. 通过引擎和真实发送线程验证进度，核对结果及后继状态先于阶段归档落盘，比较归档前后的成员清单、阶段回执、暂停现场与终态重试。再独立核验跨会话恢复、队列接力、返工、进程强杀与重启后的绑定、实际启动和发送次数。专用 provider 与真实 Codex 结果分列，不读取或修改 Codex 数据库。
+3. 手机、桌面分别记录系统与客户端版本、同一隔离 daemon 身份。先用隔离测试消息，再用正式渲染复测代理及工作区入口、原生跨区导航和返回原会话。逐次核对目标完整 ID、对象失效、错误实例、长标题、双表、首屏与 1500 字符尾注。只有分端实测通过且运行时能核对适用条件才允许启用对应入口。缺端、无法返回、身份不明或失效时维持文本定位，不把另一端的结果外推。
+4. 仅在本次运行目录保存 `acceptance.md`、`paseo-integration.md` 与脱敏日志。逐项标明时间、版本、树、命令、夹具、预期、观察、证据路径以及通过、失败、阻塞或未测。离线、真实 Git 和进程、隔离 daemon、真实 Codex、手机和桌面分列。能力修改后重跑受影响的测试和全量门禁。

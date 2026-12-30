@@ -29,6 +29,36 @@ from factory.states import ReverifyOrigin, State, VerifySubstep
 class ProgressTests(unittest.TestCase):
     cfg = RepoConfig(name="test", root="/tmp/test")
 
+    def test_missing_and_stale_verification_evidence(self):
+        from factory.execution import Observation, describe_execution
+        st = RunState("run", "test", state=State.REVERIFYING)
+        for wait, obs, expected in (
+            (False, Observation(), "🔄 已进入"),
+            (False, Observation("alive", "verify", fresh=True, consistent=True), "🔄 进行中"),
+            (True, Observation(), "⏳ 上次等待资源（验证槽）"),
+            (True, Observation("alive", "WAITING_VERIFY_SLOT", fresh=True, consistent=True), "⏳ 等待资源（验证槽）"),
+        ):
+            with self.subTest(wait=wait, obs=obs):
+                st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT") if wait else None
+                status = build_run_status_payload(st, self.cfg, obs=obs)
+                msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"),
+                                                     execution=describe_execution(st, obs))
+                self.assertIn(f"| 全量复验 | {expected} |", msg)
+                self.assertIn(f"全量复验 · {expected}", msg.splitlines()[0])
+                self.assertIn(status["progress"]["summary"], msg.splitlines()[0])
+                self.assertIn(status["progress"]["tables"], msg)
+
+    def test_last_seen_progress_matches_detail(self):
+        from factory.execution import Observation, describe_execution
+        st = self.start_review()
+        obs = Observation(action="agent", consistent=True, observed_at="2026-12-30T00:00:00Z")
+        detail = build_run_status_payload(st, self.cfg, obs=obs)
+        msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"),
+                                              execution=describe_execution(st, obs))
+        self.assertIn("当时进入", detail["progress"]["summary"])
+        self.assertIn(detail["progress"]["summary"], msg.splitlines()[0])
+        self.assertIn(detail["progress"]["tables"], msg)
+
     def start_review(self):
         state = RunState(
             run_id="run", repo_name="test", state=State.PR_OPENING,
@@ -149,7 +179,11 @@ class ProgressTests(unittest.TestCase):
 
         conflict = machine.escalate(resumed, "MERGE_CONFLICT", "preflight conflict", [])
         retry = machine.apply_resume(conflict, self.cfg)
-        passed = build_progress(self.review(retry, score=96), self.cfg)
+        final = self.review(retry, score=96)
+        passed = build_progress(final, self.cfg)
+        msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), final, Path("/tmp"))
+        for part in ("第五轮审查 | ✅ 通过，评分 96", "审查返工 | 3 / 4", "人工追加 +1"):
+            self.assertIn(part, msg)
         self.assertIn("第五轮审查", passed.summary)
         self.assertIn("✅ 通过，评分 96", dict(passed.rows)["第五轮审查"])
         self.assertNotIn("第六轮审查", str(passed.rows))
