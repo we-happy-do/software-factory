@@ -1,14 +1,14 @@
-"""Publish only the approved batch for this verification cycle."""
+"""Publish collected UI evidence PNGs to gist_git and embed them in the PR body."""
 
 from __future__ import annotations
 
 import html
 import re
-import tempfile
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from factory import git_ops, machine, ui_store
+from factory import git_ops, machine
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
@@ -16,12 +16,10 @@ from factory.engine_helpers import (
     ui_required,
     wt_path,
 )
-from factory.engine_ui_flow import check_cycle_identity
+from factory.engine_ui import check_cycle_identity
 from factory.models import RunState, UploadedAsset
 from factory.scm.base import SCMError
 from factory.states import State
-from factory.ui_contract import Doc, digest, require_scope
-from factory.ui_review import evaluate
 
 _START = "<!-- factory-ui:start -->"
 _END = "<!-- factory-ui:end -->"
@@ -33,6 +31,7 @@ _SECTION = re.compile(
 )
 _ID = re.compile(r"[A-Za-z0-9_-]+")
 _RAW = re.compile(r"https://gist\.githubusercontent\.com/([A-Za-z0-9-]+)/([^/]+)/raw/([0-9a-f]{40})/([^/]+)")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def replace_ui_section(body: str, section: str) -> str:
@@ -46,39 +45,19 @@ def replace_ui_section(body: str, section: str) -> str:
     return body + ("\n\n" + section if section else "")
 
 
-def _approved(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc:
-    root = ctx.store.run_dir
-    doc = ui_store.read_json(root, base + "/approved.json")
-    if cp["phase"] != "approved" or digest(doc) != cp["approved_sha256"]:
-        raise ValueError("缺少当轮批准或清单已变化")
-    if doc["base_sha"] != git_ops.change_scope(wt_path(state), base_branch_for(state, ctx.repo_cfg))[0]:
-        raise ValueError("UI 批准后合并基点已变化")
-    batch, review = doc["batch"], doc["review"]
-    scope = require_scope(state.ui_scope, ctx.intake.acceptance_criteria, state.ui_scope_baseline)
-    for key in ("schema_version", "run_id", "head_sha", "cycle", "attempt", "batch_sha256"):
-        if doc[key] != cp[key] or batch[key] != cp[key]:
-            raise ValueError("批准批次身份不符")
-    if (doc["tree_sha"] != cp["tree_sha"] or doc["scope"] != scope or digest(batch) != cp["batch_digest"]
-            or doc["review_ref"] != cp["review_ref"] or doc["review_sha256"] != cp["review_sha256"]
-            or digest(review) != cp["review_sha256"] or doc["items"] != review["items"]
-            or digest(ui_store.read_json(root, cp["review_ref"])) != cp["review_sha256"]):
-        raise ValueError("批准记录与本轮巡检不符")
-    result = evaluate(scope, batch["plan"], batch, review)
-    files = [dict(f, order=i, review_ref=cp["review_ref"]) for i, f in enumerate(result["approved"])]
-    if result["outcome"] != "approved" or not files or doc["files"] != files:
-        raise ValueError("批准清单未覆盖全部必验项或视口")
-    return doc
-
-
-def _receipts(gid: str, assets: list[UploadedAsset], names: list[str]) -> dict[str, str]:
+def _receipts(gid: str | None, assets: list[UploadedAsset], names: list[str]) -> dict[str, str]:
     if not isinstance(gid, str) or not _ID.fullmatch(gid) or not isinstance(assets, list):
         raise ValueError("上传回执格式错误")
-    urls = {}
-    revisions = set()
+    urls: dict[str, str] = {}
+    revisions: set[tuple[str, str]] = set()
     for asset in assets:
         match = _RAW.fullmatch(asset.raw_url)
-        if (not match or asset.gist_id != gid or asset.filename in urls
-                or match.groups()[1:] != (gid, asset.commit_sha, asset.filename)):
+        if (
+            not match
+            or asset.gist_id != gid
+            or asset.filename in urls
+            or match.groups()[1:] != (gid, asset.commit_sha, asset.filename)
+        ):
             raise ValueError("上传回执身份重复或链接不可信")
         revisions.add((match[1], asset.commit_sha))
         urls[asset.filename] = asset.raw_url
@@ -87,13 +66,11 @@ def _receipts(gid: str, assets: list[UploadedAsset], names: list[str]) -> dict[s
     return urls
 
 
-def upload_ui_assets(ctx: StageContext, state: RunState, cp: Doc, paths: list[Path]) -> dict[str, str]:
+def upload_ui_assets(ctx: StageContext, state: RunState, cp: dict[str, Any], paths: list[Path]) -> dict[str, str]:
     known = state.ui_evidence_gist_id
     names = [p.name for p in paths]
-    if "delivery" in cp:
-        cached = cp["delivery"]
-        if cached["approved_sha256"] != cp["approved_sha256"]:
-            raise ValueError("上传回执不属于当轮批准清单")
+    cached = cp.get("delivery")
+    if isinstance(cached, dict) and cached.get("head_sha") == cp.get("head_sha") and cached.get("names") == names:
         return _receipts(known, [UploadedAsset.from_dict(d) for d in cached["assets"]], names)
     desc = f"{ctx.repo_cfg.name} UI evidence ({ctx.intake.run_id})"
     try:
@@ -108,24 +85,20 @@ def upload_ui_assets(ctx: StageContext, state: RunState, cp: Doc, paths: list[Pa
         raise ValueError("回执试图更换已登记 Gist")
     urls = _receipts(gid, assets, names)
     state.ui_evidence_gist_id = gid
-    cp["delivery"] = dict(approved_sha256=cp["approved_sha256"], assets=[a.to_dict() for a in assets])
+    cp["delivery"] = {
+        "head_sha": cp.get("head_sha"),
+        "names": names,
+        "assets": [a.to_dict() for a in assets],
+    }
     ctx.save_state(state)
     return urls
 
 
-def _label(text: str) -> str:
-    return re.sub(r"([\\`*_{}\[\]()#!|~])", r"\\\1", html.escape(" ".join(text.split())))
-
-
-def _render(doc: Doc, urls: dict[str, str], names: list[str]) -> str:
-    images = {(f["scene_id"], f["viewport_id"]): urls[n] for f, n in zip(doc["files"], names, strict=True)}
+def _render(names: list[str], urls: dict[str, str]) -> str:
     lines = [_START, "## UI 视觉验证证据", ""]
-    for scene in sorted(doc["batch"]["plan"]["scenes"], key=lambda s: s["order"]):
-        lines.extend([f"### {_label(scene['title'])} · {_label(scene['state'])}", ""])
-        for view in scene["viewports"]:
-            url = images[scene["id"], view["id"]]
-            lines.extend([f"{_label(view['id'])}（{view['width']} × {view['height']}） · 视觉验收通过",
-                          "", f'<img src="{url}" alt="视觉验收截图" />', ""])
+    for name in names:
+        safe = html.escape(name)
+        lines.extend([f"### `{safe}`", f'<img src="{urls[name]}" alt="{safe}" />', ""])
     return "\n".join([*lines, _END])
 
 
@@ -135,37 +108,32 @@ def needs_ui_update(state: RunState, section: str) -> bool:
 
 def prepare_ui_section(ctx: StageContext, state: RunState) -> str | RunState:
     cp = state.ui_checkpoint
-    base = "ui"
     try:
-        if not cp or not cp["required"]:
+        if not cp or not cp.get("required"):
             if ui_required(wt_path(state), base_branch_for(state, ctx.repo_cfg), ctx.intake, ctx.repo_cfg):
-                raise ValueError("缺少当轮 UI 触发记录")
-            if not cp:
-                return ""
+                raise ValueError("缺少当轮 UI 验收记录")
+            return ""
         verified = replace(state, state=State.VERIFYING) if state.state == State.PR_OPENING else state
         check_cycle_identity(verified, cp)
-        if not cp["required"]:
+        if cp.get("phase") != "approved":
+            raise ValueError("UI 视觉验收尚未通过")
+        ui_cfg = ctx.repo_cfg.ui_evidence
+        if not (ui_cfg and ui_cfg.embed_in_pr_body):
             return ""
         if error := ui_capability_error(ctx.repo_cfg):
             raise ValueError(error)
-        base = f"ui/{cp['head_sha']}/{cp['cycle']}"
-        doc = _approved(ctx, state, cp, base)
-        with tempfile.TemporaryDirectory(prefix="factory-ui-") as temp:
-            paths = []
-            for entry in doc["files"]:
-                raw, sha = ui_store.read_png(ctx.store.run_dir, entry["path"])
-                if sha != entry["sha256"]:
-                    raise ValueError(f"快照已变化 {entry['scene_id']}/{entry['viewport_id']}")
-                path = Path(temp) / f"{entry['order']:06d}-{sha}.png"
-                path.write_bytes(raw)
-                paths.append(path)
-            if not ctx.repo_cfg.ui_evidence.embed_in_pr_body:
-                return ""
-            urls = upload_ui_assets(ctx, state, cp, paths)
-            check_cycle_identity(verified, cp)
-            return _render(doc, urls, [p.name for p in paths])
+        rel_images = cp.get("images") or []
+        paths: list[Path] = []
+        for rel in rel_images:
+            path = ctx.store.run_dir / rel
+            if not path.is_file() or not path.read_bytes().startswith(_PNG_MAGIC):
+                raise ValueError(f"UI 截图缺失或损坏: {rel}")
+            paths.append(path)
+        if not paths:
+            raise ValueError("缺少可上传的 UI 截图")
+        urls = upload_ui_assets(ctx, state, cp, paths)
+        return _render([p.name for p in paths], urls)
     except SCMError as exc:
-        return machine.escalate(state, exc.code, str(exc), [base])
+        return machine.escalate(state, exc.code, str(exc), [])
     except (git_ops.GitError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) else "UI 清单、快照、版本或回执无效"
-        return machine.escalate(state, "INVALID_STAGE_OUTPUT", f"{reason}，请 --reverify", [base])
+        return machine.escalate(state, "INVALID_STAGE_OUTPUT", f"{exc}，请 --reverify", [])

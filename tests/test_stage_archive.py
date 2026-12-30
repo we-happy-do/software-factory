@@ -368,7 +368,7 @@ class CleanupRevisionTests(unittest.TestCase):
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         with (
             patch.dict(os.environ, self.h.make_env(), clear=True),
-            patch("factory.stage_archive.ui_store.snapshot", side_effect=OSError("private-error")),
+            patch("factory.stage_archive._write_evidence_snapshot", side_effect=OSError("private-error")),
         ):
             FactoryEngine(self.store, cfg, *_build_runtime_adapters(cfg)).run_until_pause()
         st = self.store.load_state()

@@ -1,188 +1,235 @@
-"""Run only the configured v1 command and register its declared evidence."""
+"""Lightweight on-demand UI capture and visual review for verification stages."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import shutil
 from pathlib import Path
+from typing import Any
 
-from factory import git_ops, ui_store
+from factory import git_ops, machine
 from factory.engine_concurrency import hold_operation
-from factory.engine_helpers import StageContext, run_cmd, ui_capability_error, wt_path
-from factory.models import RunState
-from factory.ui_contract import Doc, Slot, digest, validate_plan, validate_scope
+from factory.engine_helpers import (
+    StageContext,
+    base_branch_for,
+    git_stdout,
+    run_cmd,
+    ui_capability_error,
+    ui_required,
+    wt_path,
+)
+from factory.models import RunState, StageResult
+from factory.states import State, VerifySubstep
 
-_ENVELOPE = ("schema_version", "run_id", "head_sha", "cycle", "attempt")
-
-
-_REQUIRED = {
-    *_ENVELOPE, "base_sha", "scope", "criteria", "design_context", "changed_files", "gaps",
-    "prior_plan_sha256",
-}
-_OPTIONAL = {"output_dir", "prior_plan", "additions"}
-
-
-def _check_tree(wt: Path, head: str, *, required: bool = False) -> None:
-    if git_ops.current_head_sha(wt) != head or not git_ops.check_verify_stamp(wt, required=required)[0]:
-        raise ValueError("UI 采集的 HEAD、工作树或验证印章已变化，请重新验证")
+_VISUAL = VerifySubstep.CAPTURE_AND_CHECK_UI
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
 
-def _prepare(ctx: StageContext, state: RunState, request: Doc, directory: Path) -> tuple[str, Doc]:
-    error = ui_capability_error(ctx.repo_cfg)
-    if error:
-        raise ValueError(error)
-    if _REQUIRED - request.keys() or request.keys() - _REQUIRED - _OPTIONAL:
-        raise ValueError("UI 请求包含未知字段或缺少必要字段")
-    if (type(request["schema_version"]) is not int or request["schema_version"] != 1
-            or request["run_id"] != state.run_id or type(request["cycle"]) is not int
-            or request["cycle"] < 0 or type(request["attempt"]) is not int
-            or request["attempt"] not in (0, 1)):
-        raise ValueError("UI 请求身份或版本无效")
-    if not isinstance(request["criteria"], list) or not isinstance(request["changed_files"], list):
-        raise ValueError("UI 请求的条款和路径应为数组")
-    for path in request["changed_files"]:
-        if not isinstance(path, str) or "\\" in path or {"", ".", ".."}.intersection(path.split("/")):
-            raise ValueError("UI 请求的变更路径应为规范相对路径")
-    validate_scope(request["scope"], request["criteria"])
-    _check_tree(wt_path(state), request["head_sha"])
-    relative = f"ui/{request['head_sha']}/{request['cycle']}/a{request['attempt']}"
-    if directory.absolute() != (ctx.store.run_dir / relative).absolute():
-        raise ValueError("UI 采集目录与当轮身份不符")
-    return relative, {**request, "output_dir": str(directory.absolute() / "out")}
-
-
-def capture(
-    ctx: StageContext, state: RunState, request: Doc, directory: Path,
-    *, on_success: Callable[[], None] | None = None,
-) -> Doc:
-    relative, payload = _prepare(ctx, state, request, directory)
-    root, wt = ctx.store.run_dir, wt_path(state)
-    stamped = git_ops.check_verify_stamp(wt)[0]
-    ui_store.create_attempt(root, relative)
-    ui_store.write_json(root, f"{relative}/request.json", payload)
-    log = f"ui-{request['cycle']}-a{request['attempt']}.log"
-    with hold_operation(ctx, wt, state, "ui_evidence") as fds:
-        _check_tree(wt, request["head_sha"], required=stamped)
-        ok, _, _ = run_cmd(
-            ctx, wt, "ui_evidence", log, state=state, guard_fds=fds,
-            env_overrides={"FACTORY_UI_REQUEST": str(directory.absolute() / "request.json")},
-        )
-        _check_tree(wt, request["head_sha"], required=stamped)
-        if not ok:
-            raise ValueError(f"UI 定向采集命令失败，请检查配置与 logs/{log}")
-        if on_success is not None:
-            on_success()
-        return register(ctx, state, request, directory)
-
-
-def _manifest(root: Path, name: str, envelope: Doc, fields: set[str]) -> Doc:
-    try:
-        data = ui_store.read_json(root, name)
-    except FileNotFoundError:
-        raise ValueError(f"缺少 {name}，请迁移至 UI 定向协议 v1") from None
-    if set(data) != fields.union(_ENVELOPE):
-        raise ValueError(f"{name} 字段不符合定向协议 v1")
-    if digest({key: data.pop(key) for key in _ENVELOPE}) != digest(envelope):
-        raise ValueError(f"{name} 与当前运行、HEAD、轮次或版本不符")
-    return data
-
-
-def _entries(data: Doc, field: str, seen: set[Slot]) -> list[tuple[Slot, Doc]]:
-    keys = {"scene_id", "viewport_id"} | ({"path", "source"} if field == "files" else {"reason"})
-    entries = data[field]
-    if not isinstance(entries, list):
-        raise ValueError(f"capture.json 的 {field} 必须为数组")
-    result = []
-    for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != keys or not all(
-            isinstance(value, str) and value.strip() and "\x00" not in value for value in entry.values()
-        ):
-            raise ValueError(f"capture.json 的 {field} 条目无效")
-        slot = entry["scene_id"], entry["viewport_id"]
-        if slot in seen:
-            raise ValueError(f"槽位重复或冲突 {slot}")
-        seen.add(slot)
-        result.append((slot, entry))
-    return result
-
-
-def check_exclusive(scope: Doc, plan: Doc, files: list[Doc]) -> None:
-    """A byte-identical image cannot attest two mutually exclusive states."""
-    groups = {item["id"]: item["exclusive_group"] for item in scope["items"]}
-    scenes = {scene["id"]: scene["item_ids"] for scene in plan["scenes"]}
-    observed: dict[tuple[str, str], str] = {}
-    for image in files:
-        for item in scenes[image["scene_id"]]:
-            group = groups[item]
-            if group and observed.setdefault((image["sha256"], group), item) != item:
-                raise ValueError(f"互斥状态 {group} 重复使用同一图片，涉及必验项 {item}")
-
-
-def output_digest(root: Path, relative: str, request: Doc) -> str:
-    """Seal only declared, planned files at command completion, before registration."""
-    envelope = {key: request[key] for key in _ENVELOPE}
-    out = f"{relative}/out"
-    plan = _manifest(root, f"{out}/plan.json", envelope, {"scenes", "uncovered"})
-    slots = validate_plan(request["scope"], plan)
-    data = _manifest(root, f"{out}/capture.json", envelope, {"plan_sha256", "files", "gaps"})
-    hashes = []
-    for slot, entry in _entries(data, "files", set()):
-        if slot in slots:
-            try:
-                hashes.append(ui_store.read_png(root, f"{out}/{entry['path']}")[1])
-            except FileNotFoundError:
-                raise ValueError(f"槽位 {slot} 已登记图片但文件缺失") from None
-    return digest(dict(plan=plan, data=data, hashes=hashes))
-
-
-def register(ctx: StageContext, state: RunState, request: Doc, directory: Path) -> Doc:
-    """Resume after a recorded command success without launching another process."""
-    relative, payload = _prepare(ctx, state, request, directory)
-    root = ctx.store.run_dir
-    if digest(ui_store.read_json(root, f"{relative}/request.json")) != digest(payload):
-        raise ValueError("UI 采集请求已被替换")
-    envelope = {key: request[key] for key in _ENVELOPE}
-    out = f"{relative}/out"
-    plan = _manifest(root, f"{out}/plan.json", envelope, {"scenes", "uncovered"})
-    slots = validate_plan(request["scope"], plan)
-    data = _manifest(root, f"{out}/capture.json", envelope, {"plan_sha256", "files", "gaps"})
-    if data["plan_sha256"] != digest(plan):
-        raise ValueError("采集结果引用的计划摘要无效")
-
-    seen: set[Slot] = set()
-    paths: set[str] = set()
-    files: list[Doc] = []
-    excluded: list[Doc] = []
-    gaps: list[Doc] = []
-    for slot, entry in _entries(data, "files", seen):
-        path = entry["path"]
-        if path in paths:
-            raise ValueError(f"登记路径重复，涉及槽位 {slot}")
-        paths.add(path)
-        if slot not in slots:
-            excluded.append({"scene_id": slot[0], "viewport_id": slot[1], "reason": "非计划项"})
-            continue
-        try:
-            raw, sha = ui_store.read_png(root, f"{out}/{path}")
-        except FileNotFoundError:
-            raise ValueError(f"槽位 {slot} 已登记图片但文件缺失") from None
-        snapshot = f"{relative}/{len(files):06d}-{sha}.png"
-        ui_store.snapshot(root, snapshot, raw)
-        files.append({**entry, "path": snapshot, "sha256": sha, "attempt": request["attempt"]})
-    cp = state.ui_checkpoint
-    if cp and cp.get("phase") == "captured" and cp["output_sha256"] != digest(
-        dict(plan=plan, data=data, hashes=[f["sha256"] for f in files])
-    ):
-        raise ValueError("命令成功后采集清单或图片已被替换")
-    check_exclusive(request["scope"], plan, files)
-    for slot, gap in _entries(data, "gaps", seen):
-        if slot not in slots:
-            raise ValueError(f"缺口未指向计划槽位 {slot}")
-        gaps.append(gap)
-    for scene, view in sorted(slots - seen):
-        gaps.append({"scene_id": scene, "viewport_id": view, "reason": "未返回计划图片"})
-    batch = {
-        **envelope, "scope_sha256": digest(request["scope"]), "plan": plan,
-        "plan_sha256": digest(plan), "files": files, "gaps": gaps, "excluded": excluded,
+def begin_cycle(ctx: StageContext, state: RunState, commit_msg: str, *, required: bool | None = None) -> bool:
+    """Initialize a lightweight UI checkpoint after verify passes."""
+    wt = wt_path(state)
+    old = state.ui_checkpoint or {}
+    head = git_ops.current_head_sha(wt)
+    if required is None:
+        required = ui_required(wt, base_branch_for(state, ctx.repo_cfg), ctx.intake, ctx.repo_cfg)
+    required = required or (old.get("head_sha") == head and old.get("required") is True)
+    cycle = int(old.get("cycle", 0)) + 1
+    state.ui_checkpoint = {
+        "schema_version": 1,
+        "run_id": state.run_id,
+        "head_sha": head,
+        "tree_sha": git_ops.current_head_tree(wt),
+        "stage": state.state.value,
+        "origin": state.reverify_origin.value if state.reverify_origin else None,
+        "cycle": cycle,
+        "sequence": int(old.get("sequence", 0)),
+        "required": required,
+        "phase": "verified",
+        "ui_dir": f"ui/{head}/{cycle}",
+        "commit_message": commit_msg,
+        "images": [],
+        "published": bool(old.get("published") or old.get("delivery")),
     }
-    ui_store.write_json(root, f"{relative}/batch.json", batch)
-    return batch
+    return required
+
+
+def check_cycle_identity(state: RunState, cp: dict[str, Any]) -> None:
+    wt = wt_path(state)
+    origin = state.reverify_origin.value if state.reverify_origin else None
+    if (
+        cp.get("schema_version") != 1
+        or cp.get("stage") != state.state.value
+        or cp.get("origin") != origin
+        or cp.get("run_id") != state.run_id
+        or cp.get("head_sha") != git_ops.current_head_sha(wt)
+        or cp.get("tree_sha") != git_ops.current_head_tree(wt)
+        or cp.get("closed")
+        or type(cp.get("required")) is not bool
+    ):
+        raise ValueError("UI 验收周期与当前运行或 HEAD 不符")
+
+
+def _check_clean_worktree(wt: Path, expected_head: str) -> str | None:
+    if git_ops.current_head_sha(wt) != expected_head:
+        return "UI 验收期间工作区 HEAD 发生变化，严禁修改提交"
+    rc, out = git_stdout(wt, "status", "--porcelain")
+    if rc != 0 or out.strip():
+        return "UI 验收期间工作区被污染，截图必须保存在运行目录而非业务仓"
+    return None
+
+
+def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
+    if not ui_dir.is_dir():
+        return []
+    collected: list[str] = []
+    for path in sorted(ui_dir.rglob("*.png")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        raw = path.read_bytes()
+        if len(raw) < len(_PNG_MAGIC) or not raw.startswith(_PNG_MAGIC):
+            raise ValueError(f"UI 截图文件为空或非合法 PNG: {path.name}")
+        collected.append(path.relative_to(run_dir).as_posix())
+    return collected
+
+
+def _sync_output_dir_pngs(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> None:
+    if not cfg_output_dir:
+        return
+    src = Path(cfg_output_dir)
+    if not src.is_absolute():
+        src = wt / src
+    if not src.is_dir() or src.resolve() == ui_dir.resolve():
+        return
+    for png in sorted(src.rglob("*.png")):
+        if png.is_file() and not png.is_symlink() and png.stat().st_size > 0:
+            rel = png.relative_to(src)
+            dst = ui_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(png, dst)
+
+
+def _route_failure(
+    ctx: StageContext,
+    state: RunState,
+    reason: str,
+    *,
+    needs_human_reason: str | None = None,
+    evidence_paths: list[str] | None = None,
+    escalation_code: str | None = None,
+) -> RunState:
+    args: dict[str, Any] = {
+        "passed": False,
+        "repo_cfg": ctx.repo_cfg,
+        "failure_summary": reason,
+        "needs_human_reason": needs_human_reason,
+        "evidence_paths": evidence_paths or [],
+        "escalation_code": escalation_code,
+        "tree_fp": git_ops.working_tree_fingerprint(wt_path(state)),
+    }
+    if state.state == State.REVERIFYING:
+        return machine.on_reverify_done(state, **args)
+    return machine.on_verifying_step_done(state, substep=_VISUAL, **args)
+
+
+def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
+    """Run optional ui_evidence command, dispatch verifying_visual agent, and validate PNGs."""
+    wt = wt_path(state)
+    if state.ui_checkpoint is None and state.state == State.VERIFYING:
+        begin_cycle(ctx, state, state.commit_message or "", required=True)
+    cp = state.ui_checkpoint
+    if cp is None:
+        return machine.escalate(state, "INVALID_STAGE_OUTPUT", "缺少 UI 验收检查点", [])
+    try:
+        check_cycle_identity(state, cp)
+    except (git_ops.GitError, ValueError) as exc:
+        return machine.escalate(state, "INVALID_STAGE_OUTPUT", str(exc), [])
+
+    if error := ui_capability_error(ctx.repo_cfg):
+        return machine.escalate(state, "UI_CAPABILITY_MISSING", error, [])
+
+    ui_dir = ctx.store.run_dir / str(cp.get("ui_dir") or f"ui/{cp['head_sha']}/{cp['cycle']}")
+    ui_dir.mkdir(parents=True, exist_ok=True)
+
+    if cp.get("phase") == "approved":
+        try:
+            images = _collect_valid_pngs(ui_dir, ctx.store.run_dir)
+        except (OSError, ValueError) as exc:
+            return _route_failure(ctx, state, str(exc))
+        if images:
+            cp["images"] = images
+            return cp
+        cp["phase"] = "verified"
+
+    if cp.get("phase") == "verified":
+        cmd = ctx.repo_cfg.commands.get("ui_evidence")
+        if cmd:
+            log_name = f"ui-{cp['cycle']}.log"
+            with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+                ok, err, log_p = run_cmd(
+                    ctx, wt, "ui_evidence", log_name, state=state, guard_fds=fds,
+                    env_overrides={"FACTORY_UI_OUTPUT_DIR": str(ui_dir.resolve())},
+                )
+            if not ok:
+                return _route_failure(ctx, state, err or f"ui_evidence failed ({log_name})", evidence_paths=[log_p] if log_p else [])
+            out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
+            _sync_output_dir_pngs(wt, out_dir, ui_dir)
+            if dirty := _check_clean_worktree(wt, cp["head_sha"]):
+                return _route_failure(ctx, state, dirty, evidence_paths=[log_p] if log_p else [])
+        cp["phase"] = "captured"
+        ctx.save_state(state)
+
+    if cp.get("phase") == "captured":
+        cp["sequence"] = int(cp.get("sequence", 0)) + 1
+        cp["phase"] = "reviewing"
+        ctx.save_state(state)
+
+    seq = int(cp["sequence"])
+    if ctx.probe:
+        ctx.probe.clear()
+    outcome = ctx.dispatch_agent(
+        state,
+        state.state,
+        _VISUAL,
+        seq,
+        validator=lambda raw, _: StageResult.from_dict(raw),
+        human_decision=state.pending_human_decision,
+        ui_review_ref=str(ui_dir.resolve()),
+    )
+    if isinstance(outcome, RunState):
+        if outcome.ui_checkpoint and not (outcome.active_agent or outcome.pending_dispatch):
+            outcome.ui_checkpoint["phase"] = "captured"
+        return outcome
+
+    parsed, res_path = outcome
+    state.active_agent = None
+    if dirty := _check_clean_worktree(wt, cp["head_sha"]):
+        cp["phase"] = "captured"
+        return _route_failure(ctx, state, dirty, evidence_paths=[str(res_path)])
+
+    norm = parsed.status.strip().lower()
+    if norm == "needs_human":
+        cp["phase"] = "captured"
+        reason = parsed.needs_human_reason or parsed.summary or "视觉验收请求人工确认"
+        return _route_failure(ctx, state, reason, needs_human_reason=reason, evidence_paths=[str(res_path)])
+    if norm not in _PASS_STATUSES:
+        detail = "; ".join(parsed.defects) or parsed.summary or "视觉验收未通过"
+        return _route_failure(ctx, state, detail, evidence_paths=[str(res_path)])
+
+    try:
+        images = _collect_valid_pngs(ui_dir, ctx.store.run_dir)
+    except (OSError, ValueError) as exc:
+        return _route_failure(ctx, state, str(exc), evidence_paths=[str(res_path)])
+    if not images:
+        return _route_failure(
+            ctx,
+            state,
+            f"视觉验收声称 passed，但 {ui_dir} 下未发现任何非空 PNG 截图",
+            evidence_paths=[str(res_path)],
+        )
+
+    cp["images"] = images
+    cp["phase"] = "approved"
+    cp["review_ref"] = str(res_path)
+    state.pending_human_decision = None
+    ctx.save_state(state)
+    return cp

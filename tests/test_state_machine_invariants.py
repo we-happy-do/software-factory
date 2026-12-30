@@ -226,18 +226,18 @@ class TestStateMachineInvariants(unittest.TestCase):
             last_stage_tree_fp="tree0",
         )
 
-        # First implementing with UI succeeds -> VERIFYING(AUDIT_AND_WIKI)
+        # First implementing (even with UI) succeeds -> VERIFYING(COMMIT_AND_VERIFY)
         v1 = on_implementing_done(state, tree_fp="tree1", ui_touched=True)
         self.assertEqual(v1.state, State.VERIFYING)
-        self.assertEqual(v1.verify_substep, VerifySubstep.AUDIT_AND_WIKI)
+        self.assertEqual(v1.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
 
         # Fail twice -> routes back to IMPLEMENTING, increments dev_fix_rounds
         retry1 = on_verifying_step_done(
             v1,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
+            substep=VerifySubstep.COMMIT_AND_VERIFY,
             passed=False,
             repo_cfg=cfg,
-            failure_summary="missing wiki page",
+            failure_summary="verify failed",
         )
         self.assertEqual(retry1.state, State.IMPLEMENTING)
         self.assertEqual(retry1.budgets.dev_fix_rounds, 1)
@@ -253,7 +253,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         v2 = on_implementing_done(retry1, tree_fp="tree2", ui_touched=True)
         retry2 = on_verifying_step_done(
             v2,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
+            substep=VerifySubstep.COMMIT_AND_VERIFY,
             passed=False,
             repo_cfg=cfg,
             failure_summary="test failure",
@@ -265,7 +265,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         v3 = on_implementing_done(retry2, tree_fp="tree3", ui_touched=True)
         exhausted = on_verifying_step_done(
             v3,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
+            substep=VerifySubstep.COMMIT_AND_VERIFY,
             passed=False,
             repo_cfg=cfg,
             failure_summary="still failing",
@@ -275,28 +275,20 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
         self.assertEqual(exhausted.escalation.paused_from_state, State.VERIFYING)
 
-        # Full 4-substep pass with UI evidence enabled -> PR_OPENING
+        # Full pass with UI evidence enabled -> PR_OPENING
         s = on_verifying_step_done(
             v3,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
+            substep=VerifySubstep.COMMIT_AND_VERIFY,
             passed=True,
             repo_cfg=cfg,
             commit_message="wip: bad commit msg",
             fallback_title="add filter preset",
-        )
-        self.assertEqual(s.state, State.VERIFYING)
-        self.assertEqual(s.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
-        self.assertEqual(s.commit_message, "feat(traceboard): add filter preset")
-
-        s = on_verifying_step_done(
-            s,
-            substep=VerifySubstep.COMMIT_AND_VERIFY,
-            passed=True,
-            repo_cfg=cfg,
             head_sha="sha-verified",
             tree_sha="tree-verified",
             ui_evidence_required=True,
         )
+        self.assertEqual(s.state, State.VERIFYING)
+        self.assertEqual(s.commit_message, "feat(traceboard): add filter preset")
         self.assertEqual(s.verify_substep, VerifySubstep.CAPTURE_AND_CHECK_UI)
 
         s = on_verifying_step_done(

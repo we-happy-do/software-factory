@@ -105,10 +105,7 @@ def _worker(root, path, cfg, stages=None):
                 _until(lambda: not (root / f"{rid}.rework.hold").exists(), "rework release")
         if stage == "verifying_visual":
             return ui_fixtures.visual_result(spec.prompt)
-        response = _make_standard_handler(f"{rid}.txt", f"feature v{implementation}")(spec, result, aid)
-        if stage == "verifying_audit" and cfg.ui_evidence:
-            response["ui_scope"] = ui_fixtures.scope()
-        return response
+        return _make_standard_handler(f"{rid}.txt", f"feature v{implementation}")(spec, result, aid)
 
     def check_ci(*args):
         rendezvous()

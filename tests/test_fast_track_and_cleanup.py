@@ -58,6 +58,10 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
             "factory/delivery_plan.py",
             "factory/delivery_review.py",
             "factory/delivery_scope.py",
+            "factory/ui_contract.py",
+            "factory/ui_review.py",
+            "factory/ui_store.py",
+            "factory/engine_ui_flow.py",
             "docs/wiki/delivery-preview.md",
         ):
             self.assertFalse((REPO_ROOT / rel).exists(), f"{rel} should be removed")
@@ -94,14 +98,14 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
         self.assertEqual(impl.history[-1]["event"], "fast_track_implementing")
         self.assertIn(("fast_track_implementing", State.WORKSPACE_READY, State.IMPLEMENTING), _PROGRESS_EDGES)
 
-        # Non-UI tasks go straight to deterministic COMMIT_AND_VERIFY
+        # Both non-UI and UI tasks go straight to deterministic COMMIT_AND_VERIFY
         verifying_direct = on_implementing_done(impl, tree_fp="tree-1", status="completed", ui_touched=False)
         self.assertEqual(verifying_direct.state, State.VERIFYING)
         self.assertEqual(verifying_direct.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
 
-        # UI tasks still enter AUDIT_AND_WIKI until UI protocol is simplified
         verifying_ui = on_implementing_done(impl, tree_fp="tree-1", status="completed", ui_touched=True)
-        self.assertEqual(verifying_ui.verify_substep, VerifySubstep.AUDIT_AND_WIKI)
+        self.assertEqual(verifying_ui.state, State.VERIFYING)
+        self.assertEqual(verifying_ui.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
 
         brief = render_stage_brief(
             stage=State.IMPLEMENTING,

@@ -7,7 +7,6 @@ import json
 import uuid
 from pathlib import Path
 
-from factory import ui_store
 from factory.archive_models import StageArchive
 from factory.context_pack import stage_config_key
 from factory.engine_workspace import _checkout, verify_cleanup_binding
@@ -35,7 +34,12 @@ def _uncertain(state: RunState) -> RunnerError:
 
 
 def _check_inspection(
-    state: RunState, inspected: AgentStatus, aid: str, labels: dict[str, str] | None = None
+    state: RunState,
+    inspected: AgentStatus,
+    aid: str,
+    labels: dict[str, str] | None = None,
+    *,
+    allow_background: bool = False,
 ) -> None:
     raw = inspected.raw
     if labels is not None:
@@ -54,7 +58,7 @@ def _check_inspection(
         or (binding.server_id and any(value != binding.server_id for key, value in raw.items()
                                      if key.replace("_", "").lower() == "serverid"))
         or any(raw[k] != binding.workspace_id for k in ("WorkspaceId", "workspaceId", "workspace_id") if k in raw)
-        or any(raw[k] is not False for k in ("Background", "background") if k in raw)
+        or (not allow_background and any(raw[k] is not False for k in ("Background", "background") if k in raw))
     ):
         raise _uncertain(state)
 
@@ -156,6 +160,10 @@ def _enabled(st: RunState, cfg: RepoConfig) -> bool:
     return cfg.runner.archive_agent_on_done if st.archive_agent_on_done is None else st.archive_agent_on_done
 
 
+def _write_evidence_snapshot(target: Path, raw: dict) -> None:
+    RunStore.write_json_atomic(target, raw)
+
+
 def capture_candidate(store: RunStore, cfg: RepoConfig, st: RunState, runner: AgentRunner,
                       raw: dict, kind: str) -> None:
     """Called before a validator can clear active_agent and persist a UI checkpoint."""
@@ -169,7 +177,12 @@ def capture_candidate(store: RunStore, cfg: RepoConfig, st: RunState, runner: Ag
     token = active.dispatch_token or uuid.uuid4().hex
     ref = _evidence(store, token)
     data = _encode(raw)
-    ui_store.snapshot(store.run_dir, ref, data)
+    target = store.run_dir / ref
+    if target.is_file():
+        if _encode(RunStore.read_json_strict(target)) != data:
+            raise ValueError("已有阶段归档证据与当轮内容冲突")
+    else:
+        _write_evidence_snapshot(target, raw)
     if any(r.token == token for r in st.stage_archives):
         return
     status = str(raw.get("status", "")).lower().strip()
@@ -227,8 +240,9 @@ def decide_archives(st: RunState, previous: State, history_size: int) -> None:
 
 def _evidence_ok(store: RunStore, row: StageArchive) -> bool:
     ref = _evidence(store, row.token)
-    return (row.result_path == str(store.run_dir / ref) and
-            hashlib.sha256(_encode(ui_store.read_json(store.run_dir, ref))).hexdigest() == row.sha256)
+    target = store.run_dir / ref
+    return (row.result_path == str(target) and
+            hashlib.sha256(_encode(RunStore.read_json_strict(target))).hexdigest() == row.sha256)
 
 
 def _observe(store: RunStore, cfg: RepoConfig, st: RunState, runner: PaseoRunner, row: StageArchive) -> Agent:

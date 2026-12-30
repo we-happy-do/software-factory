@@ -1,4 +1,4 @@
-"""UI trigger, collection and publication policy."""
+"""UI trigger and publication policy tests."""
 
 import tempfile
 import unittest
@@ -46,29 +46,20 @@ class TestUIPolicy(unittest.TestCase):
                     (wt / "README.md").unlink()
                 else:
                     _git(wt, "mv", "README.md", "ui/new")
-                    self.cfg.commands["ui_evidence"] = ["legacy"]
                 self.cfg.ui_evidence = UIEvidenceConfig(path_globs=[glob])
                 self.assertEqual(policy.ui_required(wt, "main", self.intake, self.cfg), expected)
 
-    def test_collection_and_publication_are_independent(self):
-        self.cfg.commands["ui_evidence"] = ["capture"]
+    def test_lightweight_capability_only_checks_embed_upload_strategy(self):
+        # Neither protocol_version nor commands.ui_evidence is required anymore (Agent can capture on demand).
         for ui in (None, UIEvidenceConfig(), UIEvidenceConfig(protocol_version=2)):
             self.cfg.ui_evidence = ui
-            self.assertIsNotNone(policy.ui_capability_error(self.cfg))
+            self.assertIsNone(policy.ui_capability_error(self.cfg))
             self.assertFalse(policy.ui_publishable(self.cfg))
 
-        ui = self.cfg.ui_evidence = UIEvidenceConfig(protocol_version=1)
-        self.assertIsNone(policy.ui_capability_error(self.cfg))
-        self.assertFalse(policy.ui_publishable(self.cfg))
-        ui.upload_strategy = "unknown"
-        self.assertIsNone(policy.ui_capability_error(self.cfg))
-        ui.embed_in_pr_body = True
+        ui = self.cfg.ui_evidence = UIEvidenceConfig(embed_in_pr_body=True, upload_strategy="unknown")
         self.assertIsNotNone(policy.ui_capability_error(self.cfg))
         self.assertFalse(policy.ui_publishable(self.cfg))
+
         ui.upload_strategy = "gist_git"
+        self.assertIsNone(policy.ui_capability_error(self.cfg))
         self.assertTrue(policy.ui_publishable(self.cfg))
-        for argv in (None, [], [" "], ["capture", ""], ["capture", "a\x00b"], "capture", [1]):
-            with self.subTest(argv=argv):
-                self.cfg.commands["ui_evidence"] = argv
-                self.assertIsNotNone(policy.ui_capability_error(self.cfg))
-                self.assertFalse(policy.ui_publishable(self.cfg))

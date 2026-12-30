@@ -570,10 +570,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
                         "status": "passed",
                         "commit_message": "feat(ui): add toolbar filter presets",
                         "summary": "Audit and wiki checks passed",
-                        "ui_scope": ui_fixtures.scope(),
                     }
                 if stage == "verifying_visual":
-                    self.assertIn("review-input.json", spec.prompt)
+                    self.assertIn("UI 截图目录：", spec.prompt)
                     return ui_fixtures.visual_result(spec.prompt)
                 if stage == "reviewing":
                     review_calls += 1
@@ -903,7 +902,6 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             state.state = State.VERIFYING
             state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
-            state.ui_scope = ui_fixtures.scope()
             state.worktree_path = str(target_repo)
             state.branch = "factory/idem-branch"
             state.created_worktree_by_factory = False
@@ -943,7 +941,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(scm.gist_uploads[0][0], "persisted-gist-77")
             self.assertIn("<img ", scm.prs[77].body)
             self.assertTrue(scm.prs[77].body.startswith("Old body"))
-            self.assertEqual(len(scm.gist_uploads[0][1]), 6)
+            self.assertEqual(len(scm.gist_uploads[0][1]), 1)
 
     def test_timeout_runner_error_and_abort_cleanup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-ctrl-") as td:

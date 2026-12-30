@@ -376,3 +376,129 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(outcome.active_agent.agent_id, aid)
                 self.assertIsNone(outcome.paseo_workspace)
                 self.assertEqual(len(harness.read_run_events(rid)), 1)
+
+    def test_settled_idle_or_completed_agent_with_background_and_valid_result_succeeds(self):
+        from factory.engine_dispatch import _reconcile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            result_file = root / "implementing-r1.json"
+            result_file.write_text(json.dumps({"status": "completed", "summary": "done"}), encoding="utf-8")
+
+            runner = PaseoRunner(launch_lock_dir=root, sleep_fn=lambda _: None)
+            dispatch_id = "tok-bg-settled-1"
+            aid = "agent-bg-0001"
+            labels = {
+                "factory_run": "rid-bg",
+                "factory_stage": "implementing",
+                "factory_round": "1",
+                "factory_dispatch": dispatch_id,
+            }
+            binding = PaseoWorkspace(
+                "rid-bg",
+                runner.target_key(),
+                tmp,
+                str(wt),
+                "Task",
+                "bound",
+                "proj-1",
+                "ws-1",
+                "ws-1",
+                agent_ids=[aid],
+                dispatch_tokens={aid: dispatch_id},
+            )
+            active = ActiveAgentRef(
+                aid,
+                State.IMPLEMENTING,
+                None,
+                1,
+                "codex",
+                str(result_file),
+                "2026-12-30T00:00:00Z",
+                dispatch_token=dispatch_id,
+            )
+            state = RunState(
+                "rid-bg",
+                "repo",
+                State.IMPLEMENTING,
+                worktree_path=str(wt),
+                branch="factory/rid-bg",
+                active_agent=active,
+                paseo_workspace=binding,
+            )
+
+            for status in ("idle", "completed"):
+                with self.subTest(status=status):
+                    agent_row = Agent(
+                        aid,
+                        "ws-1",
+                        str(wt),
+                        status,
+                        dict(labels),
+                        background_work=None,
+                        waiting_on=0,
+                        archived_at=None,
+                        background=True,
+                    )
+                    inspected = AgentStatus(
+                        aid,
+                        status,
+                        raw={
+                            "Id": aid,
+                            "WorkspaceId": "ws-1",
+                            "Cwd": str(wt),
+                            "Status": status,
+                            "Labels": dict(labels),
+                            "Background": True,
+                            "WaitingOn": 0,
+                            "PendingPermissions": [],
+                            "Archived": False,
+                            "ArchivedAt": None,
+                        },
+                    )
+                    with (
+                        patch.object(runner, "list_agents", return_value=[agent_row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                    ):
+                        ref, obs = _reconcile(state, runner, settled=True)
+                    self.assertEqual(ref.agent_id, aid)
+                    self.assertEqual(obs.status, status)
+
+            # Still reject when pending_permissions is non-empty, result missing, or not settled.
+            agent_bg = Agent(
+                aid, "ws-1", str(wt), "idle", dict(labels),
+                background_work=None, waiting_on=0, archived_at=None, background=True,
+            )
+            inspected_pending = AgentStatus(
+                aid, "idle",
+                raw={
+                    "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt), "Status": "idle",
+                    "Labels": dict(labels), "Background": True,
+                    "WaitingOn": 0, "PendingPermissions": ["perm-1"], "Archived": False, "ArchivedAt": None,
+                },
+            )
+            with (
+                patch.object(runner, "list_agents", return_value=[agent_bg]),
+                patch.object(runner, "inspect", return_value=inspected_pending),
+                self.assertRaises(RunnerError) as ctx_perm,
+            ):
+                _reconcile(state, runner, settled=True)
+            self.assertEqual(ctx_perm.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+
+            with (
+                patch.object(runner, "list_agents", return_value=[agent_bg]),
+                patch.object(runner, "inspect", return_value=inspected_pending),
+                self.assertRaises(RunnerError) as ctx_unsettled,
+            ):
+                _reconcile(state, runner, settled=False)
+            self.assertEqual(ctx_unsettled.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+
+            result_file.unlink()
+            with (
+                patch.object(runner, "list_agents", return_value=[agent_bg]),
+                self.assertRaises(RunnerError) as ctx_missing,
+            ):
+                _reconcile(state, runner, settled=True)
+            self.assertEqual(ctx_missing.exception.code, "PASEO_DISPATCH_UNCERTAIN")

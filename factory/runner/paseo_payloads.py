@@ -197,7 +197,9 @@ def agent(row: Row, home: str) -> Agent:
     )
 
 
-def check_inspect_fields(agent: Agent, raw: dict[str, Any], *, stopping: bool = False) -> None:
+def check_inspect_fields(
+    agent: Agent, raw: dict[str, Any], *, stopping: bool = False, allow_background: bool = False
+) -> None:
     # An individual stage may already be archived before its workspace.
     closed = bool(agent.archived_at)
     expected = {
@@ -206,7 +208,7 @@ def check_inspect_fields(agent: Agent, raw: dict[str, Any], *, stopping: bool = 
         "workspaceId": agent.workspace_id,
         "cwd": agent.cwd,
         "status": agent.status,
-        "background": False,
+        "background": agent.background if allow_background else False,
         "pendingPermissions": [],
         "archived": closed,
         "archivedAt": agent.archived_at,
@@ -227,8 +229,10 @@ def check_inspect_fields(agent: Agent, raw: dict[str, Any], *, stopping: bool = 
             raise ValueError("Conflicting inspection evidence")
 
 
-def check_activity(agent: Agent, raw: dict[str, Any], *, archived: bool, attention: bool) -> None:
-    check_inspect_fields(agent, raw)
+def check_activity(
+    agent: Agent, raw: dict[str, Any], *, archived: bool, attention: bool, allow_background: bool = False
+) -> None:
+    check_inspect_fields(agent, raw, allow_background=allow_background)
     closed = bool(agent.archived_at)
     if archived and (
         not closed or agent.status != "closed" or not {"Archived", "ArchivedAt", "PendingPermissions"} <= raw.keys()
@@ -246,7 +250,10 @@ def check_activity(agent: Agent, raw: dict[str, Any], *, archived: bool, attenti
     # Paseo 0.23 omits zero background work and, once archived, the waiting count.
     if (
         not {"PendingPermissions", "Archived", "ArchivedAt"} <= raw.keys()
-        or agent.status != ("closed" if closed else "idle")
+        or (
+            agent.status != ("closed" if closed else "idle")
+            and not (allow_background and not closed and agent.status == "completed")
+        )
         or agent.waiting_on != (None if closed else 0)
     ):
         raise ValueError("Incomplete activity evidence")

@@ -192,7 +192,7 @@ def on_implementing_done(state: RunState, *, tree_fp: str, status: str = "comple
     if state.budgets.dev_fix_rounds > 0 and state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
         return escalate(state, "NO_PROGRESS", "IMPLEMENTING retry made no tree changes", paths)
     nxt = _transition(state, State.VERIFYING, "implementing_done")
-    nxt.verify_substep = VerifySubstep.AUDIT_AND_WIKI if ui_touched else VerifySubstep.COMMIT_AND_VERIFY
+    nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY
     nxt.last_stage_tree_fp, nxt.last_error_summary, nxt.pending_human_decision = tree_fp, None, None
     return nxt
 

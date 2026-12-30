@@ -481,7 +481,6 @@ class TestAuditRegressions(unittest.TestCase):
                     pending_human_decision="Approve slightly taller header",
                     last_verified_head_sha=git_ops.current_head_sha(repo),
                     last_verified_tree_sha=git_ops.current_head_tree(repo),
-                    ui_scope=ui_fixtures.scope(),
                 )
             )
             cfg = _make_repo_cfg(
