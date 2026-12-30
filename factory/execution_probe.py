@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory import ui_store
 from factory.context_pack import stage_config_key
 from factory.execution import Observation, describe_execution
 from factory.models import AgentStatus, RunState
@@ -54,8 +53,7 @@ def _scope(st: RunState) -> dict[str, Any]:
         run=st.run_id, repo=st.repo_name, state=st.state, history=len(st.history),
         step=st.verify_substep, origin=st.reverify_origin, head=st.head_sha, pr=st.pr_number,
         wait=st.phase_wait.kind if st.phase_wait else None,
-        ui={k: cp.get(k) for k in ("run_id", "stage", "origin", "cycle", "attempt", "phase",
-                                   "sequence", "scope_sequence", "closed", "head_sha")},
+        ui={k: cp.get(k) for k in ("run_id", "stage", "origin", "cycle", "phase", "sequence", "closed", "head_sha")},
         reference=hashlib.sha256(json.dumps([refs, st.origin_agent_id], sort_keys=True).encode()).hexdigest(),
     )
 
@@ -126,7 +124,10 @@ def read_observation(store: RunStore, st: RunState, *, dir_fd: int | None = None
                      data: dict | None = None) -> Observation:
     try:
         if dir_fd is None:
-            data = ui_store.read_json(store.run_dir, "execution.json")
+            exec_path = store.run_dir / "execution.json"
+            if exec_path.is_symlink():
+                return Observation()
+            data = RunStore.read_json_strict(exec_path)
         if not data:
             return Observation()
         if data["scope"] != _scope(st):

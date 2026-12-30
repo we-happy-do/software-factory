@@ -13,7 +13,7 @@
 ## 集成与适配
 
 - [Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)：会话总览与项目视图、文本定位、Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
-- [业务仓定向 UI 视觉验收与交付](./ui-evidence.md)：协议 v1 的触发条件、旧命令迁移、场景与视口选择、逐图审查、定向补拍、离线验收、恢复和批准清单发布
+- [轻量化按需 UI 视觉验收与交付](./ui-evidence.md)：触发条件、按需命令或 Agent 拍图、内核轻校验、视觉判定与 gist_git PR 嵌图
 
 ## 工程与门禁
 

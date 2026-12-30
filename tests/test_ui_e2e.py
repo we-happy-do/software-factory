@@ -1,18 +1,23 @@
-"""Offline acceptance across Git verification, visual review, upload and PR edits."""
+"""Lightweight UI evidence & visual review E2E tests (offline)."""
 
-import hashlib
-import json
+from __future__ import annotations
+
 import os
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest import mock
 
+from factory.context_pack import render_stage_brief
 from factory.engine import FactoryEngine
+from factory.engine_helpers import StageContext
+from factory.engine_ui import begin_cycle, check_ui
 from factory.git_ops import current_head_sha
-from factory.models import CIStatus
-from factory.scm.base import SCMError
-from factory.states import State
+from factory.machine import apply_resume
+from factory.models import RunState, UIEvidenceConfig
+from factory.states import State, VerifySubstep
 from tests import ui_fixtures
 from tests.test_engine_e2e import (
     StubRunner,
@@ -24,142 +29,274 @@ from tests.test_engine_e2e import (
 )
 
 
-class RecordingSCM(StubSCM):
-    def __init__(self, origin):
-        super().__init__(origin)
-        self.batches = []
-        self.bodies = []
-        self.fail_edit = False
-
-    def upload_evidence(self, png_paths, **kwargs):
-        gid, assets = super().upload_evidence(png_paths, **kwargs)
-        self.batches.append([(hashlib.sha256(p.read_bytes()).hexdigest(), a.raw_url)
-                             for p, a in zip(png_paths, assets, strict=True)])
-        return gid, assets[::-1]
-
-    def create_or_update_pr(self, *args, **kwargs):
-        if self.fail_edit and kwargs.get("expected_pr"):
-            raise SCMError("edit failed", code="PR_UPDATE_FAILED")
-        pr = super().create_or_update_pr(*args, **kwargs)
-        self.bodies.append(pr.body)
-        return pr
+def _extract_ui_dir(prompt: str) -> Path:
+    match = re.search(r"UI 截图目录：`([^`]+)`", prompt)
+    if not match:
+        raise AssertionError(f"Missing UI screenshot directory in prompt:\n{prompt}")
+    return Path(match.group(1))
 
 
-class TestUIEvidence(unittest.TestCase):
-    def exercise(self, mode, *, cart=False, reverify=False):
-        tmp = tempfile.TemporaryDirectory()
+class TestLightweightUIE2E(unittest.TestCase):
+    def _setup_env(self, *, with_command: bool = True, embed: bool = True):
+        tmp = tempfile.TemporaryDirectory(prefix="sf-ui-lite-")
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        origin, repo, csr = _create_temp_git_env(root)
-        self.scm = RecordingSCM(origin)
-        self.scm.fail_edit = mode == "edit"
-        if reverify:
-            self.scm.ci_queue = [lambda sha: CIStatus(
-                head_sha=sha, state="FAILURE", total_checks=1,
-                failed_checks=[{"name": "unit", "status": "FAILURE", "log_tail": "fix"}])]
-        cfg = _make_repo_cfg(repo, csr, ui=mode != "none")
-        if cfg.ui_evidence:
-            cfg.ui_evidence.supports_retake = True
-            cfg.ui_evidence.embed_in_pr_body = mode != "private"
-            cfg.commands["ui_evidence"][-1] = mode
-            if mode == "legacy":
-                cfg.ui_evidence.protocol_version = None
-        store, intake, _ = _seed_frozen_run(repo, ui_touched=mode != "skip")
-        self.root = store.run_dir
-        titles = {"empty": "购物车为空"} if cart else {
-            "fold": "折叠与计数", "expand": "展开停用列表", "delete": "删除确认"}
-        intake.acceptance_criteria = ["、".join(titles.values()) + ("" if cart else "显示名称 ADA 和不可恢复提示")]
-        store.save_intake(intake)
+        queue_patch = mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(Path(tmp.name) / "queue")})
+        queue_patch.start()
+        self.addCleanup(queue_patch.stop)
+        origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp.name))
+        store, _, _ = _seed_frozen_run(target_repo, run_id="20261231-ui-lite", ui_touched=True)
+        cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+        cfg.ui_evidence = UIEvidenceConfig(
+            path_globs=["ui/**"],
+            embed_in_pr_body=embed,
+            upload_strategy="gist_git",
+        )
+        if with_command:
+            cfg.commands["ui_evidence"] = [sys.executable, ui_fixtures.__file__, "ok"]
+        return origin_bare, target_repo, store, cfg
 
-        def handle(spec, path, agent):
-            wt = Path(spec.cwd)
+    def test_ui_task_skips_audit_runs_command_visual_and_embeds_gist_in_pr(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_command=True, embed=True)
+        stages: list[str] = []
+
+        def handler(spec, _res_path, _agent_id):
             stage = spec.labels["factory_stage"]
-            if stage == "planning":
-                return dict(status="completed", commit_message="feat(ui): update view")
-            if stage in ("implementing", "ci_fixing"):
-                (wt / "README.md").write_text(stage)
-                return dict(status="completed", modified_working_tree=True)
-            if stage == "verifying_audit":
-                items = [dict(id=k, source="ac:1", expected=v, exclusive_group="mode") for k, v in titles.items()]
-                return dict(status="passed", commit_message="feat(ui): update view",
-                            ui_scope=dict(items=items, non_visual=[]))
+            stages.append(stage)
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "panel.tsx").write_text("export const Panel = () => 'ok';\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": "impl ui"}
             if stage == "verifying_visual":
-                answer = ui_fixtures.visual_result(spec.prompt)
-                if mode == "omit" and self.scm.batches:
-                    answer["images"].pop()
-                return answer
-            self.assertEqual(stage, "reviewing")
-            directory = path.parent / agent
-            _, final = _write_csr_artifacts(directory, head_sha=current_head_sha(wt), merge_allowed=True)
-            return dict(status="completed", csr_run_dir=str(directory), final_json_path=str(final))
+                ui_dir = _extract_ui_dir(spec.prompt)
+                pngs = sorted(ui_dir.glob("*.png"))
+                self.assertGreaterEqual(len(pngs), 1)
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "looks good"}
+            if stage == "reviewing":
+                csr_dir = store.run_dir / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                return {
+                    "status": "completed",
+                    "csr_run_dir": str(csr_dir),
+                    "final_json_path": str(final_p),
+                    "publish_json_path": None,
+                    "summary": "approved",
+                }
+            raise AssertionError(f"Unexpected stage: {stage}")
 
-        runner = StubRunner(handle)
-        with patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(root / "queue")}):
-            state = FactoryEngine(store, cfg, runner, self.scm, sleep_fn=lambda _: None).run_until_pause()
-        self.calls = sorted(self.root.glob("ui/*/*/a*/out/called"))
-        self.reviews = runner.launch_count_for_stage("verifying_visual")
-        self.approved = sorted((json.loads(p.read_bytes()) for p in self.root.glob("ui/*/*/approved.json")),
-                               key=lambda doc: doc["cycle"])
-        return state
+        scm = StubSCM(origin_bare)
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        final = engine.run_until_pause()
 
-    def check_delivery(self, scenes, views):
-        self.assertEqual(len(self.approved), len(self.scm.batches))
-        for n, (approved, batch) in enumerate(zip(self.approved, self.scm.batches, strict=True)):
-            self.assertEqual([s["title"] for s in approved["batch"]["plan"]["scenes"]], scenes)
-            self.assertEqual([(f["scene_id"], f["viewport_id"]) for f in approved["files"]],
-                             [(key, view) for key in (["empty"] if len(scenes) == 1 else ["fold", "expand", "delete"])
-                              for view in views])
-            self.assertEqual([sha for sha, _ in batch], [f["sha256"] for f in approved["files"]])
-            others = {hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                      self.root.glob(f"ui/{approved['head_sha']}/*/a0/out/other-*.png")}
-            self.assertEqual(len(others), 40)
-            self.assertTrue(others.isdisjoint(sha for sha, _ in batch))
-            if n < len(self.scm.bodies):
-                body = self.scm.bodies[n]
-                self.assertEqual(body.count("<img "), len(batch))
-                indices = [body.index(url) for _, url in batch]
-                self.assertEqual(indices, sorted(indices))
+        self.assertEqual(final.state, State.MERGED)
+        self.assertEqual(stages, ["implementing", "verifying_visual", "reviewing"])
+        self.assertIsNotNone(final.ui_evidence_gist_id)
+        pr = scm.prs[final.pr_number]
+        self.assertIn("<!-- factory-ui:start -->", pr.body)
+        self.assertIn("gist.githubusercontent.com", pr.body)
 
-    def test_three_states_two_views(self):
-        state = self.exercise("dialog", reverify=True)
-        self.assertEqual(state.state, State.MERGED, state.escalation)
-        self.assertEqual((len(self.calls), self.reviews, len(self.scm.bodies)), (4, 4, 2))
-        self.assertEqual(len({a["head_sha"] for a in self.approved}), 2)
-        self.check_delivery(["折叠与计数", "展开停用列表", "删除确认"], ["desk", "wide"])
-        for doc in self.approved:
-            self.assertEqual([f["attempt"] for f in doc["files"]], [0, 0, 0, 0, 1, 1])
-            self.assertIn("ADA", doc["review"]["images"][-1]["facts"])
-            self.assertIn("CANNOT UNDO", doc["review"]["images"][-1]["facts"])
+    def test_agent_captures_on_demand_without_ui_command(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=True)
+        stages: list[str] = []
 
-    def test_other_repository(self):
-        self.assertEqual(self.exercise("cart", cart=True).state, State.MERGED)
-        self.assertEqual((len(self.approved), len(self.scm.batches), len(self.scm.bodies)), (1, 1, 1))
-        self.check_delivery(["购物车为空"], ["phone"])
+        def handler(spec, _res_path, _agent_id):
+            stage = spec.labels["factory_stage"]
+            stages.append(stage)
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "view.tsx").write_text("export const View = () => 'hi';\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
+            if stage == "verifying_visual":
+                ui_dir = _extract_ui_dir(spec.prompt)
+                ui_dir.mkdir(parents=True, exist_ok=True)
+                (ui_dir / "agent-shot.png").write_bytes(ui_fixtures.png(7))
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "agent shot ok"}
+            if stage == "reviewing":
+                csr_dir = store.run_dir / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                return {
+                    "status": "completed",
+                    "csr_run_dir": str(csr_dir),
+                    "final_json_path": str(final_p),
+                    "publish_json_path": None,
+                    "summary": "approved",
+                }
+            raise AssertionError(f"Unexpected stage: {stage}")
 
-    def test_wrong_bytes_remain_after_retake(self):
-        state = self.exercise("impostor")
-        self.assertEqual(state.escalation.code, "UI_EVIDENCE_INCOMPLETE", state.escalation)
-        self.assertEqual((len(self.calls), self.reviews, self.scm.batches), (2, 2, []))
-        self.assertIn("expand", state.escalation.reason)
+        scm = StubSCM(origin_bare)
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        final = engine.run_until_pause()
 
-    def test_reverify_must_review_current_head(self):
-        for mode in ("omit", "stale", "edit"):
-            with self.subTest(mode=mode):
-                state = self.exercise(mode, reverify=True)
-                self.assertEqual(state.state, State.ESCALATED)
-                self.assertEqual((len(self.calls), len(self.scm.bodies)), (2, 1))
-                self.assertEqual(len(self.scm.batches), 2 if mode == "edit" else 1)
-                self.assertEqual(self.scm.merged_calls, [])
-                self.check_delivery(["折叠与计数", "展开停用列表", "删除确认"], ["desk", "wide"])
+        self.assertEqual(final.state, State.MERGED)
+        self.assertEqual(stages, ["implementing", "verifying_visual", "reviewing"])
+        self.assertIn("agent-shot.png", scm.prs[final.pr_number].body)
 
-    def test_trigger_and_publication(self):
-        for mode in ("private", "none", "legacy", "skip"):
-            with self.subTest(mode=mode):
-                state = self.exercise(mode)
-                if mode in ("none", "legacy"):
-                    self.assertEqual(state.escalation.code, "UI_CAPABILITY_MISSING")
-                else:
-                    self.assertEqual(state.state, State.MERGED)
-                expected = int(mode == "private")
-                self.assertEqual((len(self.calls), self.reviews, len(self.approved)), (expected,)*3)
-                self.assertFalse(self.scm.batches)
+    def test_visual_failed_reworks_via_dev_fix_rounds_and_needs_human_pauses(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        visual_calls = 0
+        impl_calls = 0
+
+        def handler(spec, _res_path, _agent_id):
+            nonlocal visual_calls, impl_calls
+            stage = spec.labels["factory_stage"]
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                impl_calls += 1
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "card.tsx").write_text(f"export const V = {impl_calls};\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": f"impl {impl_calls}"}
+            if stage == "verifying_visual":
+                visual_calls += 1
+                ui_dir = _extract_ui_dir(spec.prompt)
+                ui_dir.mkdir(parents=True, exist_ok=True)
+                (ui_dir / f"shot-{visual_calls}.png").write_bytes(ui_fixtures.png(visual_calls))
+                if visual_calls == 1:
+                    return {"status": "failed", "defects": ["button overlaps label"], "needs_human_reason": None, "summary": "defect"}
+                if visual_calls == 2:
+                    return {"status": "needs_human", "defects": [], "needs_human_reason": "confirm copy tone", "summary": "ask human"}
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "fixed and approved"}
+            if stage == "reviewing":
+                csr_dir = store.run_dir / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                return {
+                    "status": "completed",
+                    "csr_run_dir": str(csr_dir),
+                    "final_json_path": str(final_p),
+                    "publish_json_path": None,
+                    "summary": "approved",
+                }
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        paused = engine.run_until_pause()
+        self.assertEqual(paused.state, State.WAITING_HUMAN)
+        self.assertEqual(paused.budgets.dev_fix_rounds, 1)
+        self.assertEqual(impl_calls, 2)
+        self.assertEqual(visual_calls, 2)
+
+        resumed = apply_resume(paused, cfg, decision_note="copy tone approved")
+        store.save_state(resumed)
+        final = engine.run_until_pause()
+        self.assertEqual(final.state, State.MERGED)
+        self.assertEqual(visual_calls, 3)
+
+    def test_kernel_rejects_passed_without_nonempty_png_or_dirty_worktree(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        cfg.budgets.max_dev_fix_rounds = 0
+
+        def handler(spec, _res_path, _agent_id):
+            stage = spec.labels["factory_stage"]
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "empty.tsx").write_text("export const E = 1;\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
+            if stage == "verifying_visual":
+                # Claim passed without writing any PNG -> kernel must reject
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "no png"}
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        out = engine.run_until_pause()
+        self.assertEqual(out.state, State.ESCALATED)
+        self.assertIn("PNG", out.escalation.reason)
+
+    def test_legacy_state_json_with_ui_scope_deserializes_cleanly(self) -> None:
+        raw = {
+            "run_id": "legacy-1",
+            "repo_name": "demo",
+            "state": "IMPLEMENTING",
+            "ui_scope": {"items": [{"id": "a", "source": "ac:1", "expected": "x", "exclusive_group": None}], "non_visual": []},
+            "ui_scope_baseline": {"items": [], "non_visual": []},
+        }
+        restored = RunState.from_dict(raw)
+        self.assertEqual(restored.run_id, "legacy-1")
+        self.assertIsNotNone(restored.ui_scope)
+
+    def test_visual_brief_raises_when_fixed_section_exceeds_budget(self) -> None:
+        _, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        intake = store.load_intake()
+        state = store.load_state()
+        cfg.budgets.brief_max_bytes = 200
+        with self.assertRaises(ValueError):
+            render_stage_brief(
+                stage=State.VERIFYING,
+                substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+                intake=intake,
+                state=state,
+                repo_cfg=cfg,
+                result_path=str(store.results_dir / "verifying_visual-r1.json"),
+                ui_review_ref=str(store.run_dir / "ui" / "abc" / "1"),
+            )
+
+    def test_approved_ui_recovery_rechecks_when_images_changed_or_missing(self) -> None:
+        origin_bare, target_repo, store, cfg = self._setup_env(with_command=False, embed=True)
+        intake = store.load_intake()
+        state = store.load_state()
+        state.state = State.VERIFYING
+        state.worktree_path = str(target_repo)
+        dispatched: list[int] = []
+
+        def fake_dispatch(st, _stage, _substep, seq, **_kw):
+            dispatched.append(seq)
+            res = store.results_dir / f"verifying_visual-r{seq}.json"
+            return (
+                type("Res", (), {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"})(),
+                res,
+            )
+
+        ctx = StageContext(
+            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+            sync_skills_script=None, dispatch_agent=fake_dispatch, save_state=store.save_state,
+        )
+        begin_cycle(ctx, state, "feat(demo): ui", required=True)
+        cp = state.ui_checkpoint
+        ui_dir = store.run_dir / cp["ui_dir"]
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        (ui_dir / "a.png").write_bytes(ui_fixtures.png(1))
+        cp["images"] = [f"{cp['ui_dir']}/a.png"]
+        cp["phase"] = "approved"
+        cp["delivery"] = {"head_sha": cp["head_sha"], "names": ["a.png"], "assets": []}
+
+        # Extra unreviewed PNG added during recovery -> must clear delivery cache and re-dispatch visual review.
+        (ui_dir / "b.png").write_bytes(ui_fixtures.png(2))
+        out = check_ui(ctx, state)
+        self.assertIsInstance(out, dict)
+        self.assertEqual(dispatched, [1])
+        self.assertNotIn("delivery", out)
+        self.assertEqual(out["images"], [f"{cp['ui_dir']}/a.png", f"{cp['ui_dir']}/b.png"])
+
+        # Empty directory during recovery -> must reset to verified and re-run capture command.
+        for p in ui_dir.glob("*.png"):
+            p.unlink()
+        cfg.commands["ui_evidence"] = [sys.executable, ui_fixtures.__file__, "ok"]
+        out2 = check_ui(ctx, state)
+        self.assertIsInstance(out2, dict)
+        self.assertEqual(dispatched, [1, 2])
+        self.assertEqual(out2["images"], [f"{cp['ui_dir']}/shot-0.png"])
+
+    def test_ui_command_failure_reports_dirty_worktree_alongside_command_error(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_command=True, embed=False)
+        cfg.budgets.max_dev_fix_rounds = 0
+        cfg.commands["ui_evidence"] = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; Path('dirty-ui.tmp').write_text('oops'); sys.stderr.write('boom\\n'); sys.exit(1)",
+        ]
+
+        def handler(spec, _res_path, _agent_id):
+            stage = spec.labels["factory_stage"]
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "dirty.tsx").write_text("export const D = 1;\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        out = engine.run_until_pause()
+        self.assertEqual(out.state, State.ESCALATED)
+        self.assertIn("工作区被污染", out.escalation.reason)
+        self.assertIn("ui_evidence", out.escalation.reason)

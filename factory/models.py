@@ -369,12 +369,9 @@ class RunState(SerializableModel):
         step = (self.verify_substep or VerifySubstep.AUDIT_AND_WIKI) if stage == State.VERIFYING else None
         if stage == State.REVERIFYING or step == VerifySubstep.CAPTURE_AND_CHECK_UI:
             cp = self.ui_checkpoint or {}
-            if cp.get("stage") != stage.value or cp.get("closed"):
+            if cp.get("stage") != stage.value or cp.get("closed") or cp.get("phase") != "reviewing":
                 return False
-            step = {"reviewing": VerifySubstep.CAPTURE_AND_CHECK_UI,
-                    "scope_audit": VerifySubstep.AUDIT_AND_WIKI}.get(cp.get("phase"))
-            if not step:
-                return False
+            step = VerifySubstep.CAPTURE_AND_CHECK_UI
         if step in {VerifySubstep.COMMIT_AND_VERIFY, VerifySubstep.GATES}:
             return False
         if active:

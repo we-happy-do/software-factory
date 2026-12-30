@@ -33,6 +33,54 @@ class InspectionTests(unittest.TestCase):
         with self.assertRaises(RunnerError):
             _check_inspection(st, AgentStatus("id", "running", raw=raw), "id")
 
+    def test_members_allows_background_only_with_archive_evidence(self):
+        from factory.archive_models import StageArchive
+        from factory.models import AgentStatus, PaseoWorkspace, RunState
+        from factory.runner.paseo import PaseoRunner
+        from factory.runner.paseo_payloads import Agent
+        from factory.stage_archive import _members
+
+        labels = {
+            "factory_run": "r",
+            "factory_stage": "implementing",
+            "factory_round": "1",
+            "factory_dispatch": "tok-1",
+        }
+        binding = PaseoWorkspace(
+            "r", "target", "/", "/tmp", "title",
+            workspace_id="ws-1", agent_ids=["a1"], dispatch_tokens={"a1": "tok-1"},
+        )
+        agent = Agent("a1", "ws-1", "/tmp", "idle", labels, background_work=None, waiting_on=0, background=True)
+        inspected = AgentStatus(
+            "a1", "idle",
+            raw={
+                "Id": "a1", "WorkspaceId": "ws-1", "Cwd": "/tmp", "Status": "idle",
+                "Labels": labels, "Background": True, "WaitingOn": 0,
+                "PendingPermissions": [], "Archived": False, "ArchivedAt": None,
+            },
+        )
+        runner = PaseoRunner()
+        st_no_evidence = RunState("r", "repo", State.VERIFYING, worktree_path="/tmp", paseo_workspace=binding)
+        with (
+            patch.object(runner, "list_agents", return_value=[agent]),
+            patch.object(runner, "inspect", return_value=inspected),
+            self.assertRaises(ValueError),
+        ):
+            _members(st_no_evidence, runner, strict=True)
+
+        st_with_evidence = RunState(
+            "r", "repo", State.VERIFYING, worktree_path="/tmp", paseo_workspace=binding,
+            stage_archives=[
+                StageArchive("a1", State.IMPLEMENTING, None, 1, "ws-1", "tok-1", "/tmp/ev.json", "h", "completed", "implementing")
+            ],
+        )
+        with (
+            patch.object(runner, "list_agents", return_value=[agent]),
+            patch.object(runner, "inspect", return_value=inspected),
+        ):
+            members = _members(st_with_evidence, runner, strict=True)
+        self.assertEqual([m.id for m in members], ["a1"])
+
 
 class ArchiveTests(unittest.TestCase):
     setUp = cleanup.CleanupTests.setUp
@@ -368,7 +416,7 @@ class CleanupRevisionTests(unittest.TestCase):
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         with (
             patch.dict(os.environ, self.h.make_env(), clear=True),
-            patch("factory.stage_archive.ui_store.snapshot", side_effect=OSError("private-error")),
+            patch("factory.stage_archive._write_evidence_snapshot", side_effect=OSError("private-error")),
         ):
             FactoryEngine(self.store, cfg, *_build_runtime_adapters(cfg)).run_until_pause()
         st = self.store.load_state()

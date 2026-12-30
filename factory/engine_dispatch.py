@@ -9,10 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory import ui_store
-from factory.context_pack import is_scope_audit, render_stage_brief, stage_config_key
+from factory.context_pack import render_stage_brief, stage_config_key
 from factory.csr_bridge import CSRVerificationError
-from factory.engine_helpers import dispatch_round, write_scope_input
+from factory.engine_helpers import dispatch_round
 from factory.engine_workspace import (
     check_resume_checkout,
     ensure_workspace,
@@ -67,6 +66,19 @@ def _inspect(runner: AgentRunner, aid: str) -> AgentStatus:
     return replace(inspected, observed_at=datetime.now(timezone.utc).isoformat())
 
 
+def _has_valid_result_json(result_path: str) -> bool:
+    if not result_path:
+        return False
+    path = Path(result_path)
+    if not path.is_file():
+        return False
+    try:
+        RunStore.read_json_strict(path)
+        return True
+    except (OSError, ValueError, StoreCorruptionError):
+        return False
+
+
 def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, stopping: bool = False) -> tuple[ActiveAgentRef, AgentStatus]:
     active, pending, binding = state.active_agent, state.pending_dispatch, state.paseo_workspace
     if not binding or not binding.workspace_id or bool(active) == bool(pending):
@@ -99,13 +111,19 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
             raise _uncertain(state)
         agent = matches[0]
         labels = _labels(state.run_id, active.state, active.substep, active.round_num)
+        allow_background = (
+            not stopping
+            and agent.status.lower() in {"idle", "completed"}
+            and _has_valid_result_json(active.result_path)
+        )
         if (state.protects(agent.id) or (stopping and not agent.aliases_consistent)
-                or agent.workspace_id != binding.workspace_id or agent.cwd != binding.path or agent.background
+                or agent.workspace_id != binding.workspace_id or agent.cwd != binding.path
+                or (agent.background and not allow_background)
                 or agent.status.lower() not in _RUNNING_AGENT_STATUSES | _SETTLED
                 or not agent.labels.get("factory_dispatch") or not labels.items() <= agent.labels.items()):
             raise _uncertain(state)
         inspected = _inspect(runner, agent.id)
-        _check_inspection(state, inspected, agent.id, agent.labels)
+        _check_inspection(state, inspected, agent.id, agent.labels, allow_background=allow_background)
         if stopping:
             try:
                 if inspected.status.lower() != agent.status.lower():
@@ -113,11 +131,11 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
                 check_inspect_fields(agent, inspected.raw, stopping=True)
             except ValueError:
                 raise _uncertain(state) from None
-        if settled:
+        if settled or (agent.background and allow_background):
             if agent.status.lower() not in _SETTLED or inspected.status.lower() != agent.status.lower():
                 raise _uncertain(state)
             try:
-                check_activity(agent, inspected.raw, archived=False, attention=False)
+                check_activity(agent, inspected.raw, archived=False, attention=False, allow_background=allow_background)
             except ValueError:
                 raise _uncertain(state) from None
         active.dispatch_token = agent.labels["factory_dispatch"]
@@ -331,11 +349,6 @@ class StageDispatcher:
         round_num = dispatch_round(state, stage, substep, round_num)
         stage_key = stage_config_key(stage, substep)
         stem = f"{stage_key}-r{round_num}"
-        scope_audit = is_scope_audit(state, substep)
-        ui = self.repo_cfg.ui_evidence
-        audit_ui = stage_key == "verifying_audit" and (scope_audit or intake.ui_touched or (ui and ui.path_globs))
-        if scope_audit:
-            stem = f"{stage_key}-scope-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
         result_path = self.store.results_dir / f"{stem}.json"
         provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key, state=state)
@@ -358,8 +371,6 @@ class StageDispatcher:
                     stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
                     result_path=str(effective_result_path), failure_summary=failure_summary,
                     human_decision=human_decision, ui_review_ref=ui_review_ref,
-                    scope_ref=write_scope_input(self.store, state, stem, scope_audit, intake)
-                    if audit_ui else None,
                 )
             except (OSError, ValueError) as exc:
                 return escalate(state, "INVALID_STAGE_INPUT", str(exc), [ui_review_ref] if ui_review_ref else [])
@@ -435,18 +446,14 @@ class StageDispatcher:
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
 
         try:
-            if stage_key in ("verifying_visual", "verifying_audit"):
-                raw_result = ui_store.read_json(self.store.run_dir, str(effective_result_path.relative_to(self.store.run_dir)))
-            else:
-                raw_result = RunStore.read_json_strict(effective_result_path)
+            raw_result = RunStore.read_json_strict(effective_result_path)
         except (OSError, ValueError, StoreCorruptionError) as exc:
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-invalid-output.log")
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
 
         if settled in {"idle", "completed", "done", "success"} and wait_status.exit_code in (None, 0):
             try:
-                capture_candidate(self.store, self.repo_cfg, state, self.runner, raw_result,
-                                  "scope_audit" if scope_audit else stage_key)
+                capture_candidate(self.store, self.repo_cfg, state, self.runner, raw_result, stage_key)
             except (OSError, ValueError, TypeError):
                 return escalate(
                     state, "RUNTIME_ERROR", "无法保存阶段归档证据。请核对原结果与存储后 resume 续接。",

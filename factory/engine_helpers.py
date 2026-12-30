@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from factory import git_ops, machine, ui_store
+from factory import git_ops, machine
 from factory import review_budget as rb
 from factory.cmd_runner import (
     CommandResult,
@@ -65,15 +65,6 @@ class StageContext:
     save_state: Callable[[RunState], None]
     phase_locks: PhaseLockManager | None = None
     probe: ExecutionProbe | None = None
-
-
-def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bool, intake: IntakeSpec) -> str:
-    candidate = None if repairing else state.ui_scope
-    name = f"{stem}-input.json"
-    ui_store.write_json(store.run_dir, f"prompts/{name}",
-                        dict(acceptance_criteria=intake.acceptance_criteria,
-                             ui_scope_baseline=state.ui_scope_baseline, ui_scope=candidate))
-    return str((store.prompts_dir / name).absolute())
 
 
 def dispatch_round(state: RunState, stage: State, substep: VerifySubstep | None, fallback: int) -> int:
@@ -130,14 +121,7 @@ def ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> boo
 
 def ui_capability_error(cfg: RepoConfig) -> str | None:
     ui = cfg.ui_evidence
-    if ui is None or type(ui.protocol_version) is not int or ui.protocol_version != 1:
-        return "请将 UI 采集命令迁移至定向协议，并声明 ui_evidence.protocol_version=1"
-    argv = cfg.commands.get("ui_evidence")
-    if not isinstance(argv, list) or not argv or not all(
-        isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in argv
-    ):
-        return "请为定向协议 v1 配置有效的非空 commands.ui_evidence 参数列表"
-    if ui.embed_in_pr_body and ui.upload_strategy != "gist_git":
+    if ui is not None and ui.embed_in_pr_body and ui.upload_strategy != "gist_git":
         return "UI 嵌入仅支持 ui_evidence.upload_strategy=gist_git"
     return None
 

@@ -86,8 +86,7 @@ def _expected(st: RunState) -> str:
     else:
         return STAGE_LABELS[st.state]
     ui = {
-        "scope_audit": "范围补审", "ready": "视觉检查", "reviewing": "视觉检查",
-        "reserved": "采集 UI 证据", "captured": "校验 UI 证据", "reviewed": "处理视觉结果",
+        "captured": "视觉检查", "reviewing": "视觉检查",
     }.get(_ui_phase(st))
     return f"{label} · {ui}" if ui else label
 
@@ -101,8 +100,7 @@ def _matches(st: RunState) -> bool:
     ):
         if not _ui_phase(st):
             return False
-        key = "scope_sequence" if _ui_phase(st) == "scope_audit" else "sequence"
-        return ref.round_num > 0 and ref.round_num == (st.ui_checkpoint or {}).get(key)
+        return ref.round_num > 0 and ref.round_num == (st.ui_checkpoint or {}).get("sequence")
     number = 1 + sum(
         1 for edge in st.history if isinstance(edge, dict) and edge.get("from") == st.state.value
         and (st.state != State.VERIFYING or edge.get("to") != st.state.value)
@@ -147,7 +145,7 @@ def _factory_action(st: RunState, action: str) -> str | None:
         }
         if not st.verify_substep or needed.get(action) != st.verify_substep:
             return None
-    if st.state == State.REVERIFYING and _ui_phase(st) in {"scope_audit", "reviewing"}:
+    if st.state == State.REVERIFYING and _ui_phase(st) == "reviewing":
         return None
     return _ACTIONS.get(st.state, {}).get(action)
 

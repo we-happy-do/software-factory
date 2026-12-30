@@ -37,12 +37,11 @@ from factory.engine_merge import (
 from factory.engine_merge import (
     handle_merging,
 )
-from factory.engine_ui_flow import begin_cycle, check_cycle_identity, check_ui
+from factory.engine_ui import begin_cycle, check_cycle_identity, check_ui
 from factory.execution_probe import operation
 from factory.models import CIStatus, PRSnapshot, RunState, StageResult
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
-from factory.ui_contract import require_scope
 from factory.ui_delivery import needs_ui_update, prepare_ui_section, replace_ui_section
 
 _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
@@ -124,16 +123,9 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
                 evidence_paths=[str(res_path), *extra_paths],
             )
         passed = norm in _PASS_STATUSES
-        audited = state
-        if passed and substep == VerifySubstep.AUDIT_AND_WIKI:
-            baseline = state.ui_scope_baseline
-            # A missing or rejected candidate must never replace the last valid baseline.
-            with contextlib.suppress(ValueError):
-                baseline = require_scope(state.ui_scope, ctx.intake.acceptance_criteria, baseline)
-            audited = replace(state, ui_scope=parsed.ui_scope, ui_scope_baseline=baseline)
         fail_msg = None if passed else ("; ".join(parsed.defects) or parsed.summary or default_err)
         return machine.on_verifying_step_done(
-            audited, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
+            state, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
             commit_message=parsed.commit_message if substep == VerifySubstep.AUDIT_AND_WIKI else None,
             fallback_title=ctx.intake.title, tree_fp=git_ops.working_tree_fingerprint(wt),
             evidence_paths=[str(res_path), *extra_paths],

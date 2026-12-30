@@ -1,296 +1,191 @@
-import copy
+"""Lightweight PR UI evidence section & gist_git upload tests."""
+
+from __future__ import annotations
+
+import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from urllib.parse import quote
 
-from factory import ui_store
-from factory.engine_stages import handle_pr_opening, handle_verifying
-from factory.scm.github import EvidenceUploadError
+from factory.engine_helpers import StageContext
+from factory.engine_ui import begin_cycle
+from factory.models import UIEvidenceConfig, UploadedAsset
+from factory.scm.base import SCMError
 from factory.states import State
-from tests import test_ui_flow, ui_fixtures
-from tests.test_engine_e2e import StubSCM
+from factory.ui_delivery import (
+    needs_ui_update,
+    prepare_ui_section,
+    replace_ui_section,
+    upload_ui_assets,
+)
+from tests import ui_fixtures
+from tests.test_engine_e2e import (
+    StubRunner,
+    StubSCM,
+    _create_temp_git_env,
+    _make_repo_cfg,
+    _seed_frozen_run,
+)
 
 
-class TestDelivery(unittest.TestCase):
-    def setUp(self):
-        test_ui_flow.TestUIFlow.setUp(self)
-        self.cfg.ui_evidence.embed_in_pr_body = True
-        self.state = handle_verifying(self.ctx, self.state)
-        self.state.state = State.PR_OPENING
-        self.ctx.scm = StubSCM(Path(self.state.worktree_path))
-        self.manifest = self.base + "/approved.json"
-        self.picture = self.root / ui_store.read_json(self.root, self.manifest)["files"][0]["path"]
+class TestLightweightUIDelivery(unittest.TestCase):
+    def test_replace_ui_section_preserves_surrounding_notes_and_rejects_unpaired_markers(self) -> None:
+        body = "## Summary\nhello\n\n<!-- factory-ui:start -->\nold\n<!-- factory-ui:end -->\n\nManual note\n"
+        new_sec = "<!-- factory-ui:start -->\nnew\n<!-- factory-ui:end -->"
+        updated = replace_ui_section(body, new_sec)
+        self.assertIn("new", updated)
+        self.assertIn("Manual note", updated)
+        self.assertNotIn("\nold\n", updated)
 
-    def reject_before_push(self):
-        with patch("factory.git_ops.push_branch") as push:
-            result = handle_pr_opening(self.ctx, self.state)
+        with self.assertRaises(SCMError):
+            replace_ui_section("<!-- factory-ui:start -->\nbroken", new_sec)
+
+    def test_prepare_ui_section_uploads_once_and_caches_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-deliv-") as tmp:
+            origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp))
+            store, intake, state = _seed_frozen_run(target_repo, run_id="20261231-deliv", ui_touched=True)
+            cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            cfg.ui_evidence = UIEvidenceConfig(embed_in_pr_body=True, upload_strategy="gist_git")
+
+            state.state = State.VERIFYING
+            state.worktree_path = str(target_repo)
+            scm = StubSCM(origin_bare)
+            ctx = StageContext(
+                store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+                scm=scm, sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+                sync_skills_script=None, dispatch_agent=lambda *a, **k: state, save_state=store.save_state,
+            )
+            begin_cycle(ctx, state, "feat(demo): ui", required=True)
+            cp = state.ui_checkpoint
+            ui_dir = store.run_dir / cp["ui_dir"]
+            ui_dir.mkdir(parents=True, exist_ok=True)
+            shot = ui_dir / "view.png"
+            shot.write_bytes(ui_fixtures.png(3))
+            cp["images"] = [f"{cp['ui_dir']}/view.png"]
+            cp["phase"] = "approved"
+            state.state = State.PR_OPENING
+
+            upload_calls = 0
+            original_upload = scm.upload_evidence
+
+            def counted_upload(paths, **kwargs):
+                nonlocal upload_calls
+                upload_calls += 1
+                return original_upload(paths, **kwargs)
+
+            scm.upload_evidence = counted_upload
+            section1 = prepare_ui_section(ctx, state)
+            self.assertIsInstance(section1, str)
+            self.assertIn("<!-- factory-ui:start -->", section1)
+            self.assertIn("view.png", section1)
+            self.assertTrue(needs_ui_update(state, section1))
+            self.assertEqual(upload_calls, 1)
+
+            # Second call reloads persisted state from disk and reuses cached delivery receipt without re-uploading.
+            def fail_upload(*_a, **_k):
+                raise AssertionError("should reuse cached upload receipt")
+
+            scm.upload_evidence = fail_upload
+            reloaded = store.load_state()
+            section2 = prepare_ui_section(ctx, reloaded)
+            self.assertEqual(section2, section1)
+
+    def test_prepare_ui_section_supports_unicode_spaces_and_duplicate_basenames(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-unicode-") as tmp:
+            origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp))
+            store, intake, state = _seed_frozen_run(target_repo, run_id="20261231-uni", ui_touched=True)
+            cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            cfg.ui_evidence = UIEvidenceConfig(embed_in_pr_body=True, upload_strategy="gist_git")
+
+            state.state = State.VERIFYING
+            state.worktree_path = str(target_repo)
+            scm = StubSCM(origin_bare)
+            uploaded_names: list[str] = []
+
+            def quote_upload(paths, **kwargs):
+                gid = kwargs.get("gist_id") or "giduni1"
+                sha = "b" * 40
+                seen: set[str] = set()
+                assets = []
+                for p in paths:
+                    self.assertNotIn(p.name, seen)
+                    seen.add(p.name)
+                    uploaded_names.append(p.name)
+                    assets.append(
+                        UploadedAsset(
+                            filename=p.name,
+                            commit_sha=sha,
+                            gist_id=gid,
+                            raw_url=f"https://gist.githubusercontent.com/u/{gid}/raw/{sha}/{quote(p.name)}",
+                        )
+                    )
+                return gid, assets
+
+            scm.upload_evidence = quote_upload
+            ctx = StageContext(
+                store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+                scm=scm, sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+                sync_skills_script=None, dispatch_agent=lambda *a, **k: state, save_state=store.save_state,
+            )
+            begin_cycle(ctx, state, "feat(demo): ui", required=True)
+            cp = state.ui_checkpoint
+            ui_dir = store.run_dir / cp["ui_dir"]
+            (ui_dir / "desktop").mkdir(parents=True, exist_ok=True)
+            (ui_dir / "mobile").mkdir(parents=True, exist_ok=True)
+            (ui_dir / "desktop" / "首页 1.png").write_bytes(ui_fixtures.png(1))
+            (ui_dir / "mobile" / "首页 1.png").write_bytes(ui_fixtures.png(2))
+            cp["images"] = [f"{cp['ui_dir']}/desktop/首页 1.png", f"{cp['ui_dir']}/mobile/首页 1.png"]
+            cp["phase"] = "approved"
+            state.state = State.PR_OPENING
+
+            section = prepare_ui_section(ctx, state)
+            self.assertIsInstance(section, str)
+            self.assertEqual(len(uploaded_names), 2)
+            self.assertTrue(all(name.isascii() and " " not in name for name in uploaded_names))
+            self.assertIn("desktop/首页 1.png", section)
+            self.assertIn("mobile/首页 1.png", section)
+
+            # Cached reload works without re-uploading.
+            scm.upload_evidence = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should reuse cache"))
+            self.assertEqual(prepare_ui_section(ctx, store.load_state()), section)
+
+    def test_prepare_ui_section_validates_cycle_identity_even_when_ui_not_required(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-nonui-") as tmp:
+            origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp))
+            store, intake, state = _seed_frozen_run(target_repo, run_id="20261231-nonui", ui_touched=False)
+            cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            state.state = State.VERIFYING
+            state.worktree_path = str(target_repo)
+            ctx = StageContext(
+                store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+                scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+                sync_skills_script=None, dispatch_agent=lambda *a, **k: state, save_state=store.save_state,
+            )
+            begin_cycle(ctx, state, "feat(demo): non-ui", required=False)
+            state.ui_checkpoint["head_sha"] = "0" * 40
+            state.state = State.PR_OPENING
+
+            result = prepare_ui_section(ctx, state)
+            self.assertIsInstance(result, type(state))
             self.assertEqual(result.state, State.ESCALATED)
-            push.assert_not_called()
-            return result
+            self.assertEqual(result.escalation.code, "INVALID_STAGE_OUTPUT")
 
-    def test_swap_image(self):
-        self.picture.write_bytes(ui_fixtures.png(99))
-        self.assertIn("--reverify", self.reject_before_push().escalation.reason)
-        self.assertEqual(self.ctx.scm.gist_uploads, [])
-
-    def test_swap_parent(self):
-        folder = self.picture.parent
-        moved = folder.with_name("other")
-        folder.rename(moved)
-        folder.symlink_to(moved)
-        self.reject_before_push()
-        self.assertEqual(self.ctx.scm.gist_uploads, [])
-
-    def test_swap_manifest(self):
-        (self.root / self.manifest).write_text("{}")
-        self.reject_before_push()
-        self.assertEqual(self.ctx.scm.gist_uploads, [])
-
-    def test_wrong_receipts(self):
-        upload = self.ctx.scm.upload_evidence
-        self.state.ui_evidence_gist_id = "known"
-        for change in (
-            lambda a: a[:-1],
-            lambda a: [*a, a[0]],
-            lambda a: [*a[:-1], a[0]],
-            lambda a: [*a[:-1], replace(a[-1], commit_sha="a" * 40)],
-            lambda a: [*a[:-1], replace(a[-1], gist_id="other")],
-            lambda a: [*a[:-1], replace(a[-1], raw_url="https://example.com/x")],
-            lambda a: [*a[:-1], replace(a[-1], raw_url=a[-1].raw_url.replace(a[-1].commit_sha, "main"))],
-        ):
-            with self.subTest(change=change):
-                self.ctx.scm.upload_evidence = lambda *a, change=change, **kw: ("known", change(upload(*a, **kw)[1]))
-                self.reject_before_push()
-        self.ctx.scm.upload_evidence = lambda *a, **kw: ("other", upload(*a, **kw)[1])
-        self.reject_before_push()
-        self.assertEqual(self.state.ui_evidence_gist_id, "known")
-        self.ctx.scm.upload_evidence = upload
-        self.ctx.scm.upload_error_once = EvidenceUploadError("error", gist_id="other")
-        self.reject_before_push()
-        self.assertEqual(self.state.ui_evidence_gist_id, "known")
-
-    def test_reordered_and_retry(self):
-        from factory.ui_delivery import prepare_ui_section
-        original = copy.deepcopy(self.state)
-        ordered = prepare_ui_section(self.ctx, self.state)
-        self.assertIn("<!-- factory-ui:start -->", ordered)
-        self.assertEqual(ordered.count("<img "), 6)
-        self.assertNotIn("panel pass", ordered)
-        self.assertEqual(prepare_ui_section(self.ctx, self.store.load_state()), ordered)
-        self.assertEqual(len(self.ctx.scm.gist_uploads), 1)
-        self.ctx.scm = StubSCM(Path(self.state.worktree_path))
-        upload = self.ctx.scm.upload_evidence
-
-        def reverse(paths, **kwargs):
-            self.assertEqual([p.read_bytes() for p in paths], [ui_fixtures.png(i) for i in range(6)])
-            gid, assets = upload(paths, **kwargs)
-            return gid, assets[::-1]
-
-        self.ctx.scm.upload_evidence = reverse
-        self.assertEqual(prepare_ui_section(self.ctx, original), ordered)
-
-    def test_replace(self):
-        from factory.ui_delivery import replace_ui_section
-        old = "<!-- factory-ui:start -->\nold\n<!-- factory-ui:end -->"
-        self.assertEqual(replace_ui_section("intro\n" + old + "\nnotes", ""), "intro\n\nnotes")
-        legacy = '## UI 视觉验证证据\n\n### `image.png`\n<img src="url" alt="image.png" />\n'
-        self.assertEqual(replace_ui_section("intro\n" + legacy, ""), "intro\n")
-
-    def test_no_longer_triggered_cleans_old_section_from_checkpoint(self):
-        from factory.engine_stages import handle_reverifying
-        from factory.states import ReverifyOrigin
-        with patch("factory.git_ops.push_branch"):
-            state = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[state.pr_number]
-            pr.body += "\nuser note"
-            state.ui_evidence_gist_id = None
-            state.state = State.REVERIFYING
-            state.reverify_origin = ReverifyOrigin.RESOLVING
-            self.ctx.intake.ui_touched = False
-            state.ui_checkpoint["head_sha"] = "previous"
-            with patch("factory.engine_stages.commit_and_verify", return_value=(True, "title", "", [], None)), \
-                    patch("factory.engine_stages._run_gates_and_redlines", return_value=(True, "", [], None)):
-                out = handle_reverifying(self.ctx, state)
-            self.assertEqual(out.state, State.REVIEWING)
-            body = self.ctx.scm.prs[state.pr_number].body
-            self.assertNotIn("<img ", body)
-            self.assertTrue(body.endswith("user note"))
-            self.assertEqual(len(self.ctx.scm.gist_uploads), 1)
-
-    def test_disabled_still_checks_approval(self):
-        from factory.ui_delivery import prepare_ui_section
-        self.cfg.ui_evidence.embed_in_pr_body = False
-        self.assertEqual(prepare_ui_section(self.ctx, self.state), "")
-        self.stamp.unlink()
-        self.reject_before_push()
-        self.assertEqual(self.ctx.scm.gist_uploads, [])
-
-    def test_multiple_old_sections(self):
-        from factory.ui_delivery import replace_ui_section
-        old = "<!-- factory-ui:start -->\nold\n<!-- factory-ui:end -->"
-        self.assertEqual(replace_ui_section(old + "\nnotes\n" + old, ""), "\nnotes\n")
-
-    def test_no_ui_does_not_query_pr_twice(self):
-        self.ctx.intake.ui_touched = False
-        self.state.ui_checkpoint = None
-        with patch("factory.git_ops.push_branch"), patch.object(self.ctx.scm, "find_open_pr", return_value=None) as find:
-            result = handle_pr_opening(self.ctx, self.state)
-        self.assertEqual(result.state, State.REVIEWING)
-        self.assertEqual(find.call_count, 1)
-
-    def test_mixed_and_repeated_legacy_sections(self):
-        from factory.ui_delivery import replace_ui_section
-        marked = "<!-- factory-ui:start -->\nold\n<!-- factory-ui:end -->"
-        legacy = '## UI 视觉验证证据\n\n### `image.png`\n<img src="url" alt="image.png" />\n'
-        for first, second in [(legacy, legacy), (legacy, marked), (marked, legacy)]:
-            body = "intro\n" + first + "\nnotes\n" + second + "\nend"
-            self.assertEqual(replace_ui_section(body, ""), "intro\n\nnotes\n\nend")
-            updated = replace_ui_section(body, "fresh")
-            self.assertEqual(updated.count("fresh"), 1)
-            self.assertNotIn("image.png", updated)
-            self.assertNotIn("old", updated)
-
-    def test_unexpected_update_receipt_blocks_resolve(self):
-        from factory.engine_stages import handle_reverifying
-        from factory.states import ReverifyOrigin
-        with patch("factory.git_ops.push_branch"):
-            state = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[state.pr_number]
-            state.state = State.REVERIFYING
-            state.reverify_origin = ReverifyOrigin.RESOLVING
-            state.csr_post_push_resolve = {"id": "pending"}
-            self.cfg.ui_evidence.embed_in_pr_body = False
-            with patch("factory.engine_stages.commit_and_verify", return_value=(True, "title", "", [], None)), \
-                    patch("factory.engine_stages._run_gates_and_redlines", return_value=(True, "", [], None)), \
-                    patch.object(self.ctx.scm, "create_or_update_pr", return_value=replace(pr, number=999)) as edit, \
-                    patch("factory.engine_stages.run_csr_resolve_comments", return_value=(True, "", "")) as resolve:
-                out = handle_reverifying(self.ctx, state)
-            self.assertEqual(out.state, State.ESCALATED)
-            resolve.assert_not_called()
-            self.assertEqual(edit.call_args.kwargs["expected_pr"].number, pr.number)
-
-    def test_open_retry_rejects_changed_head_or_body(self):
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            with patch.object(self.ctx.scm, "find_open_pr", return_value=replace(pr, head_sha="other")):
-                stale = handle_pr_opening(self.ctx, self.state)
-            self.assertEqual(stale.state, State.ESCALATED)
-            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
-            edited = replace(pr, body="user edit")
-            self.ctx.scm.prs[pr.number] = edited
-            with patch.object(self.ctx.scm, "find_open_pr", side_effect=[pr, edited]):
-                raced = handle_pr_opening(self.ctx, self.state)
-            self.assertEqual(raced.state, State.ESCALATED)
-            self.assertEqual(self.ctx.scm.prs[pr.number].body, "user edit")
-
-    def test_receipt_must_match_head_and_body(self):
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            for changed in (replace(pr, body="stale"), replace(pr, head_sha="stale")):
-                with self.subTest(changed=changed), patch.object(self.ctx.scm, "create_or_update_pr", return_value=changed):
-                    out = handle_pr_opening(self.ctx, self.state)
-                    self.assertEqual(out.state, State.ESCALATED)
-
-    def test_new_pr_race_never_edits_unobserved_body(self):
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            pr.body = "new user note"
-            with patch.object(self.ctx.scm, "find_open_pr", side_effect=[None, pr]):
-                raced = handle_pr_opening(self.ctx, self.state)
-            self.assertEqual(raced.state, State.ESCALATED)
-            self.assertEqual(self.ctx.scm.prs[pr.number].body, "new user note")
-
-    def test_reverify_without_original_number_never_creates(self):
-        from factory.engine_stages import handle_reverifying
-        from factory.states import ReverifyOrigin
-        self.state.state = State.REVERIFYING
-        self.state.reverify_origin = ReverifyOrigin.RESOLVING
-        with patch("factory.git_ops.push_branch"), \
-                patch("factory.engine_stages.commit_and_verify", return_value=(True, "title", "", [], None)), \
-                patch("factory.engine_stages._run_gates_and_redlines", return_value=(True, "", [], None)):
-            out = handle_reverifying(self.ctx, self.state)
-        self.assertEqual(out.state, State.ESCALATED)
-        self.assertEqual(self.ctx.scm.pr_create_calls, 0)
-
-    def test_retry_pins_original_before_edit(self):
-        from factory import machine
-        from factory.scm.base import SCMError
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            pr.body = "manual"
-            with patch.object(self.ctx.scm, "create_or_update_pr", side_effect=SCMError("offline")):
-                paused = handle_pr_opening(self.ctx, self.state)
-            self.assertEqual(paused.state, State.ESCALATED)
-            self.assertEqual(machine.apply_resume(paused, self.cfg, reverify=True).state, State.VERIFYING)
-            pr.state = "CLOSED"
-            retry = self.store.load_state()
-            self.assertEqual(handle_pr_opening(self.ctx, retry).state, State.ESCALATED)
-            self.ctx.scm.prs[999] = replace(pr, state="OPEN", number=999)
-            self.assertEqual(handle_pr_opening(self.ctx, machine.apply_resume(paused, self.cfg)).state, State.ESCALATED)
-            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
-
-    def test_local_only_retry_preserves_notes_and_checks_version(self):
-        self.cfg.ui_evidence.embed_in_pr_body = False
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            pr.body = "manual"
-            self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.REVIEWING)
-            self.assertEqual(self.ctx.scm.prs[pr.number].body, "manual")
-            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
-            with patch.object(self.ctx.scm, "find_open_pr", return_value=replace(pr, head_sha="other")):
-                self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.ESCALATED)
-
-    def test_marker_quote_and_unpaired_markers(self):
-        from factory.ui_delivery import replace_ui_section
-        start, end = "<!-- factory-ui:start -->", "<!-- factory-ui:end -->"
-        notes = f"引用 `{start}`\nmanual\n"
-        self.assertEqual(replace_ui_section(notes + f"{start}\r\nold\r\n{end}", "new"), notes + "new")
-        with patch("factory.git_ops.push_branch"):
-            opened = handle_pr_opening(self.ctx, self.state)
-            pr = self.ctx.scm.prs[opened.pr_number]
-            for bad in [start, end, end+"\n"+start, f"{start}\n{start}\n{end}"]:
-                pr.body = bad
-                self.assertEqual(handle_pr_opening(self.ctx, self.state).state, State.ESCALATED)
-            self.assertEqual(self.ctx.scm.pr_update_calls, 0)
-
-    def test_changed_merge_base_blocks_upload(self):
-        with patch("factory.git_ops.change_scope", return_value=("b"*40, [])):
-            self.assertIn("--reverify", self.reject_before_push().escalation.reason)
-        self.assertFalse(self.ctx.scm.gist_uploads)
-
-    def test_create_receipt_rechecks_base(self):
-        create = self.ctx.scm.create_or_update_pr
-
-        def retarget(*args, **kwargs):
-            return replace(create(*args, **kwargs), base_branch="other")
-
-        with patch("factory.git_ops.push_branch"), patch.object(self.ctx.scm, "create_or_update_pr", retarget):
-            out = handle_pr_opening(self.ctx, self.state)
-        self.assertEqual(out.state, State.ESCALATED)
-        self.assertEqual(out.escalation.code, "PR_BASE_MISMATCH")
-        self.assertIsNone(out.pending_ui_pr_number)
-
-    def test_create_body_mismatch_pins_number_before_retry(self):
-        create = self.ctx.scm.create_or_update_pr
-
-        def stale(*args, **kwargs):
-            return replace(create(*args, **kwargs), body="stale")
-
-        with patch("factory.git_ops.push_branch"):
-            with patch.object(self.ctx.scm, "create_or_update_pr", stale):
-                paused = handle_pr_opening(self.ctx, self.state)
-            self.assertEqual(paused.state, State.ESCALATED)
-            pr, = self.ctx.scm.prs.values()
-            saved = self.store.load_state()
-            self.assertEqual(saved.pending_ui_pr_number, pr.number)
-            self.assertIsNone(saved.pr_number)
-            pr.state = "CLOSED"
-            retry = handle_pr_opening(self.ctx, saved)
-            self.assertEqual(retry.escalation.code, "PR_QUERY_FAILED")
-            self.assertEqual(len(self.ctx.scm.prs), 1)
+    def test_upload_ui_assets_rejects_mismatched_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-bad-") as tmp:
+            origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp))
+            store, intake, state = _seed_frozen_run(target_repo, run_id="20261231-bad", ui_touched=True)
+            cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            scm = StubSCM(origin_bare)
+            scm.upload_evidence = lambda paths, **_k: (
+                "gid123",
+                [UploadedAsset("wrong.png", "https://gist.githubusercontent.com/u/gid123/raw/" + "a" * 40 + "/wrong.png", "a" * 40, "gid123")],
+            )
+            ctx = StageContext(
+                store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+                scm=scm, sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+                sync_skills_script=None, dispatch_agent=lambda *a, **k: state, save_state=store.save_state,
+            )
+            shot = store.run_dir / "a.png"
+            shot.write_bytes(ui_fixtures.png(1))
+            with self.assertRaises(ValueError):
+                upload_ui_assets(ctx, state, {"head_sha": "h1"}, [shot])

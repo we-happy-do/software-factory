@@ -24,7 +24,7 @@ def _edge(st: RunState) -> tuple:
     cp = st.ui_checkpoint or {}
     return (st.run_id, st.repo_name, len(st.history), st.state, st.verify_substep, st.reverify_origin,
             st.origin_agent_id, st.worktree_path, st.pr_number, st.head_sha,
-            *(cp.get(k) for k in ("cycle", "attempt", "phase", "sequence", "scope_sequence", "closed")))
+            *(cp.get(k) for k in ("cycle", "phase", "sequence", "closed")))
 
 
 def _binding_valid(st: RunState) -> bool:
