@@ -27,6 +27,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 
 ## 步骤一：需求对齐与设计落盘（`DESIGNING`）
 
+可选的[交付清单预览](../../docs/wiki/delivery-preview.md)通过 `delivery-freeze` 和 `delivery-preview` 只读核对范围。按固定基线阅读目标仓规范，先解决阻塞未知项，再按可独立验收和回退的结果拆分。保留人工确认，禁止将预览自动转入 `run`。
+
 1. 与用户确认目标仓（`--repo`）、需求标题（`--title`）、摘要（`--summary`）、风险档位（`--risk-tier`：`tier_a` 或 `tier_b`）、是否涉及 UI 改动（`--ui-touched`）及可验证的验收标准（`--acceptance`，可重复指定）。
 2. 必要时先执行环境自检，确认本机依赖、凭据与 Paseo 守护进程就绪：
 
