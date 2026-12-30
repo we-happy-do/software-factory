@@ -21,12 +21,14 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 | 层级 | 模块清单 | 允许依赖 | 职责与物理边界 |
 | :--- | :--- | :--- | :--- |
 | **L0 绝对叶子与契约** | `factory` (`__init__`), `model_base`, `concurrency_models`, `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 通用序列化基类、阶段等待与并发指标模型、纯数据模型、16+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
-| **L1 底层边界与基础设施** | `store`, `ui_store`, `queue_store`, `repo_registry`, `repo_identity`, `phase_locks`, `operation_locks`, `git_ops`, `cmd_runner`, `command_guard`, `notify` | L0 + L1 | UI 证据隔离与快照、原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 验证槽、跨操作组锁与同仓合入锁、Git/worktree/追加提交/红线/印章、受控子命令日志、重命令进程组清理、桌面通知 |
-| **L2 纯核心引擎** | `machine`, `review_budget`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack`, `ui_contract`, `ui_review` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `review_rounds` 冲突补偿与检视额度统计、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、UI 计划与逐图覆盖核验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
+| **L1 底层边界与基础设施** | `store`, `ui_store`, `queue_store`, `repo_registry`, `delivery_inputs`, `repo_identity`, `phase_locks`, `operation_locks`, `git_ops`, `cmd_runner`, `command_guard`, `notify` | L0 + L1 | UI 证据隔离与快照、原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 验证槽、跨操作组锁与同仓合入锁、Git/worktree/追加提交/红线/印章、受控子命令日志、重命令进程组清理、桌面通知 |
+| **L2 纯核心引擎** | `machine`, `review_budget`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack`, `ui_contract`, `ui_review`, `delivery_contract`, `delivery_plan`, `delivery_review`, `delivery_scope` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `review_rounds` 冲突补偿与检视额度统计、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、UI 计划与逐图覆盖核验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
 | **L3 外部平台适配层** | `runner`, `runner.paseo`, `runner.paseo_helpers`, `scm`, `scm.github` | L0 + L1 + L3 | `paseo` CLI 严格收口于 `factory/runner/paseo.py`（`runner.paseo_helpers` 仅含纯 JSON/校验辅助，零 `paseo` CLI 与 `subprocess` 调用，`ARCH-005`），`gh` CLI 严格收口于 `factory/scm/github.py`；禁反向依赖 L2/L4 |
-| **L4 编排入口与 CLI** | `engine`, `engine_concurrency`, `engine_stages`, `engine_helpers`, `engine_ui`, `engine_ui_flow`, `ui_delivery`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs` | L0–L4 | 定向采集、初复验与批准清单交付、后台确定性编排循环、阶段感知并发协调与去重指标落盘、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
+| **L4 编排入口与 CLI** | `engine`, `engine_concurrency`, `engine_stages`, `engine_helpers`, `engine_ui`, `engine_ui_flow`, `ui_delivery`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs`, `delivery_cli` | L0–L4 | 定向采集、初复验与批准清单交付、后台确定性编排循环、阶段感知并发协调与去重指标落盘、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
 
 ### 从准入到命令释放
+
+可选的[交付清单预览](./delivery-preview.md)通过 `delivery-freeze` 和 `delivery-preview` 只读核对范围。按固定基线阅读目标仓规范，先解决阻塞未知项，再按可独立验收和回退的结果拆分。保留人工确认，禁止将预览自动转入 `run`。
 
 L0 的 `group_scope` 让 L2 派发和 L4 命令使用同一份全局表。默认总权重 6，每项权重 1，空载可接纳单个超重任务。同规范仓默认并发 2，合入串行（1），初验前最多等同仓合入 60 秒。只有 `run` 组在派发时预留全程名额。其他命名组默认采用此策略。
 

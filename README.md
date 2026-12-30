@@ -15,6 +15,8 @@
 
 ## 快速开始
 
+可选的[交付清单预览](docs/wiki/delivery-preview.md)通过 `delivery-freeze` 和 `delivery-preview` 只读核对范围。按固定基线阅读目标仓规范，先解决阻塞未知项，再按可独立验收和回退的结果拆分。保留人工确认，禁止将预览自动转入 `run`。
+
 ### 环境要求
 
 - Python 3.10+（零第三方运行时依赖）

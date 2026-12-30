@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import os
 import re
 import secrets
@@ -19,6 +18,7 @@ from typing import Any, NoReturn
 from factory import (
     cmd_runner,
     context_pack,
+    delivery_cli,
     doctor,
     git_ops,
     machine,
@@ -52,8 +52,7 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
-    pretty = json.dumps(payload, ensure_ascii=False, indent=2)
-    sys.stdout.write((pretty if len(pretty.splitlines()) <= 25 else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + "\n")
+    sys.stdout.write(delivery_cli.format_json(payload))
     sys.stdout.flush()
 
 
@@ -468,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
         qp = qsub.add_parser(qname, help=qhelp)
         for flag, kw in qargs:
             qp.add_argument(flag, **kw)
+    delivery_cli.register_delivery(sub)
     return parser
 
 
@@ -475,8 +475,9 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code and emitting compact JSON stdout."""
     try:
         args = build_parser().parse_args(argv)
-        if args.command == "doctor":
-            rc, payload = _cmd_doctor(args)
+        direct = {"doctor": _cmd_doctor, "delivery-freeze": delivery_cli.run_delivery, "delivery-preview": delivery_cli.run_delivery}
+        if args.command in direct:
+            rc, payload = direct[args.command](args)
             _emit_json(payload)
             return rc
         handlers = {"init": _cmd_init, "freeze": _cmd_freeze, "run": _cmd_run, "status": _cmd_status, "resume": _cmd_resume, "abort": _cmd_abort, "watchdog": _cmd_watchdog, "queue": _cmd_queue}

@@ -6,7 +6,7 @@ import copy
 import fnmatch
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -229,19 +229,16 @@ def _resolve_repo_entry(
 def list_registered_repo_names(
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
+    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> list[str]:
     """Return sorted repository names from user config, falling back to example config."""
-    example_path = (
-        Path(example_config_path)
-        if example_config_path is not None
-        else DEFAULT_EXAMPLE_CONFIG_PATH
-    )
+    example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
     user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
 
-    example_raw = _read_json_config(example_path, required=True)
+    example_raw = reader(example_path, required=True)
     _validate_registry_envelope(example_raw, example_path)
 
-    user_raw = _read_json_config(user_path, required=False)
+    user_raw = reader(user_path, required=False)
     _validate_registry_envelope(user_raw, user_path)
 
     user_repos = user_raw.get("repos")
@@ -361,14 +358,15 @@ def _parse_defaults_queue(merged_defaults: dict[str, Any]) -> QueueConfig:
 def _load_merged_layers(
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
+    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
     user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
 
-    example_raw = _read_json_config(example_path, required=True)
+    example_raw = reader(example_path, required=True)
     _validate_registry_envelope(example_raw, example_path)
 
-    user_raw = _read_json_config(user_path, required=False)
+    user_raw = reader(user_path, required=False)
     _validate_registry_envelope(user_raw, user_path)
 
     merged_defaults = _normalize_repo_layer(example_raw.get("defaults") or {})
@@ -398,6 +396,7 @@ def _build_repo_config(
     repo_root: Path,
     merged_defaults: dict[str, Any],
     defaults_queue: QueueConfig,
+    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> RepoConfig:
     _reject_misplaced_global_queue_keys(
         repo_entry.get("queue"), repo_name, f"repos.{repo_name}.queue"
@@ -405,8 +404,7 @@ def _build_repo_config(
     merged = _deep_merge(merged_defaults, repo_entry)
 
     repo_override_path = repo_root / ".factory" / "repo.json"
-    if repo_override_path.is_file():
-        repo_override_raw = _read_json_config(repo_override_path, required=True)
+    if repo_override_raw := reader(repo_override_path, required=False):
         _reject_misplaced_global_queue_keys(
             repo_override_raw.get("queue"), repo_name, str(repo_override_path)
         )
@@ -458,6 +456,7 @@ def load_repo_config(
     repo_name_or_root: str | Path,
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
+    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> RepoConfig:
     """Load and validate a RepoConfig via 3-layer deep merge.
 
@@ -468,11 +467,11 @@ def load_repo_config(
     """
     merged_defaults, merged_repos = _load_merged_layers(
         user_config_path=user_config_path,
-        example_config_path=example_config_path,
+        example_config_path=example_config_path, reader=reader,
     )
     defaults_queue = _parse_defaults_queue(merged_defaults)
     repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
-    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults, defaults_queue)
+    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults, defaults_queue, reader=reader)
 
 
 def load_all_repo_configs(
