@@ -1853,6 +1853,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
                 scm = StubSCM(origin_bare)
                 runner = StubRunner(handle_agent)
+                repo_cfg.budgets.max_dev_fix_rounds = 0
                 engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
                 real_push_branch = git_ops.push_branch
@@ -1875,7 +1876,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 self.assertEqual(esc.state, State.ESCALATED)
                 self.assertIsNotNone(esc.escalation)
                 assert esc.escalation is not None
-                self.assertEqual(esc.escalation.code, "MERGE_CONFLICT")
+                self.assertEqual(esc.escalation.code, "BUDGET_EXHAUSTED")
                 self.assertEqual(esc.escalation.paused_from_state, State.VERIFYING)
                 self.assertEqual(esc.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
                 self.assertEqual(esc.budgets.dev_fix_rounds, 0)
@@ -3351,14 +3352,15 @@ class TestFactoryEngineE2E(unittest.TestCase):
             scm.behind_wait_for_ci_success = True
             scm.behind_once_hook = push_conflicting_upstream
             runner = StubRunner(handle_agent)
+            repo_cfg.budgets.max_local_fix_rounds = 0
             engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
-            # 1) Hit real local rebase conflict in MERGING on approved sha1
+            # 1) Hit real local rebase conflict in MERGING on approved sha1 (budget=0 -> BUDGET_EXHAUSTED)
             paused = engine.run_until_pause()
             self.assertEqual(paused.state, State.ESCALATED)
             self.assertIsNotNone(paused.escalation)
             assert paused.escalation is not None
-            self.assertEqual(paused.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(paused.escalation.code, "BUDGET_EXHAUSTED")
             sha1 = paused.head_sha
             pr_num = paused.pr_number
             self.assertIsNotNone(sha1)
@@ -3388,6 +3390,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             # 3) Resume with --reverify and park in QUEUED -> 0 granted, pending preserved
             resumed = apply_resume(paused, repo_cfg, reverify=True)
+            resumed.extra_budgets.local_fix_rounds = 0
             parked = park_resumed_in_queue(
                 paused, resumed, queued_at="2026-12-29T13:01:30Z", block_reason="REPO_BUSY"
             )
@@ -3398,7 +3401,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(parked.conflict_review_compensations, 0)
             self.assertEqual(parked.pending_conflict_review_compensation, paused.pending_conflict_review_compensation)
 
-            # 4) Activate from QUEUED -> REVERIFYING, inject verify failure -> POST_REBASE_VERIFY_FAILED
+            # 4) Activate from QUEUED -> REVERIFYING, inject verify failure -> BUDGET_EXHAUSTED (local_fix_rounds=0)
             (wt / ".fail-verify").write_text("inject verify failure\n", encoding="utf-8")
             paused_verify = engine.run_until_pause()
             self.assertEqual(len(runner.sent_messages), before + 2)
@@ -3406,7 +3409,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIn("| 审查返工 | 0 / 3 |", runner.sent_messages[before][1])
             self.assertEqual(paused_verify.state, State.ESCALATED)
             assert paused_verify.escalation is not None
-            self.assertEqual(paused_verify.escalation.code, "POST_REBASE_VERIFY_FAILED")
+            self.assertEqual(paused_verify.escalation.code, "BUDGET_EXHAUSTED")
             self.assertEqual(paused_verify.conflict_review_compensations, 0)
             self.assertEqual(
                 paused_verify.pending_conflict_review_compensation,
@@ -3489,13 +3492,14 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     return {"status": "passed", "commit_message": "feat(demo): preverify conflict"}
                 raise AssertionError(f"Unexpected stage: {stage}")
 
+            repo_cfg.budgets.max_dev_fix_rounds = 0
             engine_a = FactoryEngine(
                 store, repo_cfg, StubRunner(_handle_preverify), StubSCM(origin_bare), sleep_fn=lambda _: None
             )
             paused_a = engine_a.run_until_pause()
             self.assertEqual(paused_a.state, State.ESCALATED)
             assert paused_a.escalation is not None
-            self.assertEqual(paused_a.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(paused_a.escalation.code, "BUDGET_EXHAUSTED")
             self.assertEqual(paused_a.escalation.paused_from_state, State.VERIFYING)
             self.assertEqual(paused_a.conflict_review_compensations, 0)
             self.assertIsNone(paused_a.pending_conflict_review_compensation)

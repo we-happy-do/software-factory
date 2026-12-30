@@ -61,21 +61,17 @@ def _apply_refs(nxt: RunState, *, head_sha: str | None = None, tree_sha: str | N
 
 
 def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
-    keep = state.state == State.REVERIFYING and state.reverify_origin == ReverifyOrigin.MERGING_REBASE
+    keep = state.state in {State.REVERIFYING, State.LOCAL_FIXING} and state.reverify_origin == ReverifyOrigin.MERGING_REBASE
     nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", keep_pending_compensation=keep, reason=reason)
     nxt.escalation = EscalationInfo(code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(actions))
     return nxt
 
 
-def _route_retry(
-    state: RunState, repo_cfg: RepoConfig, *, counter: str, max_attr: str, target: State,
-    event: str, failure_summary: str, tree_fp: str | None = None,
-    evidence_paths: list[str] | None = None, **record_extra: Any,
-) -> RunState:
+def _route_retry(state: RunState, repo_cfg: RepoConfig, *, counter: str, max_attr: str, target: State, event: str, failure_summary: str, tree_fp: str | None = None, evidence_paths: list[str] | None = None, keep_pending_compensation: bool = False, **record_extra: Any) -> RunState:
     used, limit = int(getattr(state.budgets, counter)), rb.effective_budget_limit(state, repo_cfg, counter, max_attr)
     if used >= limit:
         return escalate(state, "BUDGET_EXHAUSTED", f"{counter} budget exhausted ({used}/{limit}): {failure_summary}", list(evidence_paths or []), suggested_actions=_RESUME_EXTRA_HINT)
-    nxt = _transition(state, target, event, **{counter: used + 1, **record_extra})
+    nxt = _transition(state, target, event, keep_pending_compensation=keep_pending_compensation, **{counter: used + 1, **record_extra})
     setattr(nxt.budgets, counter, used + 1)
     nxt.last_error_summary = failure_summary
     if tree_fp is not None:
@@ -83,10 +79,7 @@ def _route_retry(
     return nxt
 
 
-def _finish_fix(
-    state: RunState, *, expected: State, origin: ReverifyOrigin, tree_fp: str, status: str,
-    fail_code: str, event: str, needs_human_reason: str | None, evidence_paths: list[str] | None,
-) -> RunState:
+def _finish_fix(state: RunState, *, expected: State, origin: ReverifyOrigin, tree_fp: str, status: str, fail_code: str, event: str, needs_human_reason: str | None, evidence_paths: list[str] | None) -> RunState:
     _require_state(state, expected, event)
     paths, norm = list(evidence_paths or []), status.strip().lower()
     if norm == "needs_human":
@@ -95,7 +88,7 @@ def _finish_fix(
         return escalate(state, fail_code, f"{expected.value} failed: {status!r}", paths)
     if state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
         return escalate(state, "NO_PROGRESS", f"{expected.value} made no working-tree changes", paths)
-    nxt = _transition(state, State.REVERIFYING, event)
+    nxt = _transition(state, State.REVERIFYING, event, keep_pending_compensation=(origin == ReverifyOrigin.MERGING_REBASE))
     nxt.reverify_origin, nxt.last_stage_tree_fp = origin, tree_fp
     nxt.last_error_summary = nxt.pending_human_decision = None
     nxt.concurrency_metrics.awaiting_baseline_rereview = False
@@ -118,9 +111,7 @@ def begin_design(state: RunState) -> RunState:
     return _transition(state, State.DESIGNING, "begin_design", expected=State.INTAKE)
 
 
-def freeze_design(
-    state: RunState, intake: IntakeSpec, *, frozen_at: str, frozen_by: str = "human", design_text: str | None = None,
-) -> RunState:
+def freeze_design(state: RunState, intake: IntakeSpec, *, frozen_at: str, frozen_by: str = "human", design_text: str | None = None) -> RunState:
     """Freeze a non-empty approved design: DESIGNING -> DESIGN_FROZEN."""
     _require_state(state, State.DESIGNING, "freeze_design")
     intake.validate()
@@ -133,10 +124,7 @@ def freeze_design(
     return nxt
 
 
-def on_workspace_ready(
-    state: RunState, *, worktree_path: str, branch: str, created_worktree_by_factory: bool = True,
-    base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None,
-) -> RunState:
+def on_workspace_ready(state: RunState, *, worktree_path: str, branch: str, created_worktree_by_factory: bool = True, base_branch: str | None = None, initial_tree_fp: str | None = None, intake: IntakeSpec | None = None) -> RunState:
     """Transition DESIGN_FROZEN or QUEUED (non-resume) -> WORKSPACE_READY once setup succeeds."""
     if state.state not in {State.DESIGN_FROZEN, State.QUEUED}:
         raise states.InvalidTransitionError(state.state, State.WORKSPACE_READY, "on_workspace_ready requires DESIGN_FROZEN or QUEUED")
@@ -161,11 +149,7 @@ def start_planning(state: RunState) -> RunState:
     return _transition(state, State.IMPLEMENTING, "fast_track_implementing", expected=State.WORKSPACE_READY)
 
 
-def on_planning_done(
-    state: RunState, *, commit_message: str | None = None, fallback_scope: str | None = None,
-    fallback_title: str = "", tree_fp: str | None = None, status: str = "completed",
-    needs_human_reason: str | None = None, evidence_paths: list[str] | None = None,
-) -> RunState:
+def on_planning_done(state: RunState, *, commit_message: str | None = None, fallback_scope: str | None = None, fallback_title: str = "", tree_fp: str | None = None, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
     """Transition PLANNING -> IMPLEMENTING or WAITING_HUMAN."""
     _require_state(state, State.PLANNING, "on_planning_done")
     if status.strip().lower() == "needs_human":
@@ -182,7 +166,7 @@ def on_planning_done(
 def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None, conflict_source: str | None = None, conflict_head_sha: str | None = None) -> RunState:
     """Transition any active state -> ESCALATED while recording paused_from_state."""
     armed = rb.arm_conflict_review_compensation(state, source=conflict_source or "merging_conflict", head_sha=conflict_head_sha) if (state.state == State.MERGING and code == "MERGE_CONFLICT") else None
-    keep_pending = state.reverify_origin == ReverifyOrigin.MERGING_REBASE and (state.state == State.REVERIFYING or (state.state == State.QUEUED and state.resume_target_state == State.REVERIFYING))
+    keep_pending = state.reverify_origin == ReverifyOrigin.MERGING_REBASE and (state.state in {State.REVERIFYING, State.LOCAL_FIXING} or (state.state == State.QUEUED and state.resume_target_state == State.REVERIFYING))
     extra: dict[str, Any] = {"code": code}
     if armed is not None:
         extra.update(conflict_compensation_armed=True, conflict_compensation_source=armed.source, invalidated_review_head_sha=armed.invalidated_head_sha)
@@ -253,9 +237,7 @@ def on_verifying_step_done(
     return _record(nxt, state.state, State.PR_OPENING, "verifying_passed")
 
 
-def on_pr_opened(
-    state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None,
-) -> RunState:
+def on_pr_opened(state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None) -> RunState:
     _require_state(state, State.PR_OPENING, "on_pr_opened")
     if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
         raise ValueError("pr_number (>0), pr_url, and head_sha are required")
@@ -267,9 +249,7 @@ def on_pr_opened(
     return nxt
 
 
-def on_review_done(
-    state: RunState, outcome: models.CSRReviewOutcome | None, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None, needs_human_reason: str | None = None,
-) -> RunState:
+def on_review_done(state: RunState, outcome: models.CSRReviewOutcome | None, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None, needs_human_reason: str | None = None) -> RunState:
     """Advance REVIEWING -> CI_WAITING (pass), WAITING_HUMAN, or RESOLVING / ESCALATED (fail)."""
     _require_state(state, State.REVIEWING, "on_review_done")
     paths = list(evidence_paths or [])
@@ -305,9 +285,7 @@ def on_review_done(
     return nxt
 
 
-def on_resolve_done(
-    state: RunState, outcome: models.CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
-) -> RunState:
+def on_resolve_done(state: RunState, outcome: models.CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None) -> RunState:
     """Advance RESOLVING -> REVERIFYING, REVIEWING (dismissed_only), WAITING_HUMAN, or ESCALATED."""
     _require_state(state, State.RESOLVING, "on_resolve_done")
     paths = list(evidence_paths or [])
@@ -337,8 +315,9 @@ def on_resolve_done(
 
 
 def on_local_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
-    """Advance LOCAL_FIXING -> REVERIFYING(origin=RESOLVING), WAITING_HUMAN, or ESCALATED."""
-    return _finish_fix(state, expected=State.LOCAL_FIXING, origin=ReverifyOrigin.RESOLVING, tree_fp=tree_fp, status=status, fail_code="LOCAL_FIX_FAILED", event="local_fix_done", needs_human_reason=needs_human_reason, evidence_paths=evidence_paths)
+    """Advance LOCAL_FIXING -> REVERIFYING, WAITING_HUMAN, or ESCALATED."""
+    origin = ReverifyOrigin.MERGING_REBASE if state.reverify_origin == ReverifyOrigin.MERGING_REBASE else ReverifyOrigin.RESOLVING
+    return _finish_fix(state, expected=State.LOCAL_FIXING, origin=origin, tree_fp=tree_fp, status=status, fail_code="LOCAL_FIX_FAILED", event="local_fix_done", needs_human_reason=needs_human_reason, evidence_paths=evidence_paths)
 
 
 def on_reverify_done(
@@ -367,17 +346,16 @@ def on_reverify_done(
         return _record(nxt, state.state, State.REVIEWING, "reverify_passed", **comp_extra)
     if escalation_code:
         return escalate(state, escalation_code, failure_summary or f"REVERIFYING {escalation_code}", paths)
-    if state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
-        return escalate(state, "POST_REBASE_VERIFY_FAILED", failure_summary or "Post-rebase verification failed", paths)
-    if state.reverify_origin == ReverifyOrigin.RESOLVING:
-        return _route_retry(state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds", target=State.LOCAL_FIXING, event="reverify_failed_to_local_fix", failure_summary=failure_summary or "REVERIFYING failed after RESOLVING", tree_fp=tree_fp, evidence_paths=paths)
+    if state.reverify_origin in {ReverifyOrigin.MERGING_REBASE, ReverifyOrigin.RESOLVING}:
+        keep = state.reverify_origin == ReverifyOrigin.MERGING_REBASE
+        nxt = _route_retry(state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds", target=State.LOCAL_FIXING, event="reverify_failed_to_local_fix", failure_summary=failure_summary or f"REVERIFYING failed after {state.reverify_origin.value}", tree_fp=tree_fp, evidence_paths=paths, keep_pending_compensation=keep)
+        if keep and nxt.state == State.LOCAL_FIXING:
+            nxt.reverify_origin = ReverifyOrigin.MERGING_REBASE
+        return nxt
     return _route_retry(state, repo_cfg, counter="ci_fix_rounds", max_attr="max_ci_fix_rounds", target=State.CI_FIXING, event="reverify_failed_to_ci_fix", failure_summary=failure_summary or "REVERIFYING failed after CI_FIXING", tree_fp=tree_fp, evidence_paths=paths)
 
 
-def on_ci_result(
-    state: RunState, *, ci_status: CIStatus, repo_cfg: RepoConfig,
-    tree_fp: str | None = None, evidence_paths: list[str] | None = None,
-) -> RunState:
+def on_ci_result(state: RunState, *, ci_status: CIStatus, repo_cfg: RepoConfig, tree_fp: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
     """Advance CI_WAITING -> MERGING (success), CI_WAITING (pending), or CI_FIXING / ESCALATED."""
     _require_state(state, State.CI_WAITING, "on_ci_result")
     if state.head_sha and ci_status.head_sha.strip() != state.head_sha.strip():
@@ -403,18 +381,32 @@ def on_ci_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", 
 
 def on_merge_behind_rebased(
     state: RunState, *, repo_cfg: RepoConfig, head_sha: str | None = None,
-    tree_fp: str | None = None, conflict: bool = False, evidence_paths: list[str] | None = None,
+    tree_fp: str | None = None, conflict: bool = False,
+    failure_summary: str | None = None, evidence_paths: list[str] | None = None,
 ) -> RunState:
-    """Handle BEHIND auto-rebase in MERGING -> REVERIFYING(MERGING_REBASE) or ESCALATED."""
+    """Handle BEHIND auto-rebase in MERGING -> REVERIFYING, LOCAL_FIXING, or ESCALATED."""
     _require_state(state, State.MERGING, "on_merge_behind_rebased")
     paths = list(evidence_paths or [])
     if conflict:
-        return escalate(state, "MERGE_CONFLICT", "Rebase onto base branch had conflicts", paths, conflict_source="merging_rebase_conflict")
+        armed = rb.arm_conflict_review_compensation(state, source="merging_rebase_conflict")
+        nxt = _route_retry(state, repo_cfg, counter="local_fix_rounds", max_attr="max_local_fix_rounds", target=State.LOCAL_FIXING, event="merge_conflict_to_local_fix", failure_summary=failure_summary or "Rebase onto base branch had conflicts", tree_fp=tree_fp, evidence_paths=paths)
+        if armed is not None:
+            nxt.pending_conflict_review_compensation = armed
+        if nxt.state == State.LOCAL_FIXING:
+            nxt.reverify_origin, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, False, None
+        return nxt
     nxt = _route_retry(state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds", target=State.REVERIFYING, event="merge_behind_rebased", failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths)
     if nxt.state == State.REVERIFYING:
         nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
         if head_sha is not None:
             nxt.head_sha = head_sha
+    return nxt
+
+
+def on_merge_ci_pending(state: RunState, *, summary: str | None = None) -> RunState:
+    """Return MERGING -> CI_WAITING when merge-gate CI check is still PENDING."""
+    nxt = _transition(state, State.CI_WAITING, "merge_ci_pending", expected=State.MERGING)
+    nxt.last_error_summary = summary or None
     return nxt
 
 

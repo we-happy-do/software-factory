@@ -340,7 +340,7 @@ def commit_and_verify(
                 if not rebased_ok:
                     record_conflict_escalation(state, key=f"pre_verify:{head_before}:{base}")
                     log_p = ctx.store.write_log(rlog, detail)
-                    return False, commit_msg, detail, [str(log_p)], "MERGE_CONFLICT"
+                    return False, commit_msg, detail, [str(log_p)], None
                 head_after = git_ops.current_head_sha(wt)
                 record_auto_rebase(state, old_sha=head_before, new_sha=head_after, kind="pre_verify")
                 try:

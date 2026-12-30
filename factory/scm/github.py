@@ -6,7 +6,8 @@ import json
 import re
 import subprocess
 import tempfile
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,30 +17,33 @@ from factory.git_ops import GitError, check_git_credential_for_host, push_files_
 from factory.models import VALID_MERGE_METHODS, CIStatus, PRSnapshot, UploadedAsset
 from factory.scm.base import SCMError
 
-_PR_JSON_FIELDS = (
-    "number,url,state,isDraft,headRefName,baseRefName,"
-    "headRefOid,mergeable,mergeStateStatus,title,body"
-)
+_PR_JSON_FIELDS = "number,url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,title,body"
 _PR_URL_NUM_RE = re.compile(r"/pull/(\d+)\b")
 _GIST_URL_RE = re.compile(r"https://gist\.github\.com/(?:([^/\s]+)/)?([0-9a-fA-F]+)\b")
 _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)\b")
 _ACTIONS_JOB_ID_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)\b")
 _GIST_SCOPE_RE = re.compile(r"\bgist\b", re.IGNORECASE)
+_TRANSIENT_GH_RE = re.compile(
+    r"\b(?:unexpected\s+eof|eof|connection\s+reset|connection\s+refused|broken\s+pipe|"
+    r"tls\s+handshake\s+timeout|i/o\s+timeout|timed\s+out|bad\s+gateway|"
+    r"service\s+unavailable|gateway\s+timeout|http\s*50[234]|"
+    r"could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution)\b",
+    re.IGNORECASE,
+)
+_GH_RETRY_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
 _PASS_CONCLUSIONS: frozenset[str] = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 _PENDING_STATUS_STATES: frozenset[str] = frozenset({"PENDING", "EXPECTED", ""})
 _MAX_LOG_TAIL_CHARS = 8000
 
 
+def _is_transient_gh_output(proc: subprocess.CompletedProcess[str]) -> bool:
+    return proc.returncode != 0 and _TRANSIENT_GH_RE.search(f"{proc.stderr or ''}\n{proc.stdout or ''}") is not None
+
+
 class EvidenceUploadError(SCMError):
     """SCMError preserving created `gist_id` so the engine can reuse it on retry."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        gist_id: str | None = None,
-        code: str = "EVIDENCE_UPLOAD_FAILED",
-    ) -> None:
+    def __init__(self, message: str, *, gist_id: str | None = None, code: str = "EVIDENCE_UPLOAD_FAILED") -> None:
         super().__init__(message, code=code)
         self.gist_id = gist_id
 
@@ -130,21 +134,53 @@ def _classify_check_entry(entry: Mapping[str, Any]) -> tuple[str, str, str, str]
 class GitHubAdapter:
     """SCMAdapter implementation backed by the GitHub `gh` CLI and L1 `git_ops`."""
 
-    def __init__(self, *, binary: str = "gh", log_tail_lines: int = 80) -> None:
+    def __init__(self, *, binary: str = "gh", log_tail_lines: int = 80, sleep_fn: Callable[[float], None] = time.sleep) -> None:
         self.binary = binary
         self.log_tail_lines = log_tail_lines
+        self._sleep = sleep_fn
 
-    def _run_gh(self, args: list[str], *, cwd: Path | None = None, timeout: int | None = 120) -> subprocess.CompletedProcess[str]:
-        try:
-            return subprocess.run(
-                [self.binary, *args],
-                cwd=str(cwd) if cwd is not None else None,
-                capture_output=True, text=True, check=False, timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SCMError(f"gh {' '.join(args[:2])} timed out after {timeout}s", code="SCM_TIMEOUT") from exc
-        except OSError as exc:
-            raise SCMError(f"gh CLI unavailable: {exc}", code="SCM_UNAVAILABLE") from exc
+    def _run_gh(self, args: list[str], *, cwd: Path | None = None, timeout: int | None = 120, retry: bool = True) -> subprocess.CompletedProcess[str]:
+        delays = _GH_RETRY_BACKOFFS if retry else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                proc = subprocess.run([self.binary, *args], cwd=str(cwd) if cwd is not None else None, capture_output=True, text=True, check=False, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise SCMError(f"gh {' '.join(args[:2])} timed out after {timeout}s", code="SCM_TIMEOUT") from exc
+            except OSError as exc:
+                raise SCMError(f"gh CLI unavailable: {exc}", code="SCM_UNAVAILABLE") from exc
+            if attempt < len(delays) and _is_transient_gh_output(proc):
+                self._sleep(delays[attempt])
+                continue
+            return proc
+        raise AssertionError("unreachable")
+
+    def _run_gh_mutating(
+        self, args: list[str], *, cwd: Path, action: str, code: str, readback: Callable[[], Any], readback_on_any_error: bool = False
+    ) -> tuple[subprocess.CompletedProcess[str] | None, Any]:
+        """Run a mutating `gh` command; read back remote state on transient errors and retry up to 2x."""
+        def _probe() -> Any:
+            try:
+                return readback()
+            except SCMError:
+                return None
+
+        for attempt in range(len(_GH_RETRY_BACKOFFS) + 1):
+            try:
+                proc = self._run_gh(args, cwd=cwd, retry=False)
+            except SCMError as exc:
+                if exc.code == "SCM_TIMEOUT" and (found := _probe()) is not None:
+                    return None, found
+                raise
+            if proc.returncode == 0:
+                return proc, None
+            transient = _is_transient_gh_output(proc)
+            if (transient or readback_on_any_error) and (found := _probe()) is not None:
+                return None, found
+            if transient and attempt < len(_GH_RETRY_BACKOFFS):
+                self._sleep(_GH_RETRY_BACKOFFS[attempt])
+                continue
+            self._require_ok(proc, action=action, code=code)
+        raise AssertionError("unreachable")
 
     def _require_ok(self, proc: subprocess.CompletedProcess[str], *, action: str, code: str) -> None:
         if proc.returncode != 0:
@@ -231,17 +267,27 @@ class GitHubAdapter:
             raise SCMError("原 PR 已关闭、被替换、版本或正文已变化，请重试", code="PR_UPDATE_FAILED")
         if existing is not None:
             if existing.base_branch.strip().removeprefix("origin/") != norm_base:
-                raise SCMError(
-                    f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}",
-                    code="PR_BASE_MISMATCH",
-                )
+                raise SCMError(f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}", code="PR_BASE_MISMATCH")
             title_args = [] if expected_pr is not None else ["--title", title]
-            proc = self._run_gh(["pr", "edit", str(existing.number), *title_args, "--body", body], cwd=repo_root)
-            self._require_ok(proc, action="pr edit", code="PR_UPDATE_FAILED")
-            return self.get_pr_status(repo_root, existing.number)
 
-        proc = self._run_gh(["pr", "create", "--base", norm_base, "--head", head_branch, "--title", title, "--body", body], cwd=repo_root)
-        self._require_ok(proc, action="pr create", code="PR_CREATE_FAILED")
+            def _read_edited() -> PRSnapshot | None:
+                cur = self.get_pr_status(repo_root, existing.number)
+                return cur if cur.body == body and (expected_pr is not None or cur.title == title) else None
+
+            _, found = self._run_gh_mutating(
+                ["pr", "edit", str(existing.number), *title_args, "--body", body],
+                cwd=repo_root, action="pr edit", code="PR_UPDATE_FAILED", readback=_read_edited,
+            )
+            return found if found is not None else self.get_pr_status(repo_root, existing.number)
+
+        proc, found = self._run_gh_mutating(
+            ["pr", "create", "--base", norm_base, "--head", head_branch, "--title", title, "--body", body],
+            cwd=repo_root, action="pr create", code="PR_CREATE_FAILED",
+            readback=lambda: self.find_open_pr(repo_root, head_branch),
+        )
+        if found is not None:
+            return found
+        assert proc is not None
         match = _PR_URL_NUM_RE.search(proc.stdout)
         if match:
             return self.get_pr_status(repo_root, int(match.group(1)))
@@ -355,12 +401,7 @@ class GitHubAdapter:
             summary=summary,
         )
 
-    def upload_evidence(
-        self,
-        png_paths: list[Path],
-        gist_id: str | None = None,
-        description: str = "",
-    ) -> tuple[str, list[UploadedAsset]]:
+    def upload_evidence(self, png_paths: list[Path], gist_id: str | None = None, description: str = "") -> tuple[str, list[UploadedAsset]]:
         """Upload binary PNG evidence via secret Gist Git push, reusing `gist_id` if provided."""
         if not png_paths:
             raise EvidenceUploadError("png_paths must be non-empty", gist_id=gist_id)
@@ -370,93 +411,57 @@ class GitHubAdapter:
         for item in png_paths:
             resolved = Path(item).expanduser().resolve()
             if not resolved.is_file():
-                raise EvidenceUploadError(
-                    f"Evidence file not found or not a regular file: {resolved}",
-                    gist_id=target_gist_id or None,
-                )
+                raise EvidenceUploadError(f"Evidence file not found or not a regular file: {resolved}", gist_id=target_gist_id or None)
             if resolved.name in seen_names:
-                raise EvidenceUploadError(
-                    f"Duplicate evidence filename in upload batch: {resolved.name!r}",
-                    gist_id=target_gist_id or None,
-                )
+                raise EvidenceUploadError(f"Duplicate evidence filename in upload batch: {resolved.name!r}", gist_id=target_gist_id or None)
             seen_names.add(resolved.name)
             resolved_paths.append(resolved)
-        desc = description.strip() or "Software Factory UI verification evidence"
-        owner = ""
+        desc, owner = description.strip() or "Software Factory UI verification evidence", ""
 
         if not target_gist_id:
             with tempfile.TemporaryDirectory(prefix="factory-gist-init-") as tmp_dir:
                 readme = Path(tmp_dir) / "README.md"
                 readme.write_text(f"# UI Verification Evidence\n\n{desc}\n", encoding="utf-8")
-                proc = self._run_gh(["gist", "create", "--desc", desc, str(readme)], timeout=60)
+                proc = self._run_gh(["gist", "create", "--desc", desc, str(readme)], timeout=60, retry=False)
             self._require_ok(proc, action="gist create", code="EVIDENCE_UPLOAD_FAILED")
             match = _GIST_URL_RE.search(proc.stdout)
             if not match:
-                raise EvidenceUploadError(
-                    f"Could not parse gist_id from gh gist create output: {proc.stdout!r}",
-                    gist_id=None,
-                )
-            owner = (match.group(1) or "").strip()
-            target_gist_id = match.group(2).strip()
+                raise EvidenceUploadError(f"Could not parse gist_id from gh gist create output: {proc.stdout!r}", gist_id=None)
+            owner, target_gist_id = (match.group(1) or "").strip(), match.group(2).strip()
 
         if not owner:
             owner = self._resolve_login(gist_id=target_gist_id)
 
-        clone_url = f"https://gist.github.com/{target_gist_id}.git"
         try:
-            commit_sha = push_files_to_gist_repo(clone_url, resolved_paths, desc)
+            commit_sha = push_files_to_gist_repo(f"https://gist.github.com/{target_gist_id}.git", resolved_paths, desc)
         except GitError as exc:
-            raise EvidenceUploadError(
-                f"Failed to push PNG evidence to gist {target_gist_id}: {exc}",
-                gist_id=target_gist_id,
-            ) from exc
+            raise EvidenceUploadError(f"Failed to push PNG evidence to gist {target_gist_id}: {exc}", gist_id=target_gist_id) from exc
 
         assets = [
             UploadedAsset(
                 filename=path.name,
-                raw_url=(
-                    f"https://gist.githubusercontent.com/{owner}/{target_gist_id}"
-                    f"/raw/{commit_sha}/{quote(path.name)}"
-                ),
-                commit_sha=commit_sha,
-                gist_id=target_gist_id,
+                raw_url=f"https://gist.githubusercontent.com/{owner}/{target_gist_id}/raw/{commit_sha}/{quote(path.name)}",
+                commit_sha=commit_sha, gist_id=target_gist_id,
             )
             for path in resolved_paths
         ]
         return target_gist_id, assets
 
-    def merge_pr(
-        self,
-        repo_root: Path,
-        pr_number: int,
-        method: str,
-        delete_branch: bool,
-        expected_head_sha: str | None = None,
-    ) -> str:
-        """Merge a pull request using `method` and return the resulting merge commit SHA.
-
-        Note: deliberately avoids `--delete-branch` (which fails in linked worktrees);
-        the engine deletes remote/local branches after worktree cleanup.
-        """
+    def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool, expected_head_sha: str | None = None) -> str:
+        """Merge a pull request using `method` and return the resulting merge commit SHA."""
         del delete_branch
         norm_method = method.strip().lower()
         if norm_method not in VALID_MERGE_METHODS:
-            raise SCMError(
-                f"Unsupported merge method {method!r}; expected one of {sorted(VALID_MERGE_METHODS)}",
-                code="INVALID_MERGE_METHOD",
-            )
+            raise SCMError(f"Unsupported merge method {method!r}; expected one of {sorted(VALID_MERGE_METHODS)}", code="INVALID_MERGE_METHOD")
         args = ["pr", "merge", str(pr_number), f"--{norm_method}"]
         if expected_head_sha and expected_head_sha.strip():
             args.extend(["--match-head-commit", expected_head_sha.strip()])
-        proc = self._run_gh(args, cwd=repo_root)
-        if proc.returncode != 0:
-            already_merged = False
-            try:
-                already_merged = self.get_pr_status(repo_root, pr_number).state.strip().upper() == "MERGED"
-            except SCMError:
-                already_merged = False
-            if not already_merged:
-                self._require_ok(proc, action="pr merge", code="PR_MERGE_FAILED")
+
+        self._run_gh_mutating(
+            args, cwd=repo_root, action="pr merge", code="PR_MERGE_FAILED",
+            readback=lambda: True if self.get_pr_status(repo_root, pr_number).state.strip().upper() == "MERGED" else None,
+            readback_on_any_error=True,
+        )
 
         view_proc = self._run_gh(["pr", "view", str(pr_number), "--json", "mergeCommit"], cwd=repo_root)
         self._require_ok(view_proc, action="pr view mergeCommit", code="PR_MERGE_FAILED")

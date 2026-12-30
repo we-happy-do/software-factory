@@ -276,7 +276,7 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("已熔断", stale_rows["合入终检"])
         self.assertNotIn("变基后复验", stale_rows)
 
-        paused = machine.on_merge_behind_rebased(state, repo_cfg=self.cfg, conflict=True)
+        paused = machine.escalate(state, "MERGE_CONFLICT", "conflict", [])
         resumed = machine.apply_resume(paused, self.cfg, reverify=True)
         parked = park_resumed_in_queue(paused, resumed, queued_at="now", block_reason="REPO_BUSY")
         before = build_progress(parked, self.cfg)
@@ -346,10 +346,11 @@ class ProgressTests(unittest.TestCase):
         state = self.review(self.start_review())
         state = machine.on_ci_result(state, ci_status=CIStatus("old", "SUCCESS"), repo_cfg=self.cfg)
         state = machine.on_merge_behind_rebased(state, repo_cfg=self.cfg, head_sha="rebased")
+        no_local_fix = replace(self.cfg, budgets=replace(self.cfg.budgets, max_local_fix_rounds=0))
         failed = machine.on_reverify_done(
-            state, passed=False, repo_cfg=self.cfg, head_sha="rebased", failure_summary="check failed",
+            state, passed=False, repo_cfg=no_local_fix, head_sha="rebased", failure_summary="check failed",
         )
-        self.assertEqual(failed.escalation.code, "POST_REBASE_VERIFY_FAILED")
+        self.assertEqual(failed.escalation.code, "BUDGET_EXHAUSTED")
 
         resumed = machine.apply_resume(failed, self.cfg, reverify=True)
         self.assertEqual(resumed.reverify_origin, ReverifyOrigin.MERGING_REBASE)

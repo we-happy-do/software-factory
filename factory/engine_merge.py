@@ -138,7 +138,10 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         if not rebased_ok:
             record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
             log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
-            return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=True, evidence_paths=[str(log_p)])
+            return machine.on_merge_behind_rebased(
+                state, repo_cfg=ctx.repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),
+                conflict=True, failure_summary=detail, evidence_paths=[str(log_p)],
+            )
         head_after = git_ops.current_head_sha(wt)
         record_auto_rebase(state, old_sha=local_head, new_sha=head_after, kind="merging_rebase")
         nxt = machine.on_merge_behind_rebased(
@@ -153,7 +156,10 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         ci = ctx.scm.get_ci_status(wt, state.pr_number, local_head)
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
-    if ci.state.strip().upper() != "SUCCESS":
+    ci_state = ci.state.strip().upper()
+    if ci_state == "PENDING":
+        return machine.on_merge_ci_pending(state, summary=ci.summary)
+    if ci_state != "SUCCESS":
         return machine.escalate(state, "MERGE_GATE_CI_NOT_GREEN", f"CI state is {ci.state!r}: {ci.summary}", [])
 
     try:

@@ -1080,14 +1080,19 @@ class TestPhaseConcurrencyE2E(unittest.TestCase):
                 raise AssertionError(f"Unexpected stage {stage} (CSR must not be dispatched!)")
 
             runner_c = _StubRunner(_conflict_handler)
-            eng_c = FactoryEngine(
-                store_c, repo_cfg, runner_c, scm_c,
-                sleep_fn=lambda _: None, queue_dir=queue_dir, phase_locks=phase_locks,
-            )
-            esc_c = eng_c.run_until_pause()
+            prev_dev_rounds = repo_cfg.budgets.max_dev_fix_rounds
+            repo_cfg.budgets.max_dev_fix_rounds = 0
+            try:
+                eng_c = FactoryEngine(
+                    store_c, repo_cfg, runner_c, scm_c,
+                    sleep_fn=lambda _: None, queue_dir=queue_dir, phase_locks=phase_locks,
+                )
+                esc_c = eng_c.run_until_pause()
+            finally:
+                repo_cfg.budgets.max_dev_fix_rounds = prev_dev_rounds
             self.assertEqual(esc_c.state, State.ESCALATED)
             assert esc_c.escalation is not None
-            self.assertEqual(esc_c.escalation.code, "MERGE_CONFLICT")
+            self.assertEqual(esc_c.escalation.code, "BUDGET_EXHAUSTED")
             self.assertEqual(runner_c.launch_count_for_stage("reviewing"), 0)
             self.assertEqual(esc_c.concurrency_metrics.conflict_escalation_count, 1)
             self.assertEqual(esc_c.concurrency_metrics.auto_rebase_count, 0)
