@@ -208,8 +208,27 @@ class DispatchTests(unittest.TestCase):
             self.assertIn(line, msg)
             self.assertIn(line, payload["progress"]["tables"])
 
+    def test_first_binding(self):
+        engine, dispatch, st = self.planning_dispatch()
+        st.worktree_path = "/checkout"
+        st.management_mode = "project"
+        dispatch.submit(st)
+        st.active_agent = ActiveAgentRef("first-agent", st.state, dispatch_token=st.run_id)
+        st.paseo_workspace = PaseoWorkspace(
+            st.run_id, "target", "/main", st.worktree_path, "新工作区", phase="bound",
+            project_id="project", workspace_id="workspace-123", receipt_id="workspace-123",
+            agent_ids=["first-agent"], dispatch_tokens={"first-agent": st.run_id},
+        )
+        dispatch.observe(st, Observation("alive", "agent", "running", fresh=True, consistent=True))
+        st.paseo_workspace.title = "later"
+        dispatch.close()
+        [(_, msg, _)] = engine.runner.sent_messages
+        self.assertIn("新工作区", msg)
+        self.assertIn("workspace-123", msg)
+
     def test_existing_binding_must_still_match_when_inspected(self):
-        for change in ({}, {"phase": "creating"}, {"receipt_id": "changed"}, {"agent_ids": []}):
+        for change in ({}, {"phase": "creating"}, {"receipt_id": "changed"}, {"agent_ids": []},
+                       {"dispatch_tokens": {"inspected-id": "changed"}}):
             with self.subTest(change=change):
                 engine, dispatch, st = self.planning_dispatch()
                 st.worktree_path = "/checkout"

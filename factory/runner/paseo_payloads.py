@@ -197,7 +197,7 @@ def agent(row: Row, home: str) -> Agent:
     )
 
 
-def check_inspect_fields(agent: Agent, raw: dict[str, Any]) -> None:
+def check_inspect_fields(agent: Agent, raw: dict[str, Any], *, stopping: bool = False) -> None:
     # An individual stage may already be archived before its workspace.
     closed = bool(agent.archived_at)
     expected = {
@@ -213,6 +213,10 @@ def check_inspect_fields(agent: Agent, raw: dict[str, Any]) -> None:
         "waitingOn": agent.waiting_on,
         "backgroundWork": agent.background_work,
     }
+    if stopping and agent.status in {"initializing", "running"}:
+        pending = field_value(raw, "PendingPermissions", "pendingPermissions", "pending_permissions")
+        if isinstance(pending, list):
+            expected["pendingPermissions"] = pending
     expected = {k.lower(): value for k, value in expected.items()}
     expected["state"] = agent.status
     for key, value in raw.items():

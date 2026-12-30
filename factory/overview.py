@@ -79,9 +79,10 @@ def _row(st, intake, cfg, path, args, entries):
 
     # Free-form diagnostics can contain other sessions' blocker IDs and paths.
     public = replace(st, escalation=None, last_error_summary=None)
-    if leased and not (obs.worker == "alive" and obs.fresh and obs.consistent and obs.action == "setup"):
-        obs = Observation(fresh=True, consistent=True, queue_reason="lease", observed_at=entry.dispatched_at)
     execution = describe_execution(public, obs)
+    if leased and execution.actor == "queue":
+        obs = Observation(fresh=True, consistent=True, queue_reason="lease", observed_at=entry.dispatched_at)
+        execution = describe_execution(public, obs)
     proof = TargetProof(parent=obs.parent) if execution.agent_id else None
     issue = None
     if cleanup:

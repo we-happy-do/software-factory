@@ -34,6 +34,22 @@ def directory(path: Path) -> Iterator[int]:
         os.close(fd)
 
 
+def _normalized(path: Path) -> Path:
+    absolute = path.expanduser().absolute()
+    if ".." in absolute.parts:
+        # Check even components cancelled by ".." before using the canonical path.
+        current = Path(absolute.anchor)
+        for part in absolute.parts[1:]:
+            if part == "..":
+                with directory(current):
+                    pass
+                current = current.parent
+            else:
+                current /= part
+        return current
+    return absolute
+
+
 def read_object(fd: int, name: str) -> dict:
     if "/" in name or not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
         raise ValueError("invalid file")
@@ -59,7 +75,7 @@ def _read(path: Path, *, required: bool = False) -> dict:
 
 
 def _registry(config: Path | None) -> dict:
-    path = config or registry.DEFAULT_USER_CONFIG_PATH
+    path = _normalized(config or registry.DEFAULT_USER_CONFIG_PATH)
     data = _read(path, required=True)
     registry._validate_registry_envelope(data, path)
     return data
@@ -67,7 +83,7 @@ def _registry(config: Path | None) -> dict:
 
 def queue_entries(config: Path | None) -> dict[str, QueueRegistryEntry]:
     defaults = _registry(config).get("defaults") or {}
-    queue = QueueStore(resolve_queue_dir(_parse_defaults_queue(defaults), config, follow_symlinks=False))
+    queue = QueueStore(resolve_queue_dir(_parse_defaults_queue(defaults), _normalized(config) if config else None, follow_symlinks=False))
     return queue.load_registry(reader=_read)
 
 
@@ -133,7 +149,7 @@ def iter_managed_runs(
             raw = entry["root"]
             if not isinstance(raw, str) or not raw.strip() or not name.strip():
                 raise ValueError("invalid registration")
-            root = Path(raw).expanduser().absolute()
+            root = _normalized(Path(raw))
             # An alias selects a root. It must not change the root's configuration.
             roots.setdefault(root, name)
             if name == repo:

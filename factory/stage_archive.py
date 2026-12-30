@@ -199,6 +199,12 @@ def decide_archives(st: RunState, previous: State, history_size: int) -> None:
         )
         if not routed or row.stage != previous:
             continue
+        if previous == State.REVIEWING and not row.status and (
+            (transition.get("event"), st.state) in {
+                ("review_passed", State.CI_WAITING), ("review_failed", State.RESOLVING),
+            }
+        ):
+            row.status = "completed"
         success = row.status in {"passed", "completed", "ok"} or (
             previous == State.RESOLVING and row.status in {"resolved", "dismissed_only", "no_actionable_changes"}
         )
@@ -265,8 +271,11 @@ def _reconcile_one(store: RunStore, cfg: RepoConfig, st: RunState, runner: Agent
         runner.archive(row.agent_id)
         row.paseo = "confirmed"
         return
-    before = _observe(store, cfg, st, runner, row)
-    if not before.archived_at and not row.receipt:
+    _check_run(store, st, cfg, runner)
+    before, = [agent for agent in _inventory(st, runner) if agent.id == row.agent_id]
+    if before.archived_at or row.receipt:
+        before = _observe(store, cfg, st, runner, row)
+    else:
         if before.status != "idle" or st.paseo_workspace.archive_status not in {"pending", "failed"}:
             raise ValueError("Not idle")
         row.paseo = "archiving"

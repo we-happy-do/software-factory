@@ -284,6 +284,11 @@ def _run_guarded(
             proc.stdout.close()
 
 
+def _notify_started(callback: Callable[[int], None], pid: int) -> None:
+    with contextlib.suppress(Exception):
+        callback(pid)
+
+
 def run_logged_command(
     cmd: list[str],
     cwd: Path,
@@ -309,6 +314,7 @@ def run_logged_command(
 
     with target_log.open("wb") as log_file:
         proc: subprocess.Popen[bytes] | None = None
+        observer = None
         try:
             if guard_fds:
                 returncode, timed_out = _run_guarded(cmd, cwd, env, log_file, timeout_sec, guard_fds, on_started)
@@ -317,12 +323,15 @@ def run_logged_command(
                     cmd, cwd=cwd, env=env, stdout=log_file, stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+                deadline = time.monotonic() + timeout_sec
                 with _ACTIVE_PGIDS_LOCK:
                     _ACTIVE_PGIDS.add(proc.pid)
                 if on_started is not None:
                     with contextlib.suppress(Exception):
-                        on_started(proc.pid)
-                returncode = proc.wait(timeout=timeout_sec)
+                        thread = threading.Thread(target=_notify_started, args=(on_started, proc.pid))
+                        thread.start()
+                        observer = thread
+                returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
         except OSError as exc:
             returncode = 126 if isinstance(exc, PermissionError) else 127
             marker = f"\n[factory:cmd_runner] Failed to execute command {cmd[0]!r}: {exc}\n"
@@ -348,6 +357,9 @@ def run_logged_command(
             if proc is not None:
                 with _ACTIVE_PGIDS_LOCK:
                     _ACTIVE_PGIDS.discard(proc.pid)
+            # Finish publication before the caller clears the observation.
+            if observer is not None:
+                observer.join()
 
     elapsed = max(0.0, time.monotonic() - t0)
     tail = _read_tail(target_log, tail_lines)

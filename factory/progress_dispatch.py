@@ -35,7 +35,10 @@ def _binding_valid(st: RunState) -> bool:
         binding.phase == "bound" and not binding.error and binding.run_id == st.run_id
         and binding.path and binding.path == st.worktree_path
         and binding.workspace_id and binding.workspace_id == binding.receipt_id
-        and (not active or (active.dispatch_token and binding.agent_ids.count(active.agent_id) == 1))
+        and (not active or (
+            active.dispatch_token and binding.agent_ids.count(active.agent_id) == 1
+            and binding.dispatch_tokens.get(active.agent_id, active.dispatch_token) == active.dispatch_token
+        ))
     )
 
 
@@ -122,6 +125,8 @@ class ProgressDispatch:
                     if (first.actor, first.action, first.agent_id) != (view.actor, view.action, view.agent_id):
                         item.expire()
                 elif monotonic() < item.deadline and view.confidence == "confirmed":
+                    if view.agent_id and item.state.paseo_workspace is None:
+                        item.state.paseo_workspace = deepcopy(st.paseo_workspace)
                     item.proof = proof
                     item.evidence = view
                     item.ready.set()

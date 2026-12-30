@@ -77,7 +77,7 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 
 `overview` 只读枚举已登记主仓。默认按发起会话精确过滤，缺少身份时提示指定 `--repo` 或 `--all`，不猜测项目。指定项目或全局查询需用户明确要求。`--pending` 查看待处理任务，`--history` 包括历史，`--budgets` 列出五项额度。发起会话保持不变，改绑和关闭只影响收件人。同名任务以项目和运行目录区分。
 
-配置 `notifications.management_mode` 支持 `conversation` 和 `project`。前者是新任务默认值，消息先列主体，后者先列项目工作区定位。旧状态没有该字段时按项目展示。顶层 `management_mode` 在同一层配置中优先。阶段归档独立配置 `runner.archive_agent_on_done`，默认为 `false`。初始化可用 `--management-mode`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖，旧任务未保存归档选项时按原配置。切换视图不迁移任务。
+配置 `notifications.management_mode` 支持 `conversation` 和 `project`。前者是新任务默认值，消息先列主体，后者先列项目工作区定位。旧状态没有该字段时按项目展示。顶层 `management_mode` 在同一层配置中优先。阶段归档独立配置 `runner.archive_agent_on_done`，默认为 `false`。初始化可用 `--management-mode`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖，旧任务未保存归档选项时使用恢复时生效的仓库配置。恢复前请核对归档开关，升级后启用归档也会影响旧任务的后续阶段。切换视图不迁移任务。
 
 查看 `status --run` 的 `execution` 与 `navigation`。只有证据新鲜且与当前轮次一致时才按已确认主体汇报，`starting`、`awaiting_receipt`、`last_seen` 和 `unknown` 不代表某个代理仍在工作。原生父 ID 比对固定的发起会话。主仓项目复用、独立可见工作区、跨阶段绑定及两端快捷入口须分别核验，离线用例无法证明客户端支持。手机和桌面的代理、工作区入口均未实测放行，当前使用文本定位。通过 `navigation.location` 在原 daemon 核对项目、工作区、阶段和完整代理 ID。禁止按标题猜测对象、拼接链接或以展示结果授权控制操作。
 

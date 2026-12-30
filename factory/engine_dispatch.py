@@ -101,7 +101,9 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
         _check_inspection(state, inspected, agent.id, agent.labels)
         if stopping:
             try:
-                check_inspect_fields(agent, inspected.raw)
+                if inspected.status.lower() != agent.status.lower():
+                    raise _uncertain(state)
+                check_inspect_fields(agent, inspected.raw, stopping=True)
             except ValueError:
                 raise _uncertain(state) from None
         if settled:
@@ -290,9 +292,8 @@ class StageDispatcher:
                 verify_cleanup_binding(state, self.repo_cfg, self.runner)
             self.runner.stop(aid)
             if isinstance(self.runner, PaseoRunner):
-                check = self.runner.inspect(aid)
-                _check_inspection(state, check, aid)
-                if check.status.lower() not in _SETTLED:
+                stopped, check = _reconcile(state, self.runner, stopping=True)
+                if stopped.agent_id != aid or check.status.lower() not in _SETTLED:
                     return
             state.active_agent = None
         except RunnerError:

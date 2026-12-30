@@ -33,7 +33,16 @@ def worker(root, channel, guarded):
             channel.send("waiting")
             channel.recv()
 
-        cmd = [sys.executable, "-c", "import os;open('pid','w').write(str(os.getpid()));open('gate').read()"]
+        cmd = [sys.executable, "-c", """
+import os, time
+from pathlib import Path
+Path("pid").write_text(str(os.getpid()))
+deadline = time.monotonic() + 10
+while not Path("gate").exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(1)
+    time.sleep(.01)
+"""]
         cfg = RepoConfig(name="test", root=str(root), commands={"verify": cmd})
         cfg.queue.max_concurrent_verifications = 1
         ctx = SimpleNamespace(store=store, repo_cfg=cfg, probe=probe, sleep_fn=wait,
@@ -60,14 +69,54 @@ class ExecutionProbeTests(unittest.TestCase):
     def status(self):
         return load_run_status(self.root, config_path=self.root / "repos.json")["execution"]
 
+    def test_observation_cannot_extend_timeout(self):
+        result = run_logged_command(
+            [sys.executable, "-c", "import time; time.sleep(.35); open('late','w').close()"],
+            self.root, self.root / "log", timeout_sec=.15, on_started=lambda _: time.sleep(.55),
+        )
+        self.assertTrue(result.timed_out)
+        self.assertFalse((self.root / "late").exists())
+
+    def test_setup_after_group_wait(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        from factory.engine_stages import handle_workspace_ready
+        from factory.execution_probe import ExecutionProbe, read_observation
+        from tests.test_engine_e2e import _create_temp_git_env, _seed_frozen_run
+
+        _, repo, _ = _create_temp_git_env(self.root)
+        store, _, st = _seed_frozen_run(repo, ui_touched=False)
+        st.state = State.QUEUED
+        cfg = RepoConfig(name="test", root=str(repo), workspace_setup=[["true"]])
+        ctx = SimpleNamespace(store=store, intake=store.load_intake(), repo_cfg=cfg, probe=ExecutionProbe(store),
+                              save_state=store.save_state, sync_skills_script=None)
+
+        @contextmanager
+        def after_wait(*_):
+            ctx.probe.clear()
+            yield ()
+
+        seen = []
+
+        def install(*args, **kwargs):
+            seen.append(read_observation(store, st).action)
+
+        with store.acquire_lock(), patch("factory.engine_stages.hold_operation", after_wait), patch(
+            "factory.git_ops._run_setup_command", install
+        ):
+            handle_workspace_ready(ctx, st)
+        self.assertEqual(seen, ["setup"])
+
     def test_detail(self):
         status = load_run_status(self.root, config_path=self.root / "repos.json")
         self.assertIn("execution", status)
         self.assertEqual(status["management_mode"], "conversation")
 
     def test_guarded_verify_is_live_only_with_child(self):
-        os.mkfifo(self.root / "gate")
+        gate = self.root / "gate"
         for guarded in (True, False):
+            gate.unlink(missing_ok=True)
             parent, child = multiprocessing.Pipe()
             proc = multiprocessing.get_context("spawn").Process(target=worker, args=(self.root, child, guarded))
             locks = PhaseLockManager(self.root / "locks")
@@ -98,13 +147,13 @@ class ExecutionProbeTests(unittest.TestCase):
                 if guarded:
                     proc.kill()
                 else:
-                    with (self.root / "gate").open("w"):
-                        pass
+                    gate.touch()
                     self.assertTrue(parent.poll(5))
                     self.assertTrue(parent.recv())
                     self.assertNotEqual(self.status()["confidence"], "confirmed")
                     parent.send(True)
             finally:
+                gate.touch()
                 parent.close()
                 proc.join(2)
                 if proc.is_alive():

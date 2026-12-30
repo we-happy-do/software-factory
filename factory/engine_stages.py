@@ -67,6 +67,13 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
     existing = Path(state.worktree_path) if state.worktree_path and not state.created_worktree_by_factory else None
     base = base_branch_for(state, ctx.repo_cfg)
 
+    @contextlib.contextmanager
+    def setup_guard(wt: Path):
+        with hold_operation(ctx, wt, state, "workspace_setup") as fds:
+            if ctx.probe:
+                ctx.probe.record(state, "setup")
+            yield fds
+
     def record_ownership(workspace: git_ops.WorkspaceResult) -> None:
         # Setup can block or be interrupted. Keep the stage retryable until it succeeds.
         state.worktree_path = str(workspace.worktree_path)
@@ -81,7 +88,7 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
                 existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
                 workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
                 on_worktree=record_ownership,
-                setup_guard=lambda wt: hold_operation(ctx, wt, state, "workspace_setup"),
+                setup_guard=setup_guard,
             )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])

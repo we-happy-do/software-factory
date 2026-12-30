@@ -152,6 +152,18 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(self.h.read_run_events()), 1)
         return cfg
 
+    def test_archive_inspection_budget(self):
+        from factory.stage_archive import reconcile_archives
+
+        cfg = self.interrupt(False)
+        state = self.store.load_state()
+        with patch.dict(os.environ, self.h.make_env(), clear=True):
+            runner, _ = _build_runtime_adapters(cfg)
+            with patch.object(runner, "inspect", wraps=runner.inspect) as inspect:
+                reconcile_archives(self.store, cfg, state, runner)
+        self.assertEqual(state.stage_archives[0].paseo, "confirmed")
+        self.assertEqual(inspect.call_count, 2)
+
     def test_crash_before_command_then_drift_blocks_archive(self):
         from factory.stage_archive import reconcile_archives
         cfg = self.interrupt(False)
@@ -239,6 +251,20 @@ class ArchiveTests(unittest.TestCase):
 
 
 class ArchiveDecisionTests(unittest.TestCase):
+    def test_review_without_status(self):
+        from factory.archive_models import StageArchive
+        from factory.models import RunState
+        from factory.stage_archive import decide_archives
+
+        for target, event, expected in ((State.CI_WAITING, "review_passed", "eligible"),
+                                        (State.RESOLVING, "review_failed", "eligible"),
+                                        (State.ESCALATED, "escalate", "held")):
+            row = StageArchive("agent", State.REVIEWING, None, 1, "ws", "token", "path", "hash", "", "reviewing")
+            st = RunState("run", "repo", target, stage_archives=[row])
+            st.history = [{"from": "REVIEWING", "to": target.value, "event": event}]
+            decide_archives(st, State.REVIEWING, 0)
+            self.assertEqual(row.decision, expected)
+
     def test_automatic_rework_requires_evidence_and_real_transition(self):
         from factory.archive_models import StageArchive
         from factory.models import RunState

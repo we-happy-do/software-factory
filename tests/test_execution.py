@@ -100,6 +100,8 @@ class ExecutionTests(unittest.TestCase):
             paused = machine.escalate(st, code, "crash", [])
             resumed = machine.apply_resume(paused, RepoConfig("repo", "/tmp"))
             queued = queue_scheduler.park_resumed_in_queue(paused, resumed, queued_at="now")
+            for _ in range(2):
+                queued = queue_scheduler.enqueue_run(queued, queued_at="later")
             current = queue_scheduler.activate_queued_resume(queued)
             self.assertEqual(describe_execution(current, LIVE).agent_id, "id")
             current.history.insert(0, {"from": "IMPLEMENTING", "to": "VERIFYING"})

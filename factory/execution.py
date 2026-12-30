@@ -114,6 +114,9 @@ def _matches(st: RunState) -> bool:
     while 0 < ref.round_num < number:
         if edges and edges[-1].get("event") == "activate_queued_resume":
             activate = edges.pop()
+            while (edges and edges[-1].get("event") == "enqueue_run"
+                   and edges[-1].get("from") == edges[-1].get("to") == "QUEUED"):
+                edges.pop()
             park = edges.pop() if edges else {}
             if (activate.get("to") != st.state.value or activate.get("from") != "QUEUED"
                     or park.get("event") != "park_resumed_in_queue" or park.get("to") != "QUEUED"
@@ -167,10 +170,15 @@ def describe_execution(st: RunState, obs: Observation) -> ExecutionView:
         return view("unknown", "派发记录冲突", "unknown")
     live = obs.worker == "alive" and obs.consistent and obs.fresh
     if stage == State.QUEUED:
+        if live and st.phase_wait and obs.action == st.phase_wait.kind and obs.action in WAIT_LABELS:
+            return view("resource", f"等待{WAIT_LABELS[obs.action]}")
         if live and obs.action == "setup":
             return view("factory", "正在准备工作区")
-        reason = obs.queue_reason if obs.fresh and obs.consistent and obs.queue_reason else st.queue_block_reason
-        return view("queue", _QUEUE.get(reason, "排队"))
+        if obs.fresh and obs.consistent and obs.queue_reason:
+            return view("queue", _QUEUE.get(obs.queue_reason, "排队"))
+        if st.queue_block_reason:
+            return view("queue", _QUEUE.get(st.queue_block_reason, "排队"), "last_seen")
+        return view("queue", "排队")
     if stage == State.DESIGNING:
         return view("human", "前台设计")
     expected = _expected(st)

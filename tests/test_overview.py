@@ -70,6 +70,34 @@ class OverviewTest(unittest.TestCase):
             row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
             self.assertEqual(row["execution"]["action"], "已取得调度租约，等待启动" if leased else "等待同仓任务")
             self.assertEqual(row["pending"], not leased)
+            self.assertEqual(row["execution"]["confidence"], "confirmed" if leased else "last_seen")
+
+    def test_live_wait_with_lease(self):
+        from factory.concurrency_models import PhaseWaitState
+        from factory.execution_probe import ExecutionProbe
+
+        wait = PhaseWaitState("WAITING_GROUP_LOCK")
+        path = self.create("one", "q", State.QUEUED, phase_wait=wait)
+        self.queue.save_registry([QueueRegistryEntry("q", "one", str(path),
+                                                     dispatched_pid=os.getpid(), dispatched_at="recent")])
+        store = RunStore(path)
+        with store.acquire_lock():
+            ExecutionProbe(store).record(store.load_state(), wait.kind)
+            row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
+            self.assertEqual(row["execution"]["actor"], "resource")
+        row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
+        self.assertIn("租约", row["execution"]["action"])
+
+    def test_parent_components(self):
+        data = json.loads(self.cfg.read_text())
+        data["repos"]["one"]["root"] = str(self.base / "two/../one")
+        self.cfg.write_text(json.dumps(data))
+        self.cfg = self.base / "one/../repos.json"
+        row = next(r for r in self.overview("--repo", "one")["runs"] if r["run_id"] == "a")
+        self.assertEqual(row["run_dir"], str(self.base / "one/.factory/runs/a"))
+        (self.base / "link").symlink_to(self.base / "one")
+        self.cfg = self.base / "link/../repos.json"
+        self.assertEqual(self.overview(success=False)["error_code"], "CONFIG_UNAVAILABLE")
 
     def test_pending_after_workspace_cleanup(self):
         from factory.archive_models import StageArchive
@@ -139,8 +167,15 @@ class OverviewTest(unittest.TestCase):
         self.create("two", "lease", State.DESIGN_FROZEN)
         self.queue.save_registry([QueueRegistryEntry("lease", "one", str(warm),
                                                      dispatched_pid=12, dispatched_at="recent")])
-        (self.base / "two/.factory/runs/a/execution.json").symlink_to(self.base / "outside")
-        rows = self.overview()["runs"]
+        from factory.execution_probe import read_observation
+
+        target = self.base / "outside/marker.json"
+        target.write_text('{"external":true}')
+        (self.base / "two/.factory/runs/a/execution.json").symlink_to(target)
+        with patch("factory.overview.read_observation", wraps=read_observation) as read:
+            rows = self.overview()["runs"]
+        self.assertEqual([call.kwargs["data"] for call in read.call_args_list
+                          if call.args[1].repo_name == "two" and call.args[1].run_id == "a"], [None])
         self.assertEqual([r["project"] for r in rows if r["run_id"] == "lease"], ["one"])
         self.assertEqual([r["execution"]["actor"] for r in rows
                           if r["project"] == "two" and r["run_id"] == "a"], ["unknown"])
