@@ -179,8 +179,12 @@ class CleanupTests(unittest.TestCase):
         return int((self.directory / "supervisor.pid").read_text())
 
     def test_supervisor_signal(self):
-        os.kill(self.start_supervised(), signal.SIGTERM)
+        from tests.test_cli_e2e import _wait_for_pid_exit
+
+        pid = self.start_supervised()
+        os.kill(pid, signal.SIGTERM)
         self.h.wait_for_run_settled(self.directory, {State.ABORTED}, timeout=8)
+        self.assertTrue(_wait_for_pid_exit(pid))
         self.check_done()
 
     def test_concurrent_cli_abort(self):
@@ -477,7 +481,7 @@ class CleanupTests(unittest.TestCase):
         with (
             self.store.acquire_lock(),
             patch.dict(os.environ, self.h.make_env(), clear=True),
-            patch("factory.engine_cleanup.verify_binding", side_effect=SystemExit),
+            patch("factory.engine_cleanup.verify_cleanup_binding", side_effect=SystemExit),
         ):
             self.store.save_state(state)
             with self.assertRaises(SystemExit):
@@ -546,7 +550,10 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(external.is_dir())
         self.assertEqual(self.store.load_state().paseo_workspace.archive_status, "done")
         agent = next((self.h.state_dir / "agents").glob("*.json"))
-        self.assertTrue(json.loads(agent.read_text())["archivedAt"])
+        # Frozen off at init. Config drift and a human pause cannot authorize stage archive.
+        self.assertFalse((self.h.state_dir / "agent-archive.jsonl").exists())
+        self.assertEqual(json.loads(agent.read_text())["status"], "closed")
+        self.assertEqual(self.store.load_state().stage_archives, [])
 
     def test_user_arriving_during_member_check_prevents_archive(self):
         state = self.pause()

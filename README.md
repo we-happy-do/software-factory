@@ -81,6 +81,12 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 ## 在 Paseo 中找任务
 
+从 home_repo 或其他发起会话运行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli overview`。默认按 `PASEO_AGENT_ID` 匹配最初发起者，跨已登记项目展示在途、暂停或熔断的任务。缺身份返回 `SCOPE_REQUIRED`，由用户明确选择 `--repo <repo>` 或 `--all`，两者都可看到其他会话的任务。加 `--pending` 筛查暂停、熔断、排队受阻和终态待清理，`--budgets` 查五项已用、上限与余额，`--history` 纳入历史。结果标记 `partial` 时检查 `warnings`，勿据此断言没有任务。
+
+依照[配置模板](./config/repos.example.json)设置 `notifications.management_mode`，新任务默认 `conversation`，回调先列主体再列定位。选 `project` 则先列定位，可继续用 `status --repo`。视图不改变任务归属、执行目录或查询权限。默认关闭 `runner.archive_agent_on_done`，启用后仅在结果、后继状态和归属可核实时归档完成的阶段代理。`init` 可传 `--management-mode project`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖配置，选择随任务保存。
+
+总览和 `status --run` 的 `execution` 表明执行主体、动作和证据可信度。只把 `confirmed` 当作当前确认，等待回执、上次观测和预期动作均不可当作仍在运行。手机、桌面快捷入口尚未实测放行，按 `navigation.location` 文本定位，再核对完整 ID。升级、回退与客户端验收见[运行器说明](./docs/wiki/runner-and-superpowers.md)和[隔离验收规程](./docs/wiki/verification-and-ci.md)。
+
 新 run 首次派发时按目标 Git 主仓的规范路径归组，沿用项目自定义名称。每个 run 独占一个可见的「🏭 需求短标题」工作区，同名时追加短标识。各阶段在该 run 的 worktree 中启动独立 Agent。可用标签 `factory_run=<run_id>` 查找，或看 `status --run` 的这些字段（示例节选）：
 
 ```json
@@ -101,9 +107,9 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
 
-**开 PR 前**
+**开 PR 前**（节选，已确认规划代理）
 
-[factory-notify] PROGRESS · demo · Add toolbar filter presets · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
@@ -124,9 +130,15 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
 
-**开 PR 后**
+审查返工：人工追加 +0 · 冲突补偿 +0
 
-[factory-notify] PROGRESS · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
+主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+
+定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+
+**开 PR 后**（节选）
+
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |

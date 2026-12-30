@@ -141,6 +141,8 @@ def _review(ctx: StageContext, state: RunState, cp: Doc, folder: str, request: D
         ctx.save_state(state)
         return raw
 
+    if ctx.probe:
+        ctx.probe.clear()
     outcome = ctx.dispatch_agent(state, state.state, _VISUAL, seq, validator=persist,
                                  human_decision=state.pending_human_decision, ui_review_ref=str(root / ref))
     if isinstance(outcome, RunState):
@@ -181,6 +183,8 @@ def _repair_scope(ctx: StageContext, state: RunState, cp: Doc) -> RunState | Non
         or active.result_path != str(expected)
     )):
         raise ValueError("清单补审基点或会话已变化，请 --reverify")
+    if ctx.probe:
+        ctx.probe.clear()
     outcome = ctx.dispatch_agent(state, state.state, audit, seq, human_decision=state.pending_human_decision)
     if isinstance(outcome, RunState):
         return outcome

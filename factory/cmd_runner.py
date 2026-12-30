@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import signal
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -222,22 +223,52 @@ def clean_subprocess_env(
 
 def _run_guarded(
     cmd: list[str], cwd: Path, env: dict[str, str], log: BinaryIO,
-    timeout_sec: int, guard_fds: tuple[int, ...],
+    timeout_sec: int, guard_fds: tuple[int, ...], on_started: Callable[[int], None] | None,
 ) -> tuple[int, bool]:
     """Closing the sole writer requests cancellation without killing the lock owner."""
     script = Path(__file__).resolve().with_name("command_guard.py")
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(script), str(read_fd), str(timeout_sec), *cmd],
-            cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=log,
-            pass_fds=(*guard_fds, read_fd), start_new_session=True,
-        )
+    with contextlib.ExitStack() as stack:
+        read_fd, write_fd = os.pipe()
+        reader = stack.enter_context(os.fdopen(read_fd, "rb"))
+        writer = stack.enter_context(os.fdopen(write_fd, "wb"))
+
+        def launch(*ready: int) -> subprocess.Popen[bytes]:
+            extra = ["--ready", str(ready[0])] if ready else []
+            return subprocess.Popen(
+                [sys.executable, "-I", str(script), str(read_fd), *extra, str(timeout_sec), *cmd],
+                cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=log,
+                pass_fds=(*guard_fds, *ready, read_fd), start_new_session=True,
+            )
+
+        if on_started is not None:
+            optional = stack.enter_context(contextlib.ExitStack())
+            try:
+                r, w = os.pipe()
+            except OSError:
+                on_started = None
+            else:
+                optional.callback(os.close, r)
+                sender = optional.enter_context(os.fdopen(w, "wb"))
+                try:
+                    proc = launch(w)
+                except OSError as exc:
+                    if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                        raise
+                    # No guard started. Release the optional pair before retrying.
+                    optional.close()
+                    on_started = None
+        if on_started is None:
+            proc = launch()
         assert proc.stdout is not None
         try:
             reader.close()
             with _ACTIVE_PGIDS_LOCK:
                 _ACTIVE_GUARD_WRITERS.add(writer)
+            if on_started is not None:
+                sender.close()
+                with contextlib.suppress(Exception):
+                    if raw := os.read(r, 32):
+                        on_started(int(raw))
             rc = proc.wait()
             status = proc.stdout.read().strip()
             if status == b"timeout":
@@ -262,6 +293,7 @@ def run_logged_command(
     timeout_sec: int = 1800,
     tail_lines: int = 40,
     guard_fds: tuple[int, ...] = (),
+    on_started: Callable[[int], None] | None = None,
 ) -> CommandResult:
     """Run a command with stdout+stderr redirected to `log_path`, returning exit code and tail."""
     if not cmd:
@@ -279,7 +311,7 @@ def run_logged_command(
         proc: subprocess.Popen[bytes] | None = None
         try:
             if guard_fds:
-                returncode, timed_out = _run_guarded(cmd, cwd, env, log_file, timeout_sec, guard_fds)
+                returncode, timed_out = _run_guarded(cmd, cwd, env, log_file, timeout_sec, guard_fds, on_started)
             else:
                 proc = subprocess.Popen(
                     cmd, cwd=cwd, env=env, stdout=log_file, stderr=subprocess.STDOUT,
@@ -287,6 +319,9 @@ def run_logged_command(
                 )
                 with _ACTIVE_PGIDS_LOCK:
                     _ACTIVE_PGIDS.add(proc.pid)
+                if on_started is not None:
+                    with contextlib.suppress(Exception):
+                        on_started(proc.pid)
                 returncode = proc.wait(timeout=timeout_sec)
         except OSError as exc:
             returncode = 126 if isinstance(exc, PermissionError) else 127

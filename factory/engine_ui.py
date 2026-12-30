@@ -63,7 +63,7 @@ def capture(
     with hold_operation(ctx, wt, state, "ui_evidence") as fds:
         _check_tree(wt, request["head_sha"], required=stamped)
         ok, _, _ = run_cmd(
-            ctx, wt, "ui_evidence", log, guard_fds=fds,
+            ctx, wt, "ui_evidence", log, state=state, guard_fds=fds,
             env_overrides={"FACTORY_UI_REQUEST": str(directory.absolute() / "request.json")},
         )
         _check_tree(wt, request["head_sha"], required=stamped)

@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -267,15 +268,17 @@ class GitHubAdapter:
             ["pr", "view", str(pr_number), "--json", "statusCheckRollup,headRefOid,mergeStateStatus,baseRefName"],
             cwd=repo_root,
         )
+        observed_at = datetime.now(timezone.utc).isoformat()
         self._require_ok(proc, action="pr view checks", code="CI_QUERY_FAILED")
         data = self._parse_json(proc.stdout, action="pr view checks")
         if not isinstance(data, Mapping):
             raise SCMError("gh pr view checks did not return a JSON object", code="SCM_PARSE_ERROR")
 
         actual_sha = str(data.get("headRefOid") or "").strip()
+        observed = actual_sha if isinstance(data.get("headRefOid"), str) else None
         if actual_sha and head_sha.strip() and actual_sha != head_sha.strip():
             return CIStatus(
-                head_sha=head_sha,
+                head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at,
                 state="PENDING",
                 summary=f"Waiting for PR headRefOid ({actual_sha}) to match {head_sha}",
             )
@@ -343,7 +346,7 @@ class GitHubAdapter:
             summary = f"All {total} status checks passed" if total else "No status checks reported"
 
         return CIStatus(
-            head_sha=head_sha,
+            head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at,
             state=state,
             total_checks=total,
             passed_checks=passed_count,

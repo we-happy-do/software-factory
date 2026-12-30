@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from factory import (
+    cli_parser,
     cmd_runner,
     context_pack,
     delivery_cli,
@@ -23,6 +24,7 @@ from factory import (
     git_ops,
     machine,
     models,
+    overview,
     queue_relay,
     queue_relay_helpers,
     repo_registry,
@@ -134,7 +136,7 @@ def _validate_raw_intake(raw: dict[str, Any]) -> None:
         if isinstance(sv, bool) or not isinstance(sv, int) or sv != 1:
             raise _CliError("INVALID_INTAKE", f"Unsupported IntakeSpec schema_version: {sv!r}")
     for key in ("target_repo", "design", "source", "overrides"):
-        if key in raw and raw[key] is not None and not isinstance(raw[key], dict):
+        if key in raw and (key == "overrides" or raw[key] is not None) and not isinstance(raw[key], dict):
             raise _CliError("INVALID_INTAKE", f"Intake field '{key}' must be a JSON object")
     for key in ("summary", "risk_tier", "created_at"):
         if key in raw and raw[key] is not None and not isinstance(raw[key], str):
@@ -215,7 +217,17 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         overrides=models.IntakeOverrides.from_dict(raw["overrides"]) if isinstance(raw.get("overrides"), dict) else models.IntakeOverrides(),
     )
     intake.validate()
-    state = machine.begin_design(models.RunState(run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch, caller_agent_id=caller_agent_id, origin_agent_id=origin_agent_id, depends_on=list(merged_deps)))
+    if args.management_mode is not None:
+        intake.overrides.management_mode = args.management_mode
+    if args.archive_agent_on_done is not None:
+        intake.overrides.archive_agent_on_done = args.archive_agent_on_done
+    mode, archive = models.freeze_management(repo_cfg, intake.overrides)
+    state = machine.begin_design(models.RunState(
+        run_id, repo_name, State.INTAKE, created_at=created_at, updated_at=now, base_branch=base_branch,
+        caller_agent_id=caller_agent_id, origin_agent_id=origin_agent_id, depends_on=list(merged_deps),
+        management_mode=mode, archive_agent_on_done=archive,
+        protected_agent_ids=sorted({aid for aid in (origin_agent_id, caller_agent_id) if aid}),
+    ))
     if pre_frozen:
         state = machine.freeze_design(state, intake, frozen_at=design_ref.frozen_at or now, frozen_by=design_ref.frozen_by or "policy", design_text=design_text)
     wt_to_exclude: Path | None = None
@@ -242,6 +254,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     if merged_deps:
         queue_relay.register_and_validate_dependencies(run_id, repo_name, run_dir, raw_deps, after_refs, config_path=cfg_path, register_entry=True)
     out: dict[str, Any] = {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "origin_agent_id": state.origin_agent_id, "caller_agent_id": state.caller_agent_id}
+    out.update(management_mode=mode, archive_agent_on_done=archive)
     if merged_deps:
         out["depends_on"] = merged_deps
     return out
@@ -380,6 +393,11 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
             allow_ratchet_fp = hit.fingerprint
         resumed = machine.apply_resume(paused_state, repo_cfg, decision_note=args.note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify)
         resumed.caller_agent_id = _resolve_caller_agent_id(args, default=resumed.caller_agent_id)
+        if resumed.caller_agent_id != paused_state.caller_agent_id:
+            resumed.protected_agent_ids = sorted({
+                aid for aid in (*resumed.protected_agent_ids, resumed.origin_agent_id,
+                                paused_state.caller_agent_id, resumed.caller_agent_id) if aid
+            })
         resumed.updated_at = queue_relay_helpers.utc_now_iso()
         if not args.detach:
             store.save_state(resumed)
@@ -425,49 +443,7 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI parser for all software-factory subcommands."""
     parser = _JsonArgumentParser(prog="factory", description="Software Factory deterministic CLI")
-    sub = parser.add_subparsers(dest="command", required=True)
-    specs: dict[str, tuple[str, tuple[tuple[str, dict[str, Any]], ...]]] = {
-        "init": ("Initialize a new factory run", (*[(f, {"default": None}) for f in ("--repo", "--title", "--summary", "--design-file", "--intake", "--use-existing-worktree", "--config")], ("--risk-tier", {"choices": ("tier_a", "tier_b"), "default": None}), ("--ui-touched", {"action": "store_true"}), ("--acceptance", {"action": "append", "default": None}), ("--after", {"action": "append", "default": None}))),
-        "freeze": ("Freeze design document before background execution", (("--run", {"required": True}), ("--design-file", {"default": None}), ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"action": "append", "required": True}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")], ("--extra-rounds", {"type": int, "default": 0}), *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--detach")])),
-        "retry-cleanup": ("Retry terminal cleanup", (("--run", {"required": True}), ("--config", {"default": None}))),
-        "abort": ("Stop active worker/agent and abort a run", (("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}))),
-        "doctor": ("Check runtime environment, auth, daemon, and config", (("--config", {"default": None}),)),
-    }
-    for cmd_name, (help_txt, arg_specs) in specs.items():
-        p = sub.add_parser(cmd_name, help=help_txt)
-        for flag, kw in arg_specs:
-            p.add_argument(flag, **kw)
-        if cmd_name == "run":
-            run_grp = p.add_mutually_exclusive_group(required=False)
-            run_grp.add_argument("--detach", action="store_true")
-            run_grp.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
-        if cmd_name in {"init", "resume"}:
-            notify_grp = p.add_mutually_exclusive_group(required=False)
-            notify_grp.add_argument("--notify-agent", default=None)
-            notify_grp.add_argument("--no-notify-agent", action="store_true")
-    p_status = sub.add_parser("status", help="Inspect a single run or list runs in a repo")
-    st_grp = p_status.add_mutually_exclusive_group(required=True)
-    for flag in ("--run", "--repo"):
-        st_grp.add_argument(flag, default=None)
-    p_status.add_argument("--config", default=None)
-    p_wd = sub.add_parser("watchdog", help="Scan repos and escalate runs with dead workers")
-    wd_grp = p_wd.add_mutually_exclusive_group(required=False)
-    wd_grp.add_argument("--repo", default=None)
-    wd_grp.add_argument("--all", action="store_true")
-    p_wd.add_argument("--config", default=None)
-    p_wd.add_argument("--dry-run", action="store_true")
-    qsub = sub.add_parser("queue", help="Inspect, enqueue, or dispatch cross-repo DAG queue").add_subparsers(dest="queue_command", required=True)
-    for qname, qhelp, qargs in (
-        ("status", "Show global or per-repo queue status", (("--repo", {"default": None}), ("--config", {"default": None}))),
-        ("enqueue", "Enqueue one or more frozen runs and dispatch eligible ones", (("--run", {"action": "append", "required": True}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        ("dispatch", "Reconcile queue and dispatch eligible runs", (("--config", {"default": None}),)),
-    ):
-        qp = qsub.add_parser(qname, help=qhelp)
-        for flag, kw in qargs:
-            qp.add_argument(flag, **kw)
-    delivery_cli.register_delivery(sub)
+    cli_parser.register_commands(parser)
     return parser
 
 
@@ -475,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code and emitting compact JSON stdout."""
     try:
         args = build_parser().parse_args(argv)
-        direct = {"doctor": _cmd_doctor, "delivery-freeze": delivery_cli.run_delivery, "delivery-preview": delivery_cli.run_delivery}
+        direct = {"overview": overview.run_overview, "doctor": _cmd_doctor, "delivery-freeze": delivery_cli.run_delivery, "delivery-preview": delivery_cli.run_delivery}
         if args.command in direct:
             rc, payload = direct[args.command](args)
             _emit_json(payload)

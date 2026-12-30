@@ -166,7 +166,9 @@ class _HealthRunnerStub:
 
 class TestFactoryCLIE2E(unittest.TestCase):
     def test_cli_init_freeze_status_outputs_compact_json(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp, mock.patch.dict(
+            os.environ, FACTORY_QUEUE_DIR=str(Path(tmp) / "queue")
+        ):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "demo-repo")
             design_src = tmp_path / "approved-design.md"

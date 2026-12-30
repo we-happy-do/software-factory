@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from factory.execution import ExecutionView, Observation, describe_execution
 from factory.models import VALID_PASEO_NOTIFY_EVENTS, IntakeSpec, RepoConfig, RunState
+from factory.navigation import callback_links
 from factory.notify import send_desktop_notification
 from factory.progress import build_progress, display_text, render_progress_tables
 from factory.review_budget import (
@@ -191,58 +194,130 @@ def render_escalation_report(
     return "\n".join(lines) + "\n"
 
 
+_ACTORS = {
+    "agent": "阶段代理", "human": "人工", "stopped": "已停止", "terminal": "已结束",
+    "factory": "工厂", "ci": "远端 CI", "resource": "资源等待", "queue": "调度队列",
+}
+
+
+def _identifier(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        if re.fullmatch(r"[\w.-]+", value):
+            return f"`{value}`"
+        return display_text(value, limit)
+    return display_text(value[:12] + "…" + value[-12:], 30) + "（完整标识见详情）"
+
+
+def _path_text(path: str) -> str:
+    text = display_text(path, len(path) + 1)
+    if text != path and re.fullmatch(r"/[A-Za-z0-9_./-]+", path):
+        return f"`{path}`"
+    return text
+
+
+def _location(st: RunState, execution: ExecutionView, compact: bool) -> list[str]:
+    actor = _ACTORS.get(execution.actor, "未确认")
+    action = display_text(execution.action, 40 if compact else 150)
+    who = f"主体：{actor} · 动作：{action}"
+    if execution.agent_id:
+        if execution.name and not compact:
+            who += f" · {display_text(execution.name, 100)}"
+        who += " · " + _identifier(execution.agent_id, 36 if compact else 128)
+    parts = [st.state.value]
+    if binding := st.paseo_workspace:
+        parts[:0] = [display_text(binding.title, 20 if compact else 70)]
+        if binding.workspace_id:
+            parts.append(_identifier(binding.workspace_id, 36 if compact else 128))
+    elif st.worktree_path:
+        parts.insert(0, display_text(st.worktree_path, 32 if compact else 100))
+    where = "定位：" + " · ".join(parts)
+    return [who, where] if st.management_mode == "conversation" else [where, who]
+
+
+def _decision(st: RunState, level: int) -> list[str]:
+    esc = st.escalation
+    code = esc.code if esc else "UNKNOWN"
+    reason = (esc.reason if esc else "") or st.last_error_summary or "未提供原因"
+    choice = {
+        "BUDGET_EXHAUSTED": "是否追加额度并继续，或中止",
+        "MERGE_CONFLICT": "是否处理冲突后复验，或中止",
+    }.get(code, "是否批准继续、要求修改或中止" if st.state == State.WAITING_HUMAN else "排查后是否恢复或中止")
+    evidence = "无附加文件"
+    if esc and esc.evidence_paths:
+        first = esc.evidence_paths[0]
+        evidence = _path_text(first) if level < 3 else "报告第 1 项"
+        if len(esc.evidence_paths) > 1:
+            evidence += "，其余见报告"
+    return [f"Code: {display_text(code, 64)}", f"Reason: {display_text(reason, 220 if level == 0 else 60)}",
+            f"所需决定：{choice}", f"Evidence: {evidence}"]
+
+
 def _progress_message(
     event: str, intake: IntakeSpec, st: RunState, root: Path, report: Path | None, cfg: RepoConfig,
+    execution: ExecutionView | None = None, navigation: dict[str, str] | None = None,
 ) -> str:
-    view = build_progress(st, cfg)
     paused = event in {"WAITING_HUMAN", "ESCALATED"}
+    if not execution or paused or event == "MERGED":
+        execution = describe_execution(st, Observation())
+    view = build_progress(st, cfg, confidence=execution.confidence)
     if not report and (paused or event == "MERGED"):
         report = root / ("escalation-report.md" if paused else "delivery-report.md")
     guard = ("只读核查报告与证据，等待用户明确决策。" if paused else
              "只读核查可用报告与证据，无需拍板，任何额外操作须等待用户授权。")
     footer = guard + _GUARDRAIL_FOOTER
-    run_id = display_text(st.run_id, 80)
     repo = display_text(st.repo_name, 48)
-    pr = f"PR #{st.pr_number}" if st.pr_number is not None else ""
+    pr = f"PR #{st.pr_number}" if type(st.pr_number) is int and 0 < st.pr_number < 10**20 else ""
     url = st.pr_url or ""
+    linked = pr
     if pr and len(url) <= 240 and re.fullmatch(
         rf"https?://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{{1,2}}/)[A-Za-z0-9_.-]+/pull/{st.pr_number}/?", url
     ):
-        pr = f"[{pr}]({url})"
-    # Fold history first. If mandatory rows cannot fit, shorten data, never the finished message.
-    for level in range(5):
+        linked = f"[{pr}]({url})"
+    routes = callback_links(st, execution, navigation)
+    rb = build_review_budget_summary(st, cfg)
+    budget = f"审查返工：人工追加 +{rb['manual_extra']} · 冲突补偿 +{rb['conflict_compensated']}"
+    if rb["pending_compensation"]:
+        budget += "（另有待结算，未计入）"
+
+    # A real Run directory component fits in 255 bytes. Never turn a shortened ID into a path.
+    if re.fullmatch(r"[\w.-]{1,255}", st.run_id):
+        locator = "run_id=" + _identifier(st.run_id, 255)
+    else:
+        digest = hashlib.sha256(st.run_id.encode("utf-8", "surrogatepass")).hexdigest()
+        locator = f"Run 展示名：{display_text(st.run_id, 36)} · run_id SHA-256=`{digest}`"
+    for level in range(6):
         title = display_text(intake.title, 80 if level == 0 else 32)
-        task = pr or f"{repo} · {title}"
-        if level == 4 and pr:
-            task = f"PR #{st.pr_number}"
-        lines = [
-            f"[factory-notify] {event} · {task} · {view.summary}",
-            f"repo={repo} run_id={run_id} State: {st.state.value}",
-            f"Run Dir: {display_text(str(root), len(str(root)) + 1) if level < 2 else run_id}",
-        ]
+        task = f"🏭 {repo} · {title}" + (f" · {linked if level < 5 else pr}" if pr else "")
+        header = f"[factory-notify] {display_text(event, 20)} · {task} · {view.summary}"
+        lines = [budget, *_location(st, execution, level >= 4)]
+        if paused:
+            lines.extend(_decision(st, level))
+        elif event == "MERGED" and (sha := _merge_sha(st)):
+            lines.append(f"Merge Commit: {display_text(sha, 64)}")
+        lines.append(f"repo={repo} {locator} State: {st.state.value}")
+        if level < 2:
+            lines.append(f"Run Dir: {_path_text(str(root))}")
+        else:
+            lines.append("按项目和上述标识在总览中核对运行目录")
         if report:
             name = report.name if len(report.name) <= 100 else (
                 "escalation-report.md" if paused else "delivery-report.md"
             )
-            path = str(report) if level < 4 else f"{run_id}/{name}"
-            lines.append(f"Report: {display_text(path, len(path) + 1)}")
-        if paused:
-            esc = st.escalation
-            reason = esc.reason if esc else st.last_error_summary or "未提供原因"
-            lines.append(f"Code: {display_text(esc.code, 64) if esc else 'UNKNOWN'}")
-            lines.append(f"Reason: {display_text(reason, 220 if level == 0 else 60)}")
-            if esc and esc.evidence_paths:
-                first = esc.evidence_paths[0]
-                evidence = display_text(first, len(first) + 1) if level < 3 else "报告第 1 项"
-                lines.append("Evidence: " + evidence + ("，其余见报告" if len(esc.evidence_paths) > 1 else ""))
-        elif event == "MERGED" and (sha := _merge_sha(st)):
-            lines.append(f"Merge Commit: {display_text(sha, 64)}")
-        prefix = "\n".join(lines)
+            path = str(report) if level < 2 else name
+            lines.append(f"Report: {_path_text(path)}")
+        tail = "\n".join(lines) + "\n\n" + footer
+        space = PASEO_NOTIFY_MAX_CHARS - len(header) - len(tail) - 4
         try:
-            tables = render_progress_tables(view, max_chars=PASEO_NOTIFY_MAX_CHARS - len(prefix) - len(footer) - 4)
+            tables = render_progress_tables(view, max_chars=space)
         except ValueError:
             continue
-        return f"{prefix}\n\n{tables}\n\n{footer}"
+        entries = ""
+        for key, label in (("agent", "代理"), ("workspace", "工作区")):
+            if key in routes:
+                link = f"[打开{label}]({routes[key]})\n"
+                if len(tables) + len(entries) + len(link) <= space:
+                    entries += link
+        return f"{header}\n\n{tables}\n\n{entries}{tail}"
     raise ValueError("Progress notification cannot fit mandatory fields")
 
 
@@ -254,10 +329,12 @@ def render_paseo_callback_message(
     *,
     report_path: Path | None = None,
     repo_cfg: RepoConfig | None = None,
+    execution: ExecutionView | None = None,
+    navigation: dict[str, str] | None = None,
 ) -> str:
     """Render a bounded callback preserving header, paths, and guardrail footer."""
     cfg = repo_cfg or RepoConfig(name=state.repo_name, root=str(run_dir))
-    return _progress_message(event, intake, state, run_dir, report_path, cfg)
+    return _progress_message(event, intake, state, run_dir, report_path, cfg, execution, navigation)
 
 
 def claim_notification(store: RunStore, st: RunState) -> bool:

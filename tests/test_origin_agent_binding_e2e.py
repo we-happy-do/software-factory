@@ -468,6 +468,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 sys.stderr.write("incomplete inspection")
             status = meta.get("status", "completed")
             sys.stdout.write(json.dumps({{"Id": agent_id, "Status": status, "Cwd": meta["cwd"],
+                "Archived": bool(meta.get("archivedAt")), "ArchivedAt": meta.get("archivedAt"),
                 "PendingPermissions": ["ask"] if _load_behavior().get("permission_idle")==meta.get("stage","-") else []}}) + "\\n")
             return 0
 
@@ -488,7 +489,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     continue
                 i += 1
             ev_match = re.search(r"\\[factory-notify\\]\\s+([A-Z_]+)", prompt)
-            rid_match = re.search(r"run_id=([^\\s|]+)", prompt)
+            rid_match = re.search(r"^repo=.+? run_id=`([\\w.-]+)` State: [A-Z_]+$", prompt, re.MULTILINE)
             _append_jsonl(
                 SEND_LOG,
                 {{
@@ -545,6 +546,13 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     if _load_behavior().get("fail_archive"):
                         return 1
                     (STATE_DIR / (args[2]+".json")).rename(STATE_DIR / (args[2]+".archived"))
+                    if not _load_behavior().get("leave_members_open"):
+                        for path in AGENTS_DIR.glob("*.json"):
+                            member = json.loads(path.read_text())
+                            if member.get("workspaceId") == args[2]:
+                                member["status"] = "closed"
+                                member.setdefault("archivedAt", "2026-12-29T00:00:00Z")
+                                _save_agent(path, member)
                     if _load_behavior().get("replace_workspace"):
                         ws = json.loads((STATE_DIR / (args[2]+".archived")).read_text())
                         ws["workspaceId"] = "workspace-user"
@@ -578,7 +586,14 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                         return 1
                     item["status"] = "closed"
                 else:
+                    _append_jsonl(STATE_DIR / "agent-archive.jsonl", dict(agent=args[1]))
+                    if spy := _load_behavior().get("observe_stage"):
+                        state = json.loads(Path(spy).read_text())
+                        _append_jsonl(STATE_DIR / "stages.jsonl", dict(agent=args[1], state=state))
+                    item["status"] = "closed"
                     item["archivedAt"] = "2026-12-29T00:00:00Z"
+                    if not _load_behavior().get("lose_stage_ack"):
+                        print(json.dumps(dict(agentId=args[1], status="archived", archivedAt=item["archivedAt"])))
                 _save_agent(path, item)
                 return 0
             if cmd == "status":
@@ -1598,6 +1613,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                 self.assertEqual(rc_res, 0, out_res)
                 self.assertEqual(out_res["origin_agent_id"], "dialogue-alpha")
                 self.assertEqual(out_res["caller_agent_id"], expected_caller)
+                self.assertEqual(RunStore(dir_a).load_state().management_mode, "conversation")
 
                 harness.wait_for_run_settled(dir_a, {State.MERGED})
 
@@ -1640,7 +1656,8 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         )
 
         run_a, dir_a, _ = harness.init_and_freeze(
-            "repo-a", "Paused A", cfg_path, paseo_agent_id="dialogue-alpha", paseo_workspace_id="ws-alpha"
+            "repo-a", "Paused A", cfg_path, paseo_agent_id="dialogue-alpha", paseo_workspace_id="ws-alpha",
+            extra_init_args=["--management-mode", "project", "--no-archive-agent-on-done"],
         )
         run_b, dir_b, _ = harness.init_and_freeze(
             "repo-b", "Slot holder B", cfg_path, paseo_agent_id="dialogue-beta", paseo_workspace_id="ws-beta"
@@ -1675,6 +1692,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertEqual(rc_b, 0, out_b)
         harness.wait_for_file(ready_b)
 
+        config = json.loads(cfg_path.read_text())
+        config["repos"]["repo-a"].update(
+            notifications={"management_mode": "conversation"}, runner={"archive_agent_on_done": True}
+        )
+        cfg_path.write_text(json.dumps(config))
+
         # Resume Run A from dialogue-gamma -> queued with resume_target_state
         rc_res, out_res = harness.invoke_cli(
             ["resume", "--run", str(dir_a), "--note", "go", "--detach", "--config", str(cfg_path)],
@@ -1686,12 +1709,17 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertEqual(out_res["state"], State.QUEUED.value)
         queued_state = RunStore(dir_a).load_state()
         self.assertEqual(queued_state.resume_target_state, State.PLANNING)
+        self.assertEqual(queued_state.management_mode, "project")
+        self.assertIs(queued_state.archive_agent_on_done, False)
 
         release_b.write_text("go\n", encoding="utf-8")
 
         harness.wait_for_run_settled(dir_b, {State.MERGED})
         harness.wait_for_run_settled(dir_a, {State.MERGED})
 
+        settled = RunStore(dir_a).load_state()
+        self.assertEqual(settled.management_mode, "project")
+        self.assertIs(settled.archive_agent_on_done, False)
         resumed_events = harness.read_run_events(run_a)[pre_resume_count:]
         self._assert_all_stages_bound(
             resumed_events,
@@ -1888,6 +1916,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertEqual(len({e["dispatch"] for e in planning_events}), 1)
         self.assertIsNotNone(RunStore(dir_a).load_state().paseo_workspace)
         self.assertEqual(len(RunStore(dir_a).load_state().paseo_workspace.agent_ids), len(events)-2)
+        self.assertEqual(RunStore(dir_a).load_state().management_mode, "conversation")
         self.assertEqual(len(planning_events), 3, f"Expected 3 planning attempts (2 retries), got {planning_events}")
         self._assert_all_stages_bound(
             events,

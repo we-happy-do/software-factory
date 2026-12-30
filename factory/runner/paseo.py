@@ -26,7 +26,6 @@ from factory.runner.paseo_helpers import (
     _format_logs_output,
     build_paseo_launch_env,
     collect_runner_config_targets,
-    evaluate_daemon_status_payload,
     is_config_rejection,
     is_retryable_launch_failure,
     normalize_launch_retry_params,
@@ -78,6 +77,7 @@ class PaseoRunner:
             launch_max_retries, launch_retry_delays
         )
         self._supported_target: tuple[str, str] | None = None
+        self.creation_identity: tuple[str, str | None] | None = None
         self.binary = binary
         self.host = host
         self.home = home
@@ -163,7 +163,13 @@ class PaseoRunner:
             "workspace", "create", "--isolation", "local", "--project", payloads.identifier(project_id),
             "--path", str(path), "--title", title, "--no-background",
         )
-        return payloads.workspace(payloads.receipt(raw)).id
+        ws = payloads.workspace(payloads.receipt(raw))
+        self.creation_identity = (ws.id, ws.server_id) if ws.aliases_consistent else None
+        return ws.id
+
+    def readonly_snapshot(self, deadline: float) -> None:
+        """No audited bounded transport without daemon auto-start on this CLI."""
+        return None
 
     def list_agents(self) -> list[payloads.Agent]:
         raw = self._workspace_command("ls", "--global", "--all")
@@ -396,6 +402,10 @@ class PaseoRunner:
         if proc.stderr.strip():
             raise payloads.unsupported("stop confirmation")
 
+    def archive_stage(self, agent_id: str) -> str:
+        raw = self._workspace_command("archive", payloads.identifier(agent_id))
+        return payloads.stage_receipt(raw, agent_id)
+
     def archive(self, agent_id: str) -> None:
         """Archive a completed Paseo agent session."""
         proc = self._run_cli(["archive", agent_id], context="archive", timeout=30)
@@ -434,14 +444,7 @@ class PaseoRunner:
             detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
             return False, f"paseo status failed (rc={proc.returncode}): {detail}"
 
-        try:
-            payload = json.loads(proc.stdout.strip())
-        except json.JSONDecodeError:
-            return False, "paseo status returned invalid JSON"
-        if not isinstance(payload, dict):
-            return False, "paseo status returned non-object JSON"
-
-        return evaluate_daemon_status_payload(payload)
+        return payloads.daemon_health(proc.stdout)
 
     def _run_json_list(
         self, subargs: list[str], *, context: str, list_keys: tuple[str, ...]
@@ -457,18 +460,7 @@ class PaseoRunner:
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
             return None, f"paseo {context} failed (rc={proc.returncode}): {detail}"
-        try:
-            parsed = json.loads(proc.stdout.strip())
-        except json.JSONDecodeError:
-            return None, f"paseo {context} returned invalid JSON"
-        items: Any = parsed if isinstance(parsed, list) else (
-            next((parsed[k] for k in list_keys if isinstance(parsed.get(k), list)), None)
-            if isinstance(parsed, dict)
-            else None
-        )
-        if not isinstance(items, list):
-            return None, f"paseo {context} returned unexpected JSON shape"
-        return [item for item in items if isinstance(item, dict)], None
+        return payloads.json_list(proc.stdout, context, list_keys)
 
     def check_runner_configs(self, repo_configs: list[RepoConfig]) -> tuple[bool, str]:
         """Cross-check RepoConfig runner providers, modes, models, and thinking against Paseo."""

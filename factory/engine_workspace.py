@@ -129,6 +129,7 @@ def _confirm(binding: PaseoWorkspace, runner: PaseoRunner) -> Workspace:
     ws = matches[0]
     if (
         ws.id != binding.receipt_id
+        or (binding.server_id is not None and ws.server_id != binding.server_id)
         or ws.background
         or ws.isolation not in ("local", "worktree")
         or str(Path(ws.path).resolve(strict=True)) != binding.path
@@ -182,6 +183,14 @@ def verify_binding(state: RunState, cfg: RepoConfig, runner: PaseoRunner) -> Wor
         raise _fail(state, exc) from None
 
 
+def verify_cleanup_binding(state: RunState, cfg: RepoConfig, runner: PaseoRunner) -> Workspace:
+    """Destructive calls additionally require unambiguous workspace fields."""
+    ws = verify_binding(state, cfg, runner)
+    if not ws.aliases_consistent:
+        raise RunnerError("Conflicting workspace fields", code=_INVALID)
+    return ws
+
+
 def ensure_workspace(
     store: RunStore,
     cfg: RepoConfig,
@@ -213,6 +222,7 @@ def ensure_workspace(
             if key != runner.target_key(registration=True):
                 raise ValueError("Daemon home changed while waiting for registration")
             binding = _check_identity(state, *_checkout(state, cfg), runner.target_key())
+            creation = None
             if binding.phase == "preparing":
                 project = _register(runner, main, marker, state.run_id)
                 workspaces = runner.list_workspaces()
@@ -227,10 +237,14 @@ def ensure_workspace(
                 receipt = runner.create_workspace(project.id, wt, title)
                 if any(w.id == receipt for w in workspaces):
                     raise ValueError("Receipt points at an existing workspace")
+                creation = getattr(runner, "creation_identity", None)
                 binding.receipt_id = receipt
                 store.save_state(state)
             binding = _check_identity(state, *_checkout(state, cfg), runner.target_key())
             ws = _confirm(binding, runner)
+            # Pin only corroborated evidence from this creation. Never adopt on resume.
+            if ws.aliases_consistent and ws.server_id and creation == (ws.id, ws.server_id):
+                binding.server_id = ws.server_id
             binding.workspace_id = ws.id
             binding.phase = "bound"
             binding.error = binding.recovery = None

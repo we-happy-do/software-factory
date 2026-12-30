@@ -116,6 +116,30 @@ class TestUIFlow(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unfinished dispatch"):
                     machine.apply_resume(paused, self.cfg)
 
+    def test_retake_archives_after_last_checkpoint_only(self):
+        from factory.stage_archive import decide_archives, reconcile_archives
+        self.cfg.runner.archive_agent_on_done = True
+        self.runner.wait_hooks["stub-agent-2"] = lambda: sys.exit(1)
+        with self.assertRaises(SystemExit):
+            handle_verifying(self.ctx, self.state)
+        before = self.store.load_state()
+        self.assertEqual(self.runner.archived, [])
+        self.assertEqual(before.stage_archives[0].decision, "pending")
+        out = handle_verifying(self.ctx, before)
+        self.assertEqual(self.runner.archived, [])
+        decide_archives(out, before.state, len(before.history))
+        reconcile_archives(self.store, self.cfg, out, self.runner)
+        self.assertEqual(self.runner.archived, [])
+        self.store.save_state(out)
+        reconcile_archives(self.store, self.cfg, out, self.runner)
+        self.assertEqual(self.runner.archived, ["stub-agent-1", "stub-agent-2"])
+
+    def test_frozen_off_cannot_be_overridden_by_runner(self):
+        self.cfg.runner.archive_agent_on_done = True
+        self.state.archive_agent_on_done = False
+        out = handle_verifying(self.ctx, self.state)
+        self.assertEqual(out.stage_archives, [])
+
     def test_resume_retake(self):
         self.runner.wait_hooks["stub-agent-2"] = lambda: sys.exit(1)
         with self.assertRaises(SystemExit):

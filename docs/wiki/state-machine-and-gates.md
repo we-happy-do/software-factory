@@ -1,7 +1,7 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、关键步骤通知与轮次、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、执行主体、关键步骤通知与轮次、阶段归档、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
@@ -100,9 +100,9 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
 
-**开 PR 前**
+**开 PR 前**（节选，已确认规划代理）
 
-[factory-notify] PROGRESS · demo · Add toolbar filter presets · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
@@ -123,9 +123,15 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
 
-**开 PR 后**
+审查返工：人工追加 +0 · 冲突补偿 +0
 
-[factory-notify] PROGRESS · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
+主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+
+定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+
+**开 PR 后**（节选）
+
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
@@ -193,6 +199,8 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 - `status --run` 返回独立的 `paseo_workspace`，例如 `{"phase":"bound","archive_status":"pending","pending_dispatch":{"stage":"PLANNING","round_num":1,"substep":null}}`。完整 run ID、工作区 ID、不可变发起会话 `origin_agent_id` 和可选回调目标 `caller_agent_id` 分开核查。暂停与熔断均保留工作区。重启和队列恢复优先续接原轮次和结果文件，未决派发禁止 `--reverify`。
 - `PASEO_BINDING_INVALID`、`PASEO_BINDING_UNCERTAIN` 或 `PASEO_DISPATCH_UNCERTAIN` 时检查原 daemon、主仓项目、创建回执、worktree、Agent 清单与标签。仅在证据恢复且获准后 `resume`。若无法确认，先人工核查活动，再决定是否 `abort`，保留不明对象。不得按名称、路径或远端补认旧对象。
 - `engine_cleanup.py` 在 worker 锁内先落盘 `MERGED` 或 `ABORTED`。普通中止和监督进程中止均须核实所属 Agent 后才能停止。仅对归属明确、成员完整、无其他活动的专属工作区执行非强制归档。保留项目和历史。收到明确回执并确认清单后才清理工厂自建 worktree，外部 worktree 保留。阶段级 `archive_agent_on_done` 独立生效。
+- 阶段结果先保存快照及摘要，完成语义校验并保存后继状态后才能尝试归档。UI 中间保存不授权归档。查看 `status --run` 中的 `stage_archives`，`held` 表示保留现场，`eligible` 表示可再核验，`paseo=confirmed` 要求归档回执和清单一致。`codex=unobservable` 表示无法据此判断 Codex 历史是否归档。不可操作 Codex 数据库或删除历史。
+- 归档前复查原工作树、工作区、全体成员、派发标识和活动状态，保护发起与回调会话。失败或回执不明时查看 `retry_reason`，先核对原 daemon 和成员，保留结果与草稿。等待下次安全边界复核，终态经人工确认后可执行 `retry-cleanup --run <run_dir>`。不得直接重复发送归档请求或以对象不可见推断成功。
 - Paseo 0.23.0 工作区显示 `attention` 时必须有已核实的成员。对该状态或省略 `backgroundWork` 的成员，逐个交叉核对清单和 inspect，要求 `PendingPermissions=[]`。未归档成员必须是 `idle`、`waitingOn=0`、`Archived=false` 且无归档时间。先行归档的阶段成员须为 `closed`、缺省等待计数、`Archived=true` 且两处归档时间一致。工作区归档后仅接受后一种省略计数的形态。有后台活动、等待、身份或状态冲突时保留现场。
 - `archive_status` 从 `pending` 经 `archiving`、`archived` 到 `done`。失败看 `error`、`recovery` 和 `logs/paseo-cleanup.log`。出现陌生成员、归档响应丢失或目录变更时保留现场，终态不回滚。人工核实后执行 `python3 -m factory.cli retry-cleanup --run <run_dir>`，仅适用于终态。若 `uncertain` 且清单已不可见，不能仅凭消失确认成功。若为 `archived`，跳过已确认归档，再检查 Git。首次收尾确认自建目录与分支后，在停止 Agent 或远端绑定核验前持久化 HEAD 和指纹（索引对象、所有文件及目录的元数据，含忽略项，不读取文件内容或跟随软链）。首次清理和重试均在 Git 管理锁内复核已绑定工作树的基线，并在移动前用 `git ls-files --others -z` 枚举未跟踪路径。任何未跟踪文件都会阻止移动，包括基线中已有的忽略文件和缓存目录里的文件。已绑定的自建工作树通过 `git worktree move` 整体移至原路径加 `.retained` 后缀的位置，保留本地分支和检查后写入的文件。用 `git worktree list` 定位，确认写入已停止并备份后再人工回收。目标已占用或移动失败时保留现场。基线缺失或发生变化也会保留现场。请先核对、备份用户改动并人工处理，重试不会补录或重置基线。即使进程在写入终态后中断、归档仍为 `pending`，重试也只能在安全核验后执行停止与归档，缺少历史基线时不会自动删除目录。
 - 绑定工作树首次清理与重试均在同一 Git 管理锁内运行 `git ls-files -v -z`，只检查每条记录的首字节。小写标记（`assume-unchanged`）或 `S`（`skip-worktree`）可能隐藏已跟踪文件的改动，即使基线一致也保留目录和标记，不读取文件内容。此时 `archive_status` 保持 `archived` 并记录 `PASEO_GIT_FAILED`。
