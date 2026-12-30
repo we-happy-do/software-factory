@@ -15,7 +15,14 @@ from factory import machine
 from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
 from factory.git_ops import current_head_sha
-from factory.models import CIStatus, CSRResolveOutcome, CSRReviewOutcome
+from factory.models import (
+    ActiveAgentRef,
+    AgentStatus,
+    CIStatus,
+    CSRResolveOutcome,
+    CSRReviewOutcome,
+)
+from factory.queue_scheduler import park_resumed_in_queue
 from factory.states import State, VerifySubstep
 from tests.test_engine_e2e import (
     StubRunner,
@@ -127,6 +134,32 @@ class DispatchTests(unittest.TestCase):
                     "| 开发返工 | 0 / 2 |", "| 审查返工 | 0 / 3 |", "| 本地修复 | 0 / 2 |",
                     "| CI 修复 | 0 / 2 |", "| 变基 | 0 / 2 |",
                 ])
+
+    def test_queued_reattach_is_silent_until_next_transition(self):
+        def interrupt():
+            raise KeyboardInterrupt
+
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                engine = self.engine()
+                store, runner = engine.store, engine.runner
+                ready = machine.on_workspace_ready(
+                    store.load_state(), worktree_path=str(engine.repo_cfg.root),
+                    branch="factory/reattach", created_worktree_by_factory=False,
+                )
+                planning = machine.start_planning(ready)
+                planning.active_agent = ActiveAgentRef("A", State.PLANNING)
+                paused = machine.escalate(planning, "WORKER_CRASHED", "crash", [])
+                resumed = machine.apply_resume(paused, engine.repo_cfg)
+                store.save_state(park_resumed_in_queue(paused, resumed, queued_at="now") if queued else resumed)
+                runner.agents["A"] = AgentStatus("A", "running")
+                runner.wait_hooks["A"] = interrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    engine.run_until_pause()
+                self.assertEqual(runner.launches, [])
+                self.assertEqual([aid for aid, _ in runner.wait_calls], ["A"])
+                self.assertEqual(runner.sent_messages, [])
+                self.assertFalse(list(store.logs_dir.glob("*.claimed")))
 
     def test_resume_and_replay(self):
         for outcome, event in (({"status": "needs_human", "summary": "clarify"}, "WAITING_HUMAN"),

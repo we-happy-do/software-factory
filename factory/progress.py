@@ -118,6 +118,8 @@ def select_event(st: RunState, cfg: RepoConfig) -> str | None:
     resumed = (event == "resume" and src in PAUSED_STATES) or (
         event == "activate_queued_resume" and src == State.QUEUED
     )
+    if resumed and (st.active_agent or st.pending_dispatch):
+        return None
     enabled = "PROGRESS" in subscribed or ("HEARTBEAT" in subscribed and cfg.heartbeat_interval_sec > 0)
     if enabled and (edge in _PROGRESS_EDGES or (resumed and dst in _PROGRESS_STATES)):
         return "PROGRESS"

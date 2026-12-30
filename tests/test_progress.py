@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from factory import machine, progress
 from factory.concurrency_models import PhaseWaitState
 from factory.models import (
+    ActiveAgentRef,
     BudgetsConfig,
     CIStatus,
     CSRResolveOutcome,
     CSRReviewOutcome,
     PendingConflictReviewCompensation,
+    PendingDispatch,
     RepoConfig,
     RunState,
 )
@@ -79,6 +81,25 @@ class ProgressTests(unittest.TestCase):
                 state = replace(review, state=State(dst), history=[{"event": event, "from": src, "to": dst}])
                 cfg = replace(self.cfg, paseo_notify_events=["PROGRESS", dst])
                 self.assertEqual(progress.select_event(state, cfg), dst)
+
+    def test_resume_event_skips_unfinished_dispatch(self):
+        cfg = self.cfg
+        planning = machine.start_planning(RunState(run_id="run", repo_name="test", state=State.WORKSPACE_READY))
+        for active, pending in (
+            (ActiveAgentRef("A", State.PLANNING), None),
+            (None, PendingDispatch("t", State.PLANNING, None, 1, "test", "original.json", receipt_agent_id="A")),
+            (None, None),
+        ):
+            state = replace(planning, active_agent=active, pending_dispatch=pending)
+            paused = machine.escalate(state, "WORKER_CRASHED", "crash", [])
+            self.assertEqual(select_event(paused, cfg), "ESCALATED")
+            resumed = machine.apply_resume(paused, cfg)
+            parked = park_resumed_in_queue(paused, resumed, queued_at="now")
+            for restored in (resumed, activate_queued_resume(parked)):
+                with self.subTest(event=restored.history[-1]["event"], active=bool(active), pending=bool(pending)):
+                    self.assertEqual((restored.active_agent, restored.pending_dispatch), (active, pending))
+                    self.assertIsNone(select_event(restored, replace(cfg, paseo_notify_events=[])))
+                    self.assertEqual(select_event(restored, cfg), None if (active or pending) else "PROGRESS")
 
     def test_limits_and_local_reset(self):
         state = self.start_review()
