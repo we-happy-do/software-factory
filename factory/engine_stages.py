@@ -174,10 +174,11 @@ def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, titl
                 or (existing and pr.number != existing.number) or git_ops.current_head_sha(wt) != head):
             raise SCMError("PR 或工作区版本与验收版本不符", code="PR_UPDATE_FAILED")
 
+        if pr.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
+            raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
+
     if existing:
         check(existing)
-        if existing.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
-            raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
         if state.state == State.PR_OPENING and expected is None:
             state.pending_ui_pr_number = existing.number
             ctx.save_state(state)
@@ -191,6 +192,9 @@ def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, titl
         body = render_pr_body(ctx.intake, state, section)
         updated = ctx.scm.create_or_update_pr(wt, base, branch, title, body, create_only=True)
     check(updated)
+    if existing is None:
+        state.pending_ui_pr_number = updated.number
+        ctx.save_state(state)
     if updated.body != body:
         raise SCMError("PR 正文与更新回执不符", code="PR_UPDATE_FAILED")
     return updated

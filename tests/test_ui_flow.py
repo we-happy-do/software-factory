@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -384,7 +385,6 @@ class TestUIFlow(unittest.TestCase):
         self.assertIn("verifying_audit-r1.json", self.runner.launches[0][1].prompt)
 
     def test_large_scope_is_readable_in_both_audits(self):
-        from dataclasses import replace
         self.state.ui_scope_baseline = fixture.scope()
         self.state.ui_scope_baseline["items"][0]["expected"] = "完整" * 15000
         self.state.verify_substep = VerifySubstep.AUDIT_AND_WIKI
@@ -401,3 +401,48 @@ class TestUIFlow(unittest.TestCase):
             data = self.store.read_json_strict(refs[0])
             self.assertEqual(data["ui_scope_baseline"], self.state.ui_scope_baseline)
             self.assertLessEqual(len(spec.prompt.encode()), self.cfg.budgets.brief_max_bytes)
+
+    def test_long_summary_keeps_criteria_and_decision_in_both_audits(self):
+        self.ctx.intake.summary = "长" * 50000
+        self.ctx.intake.acceptance_criteria = ["原文" * 20000, "末条"]
+        self.state.ui_scope = None
+        self.state.pending_human_decision = "保留" * 500
+        self.runner.handler = lambda *_: dict(status="needs_human", needs_human_reason="scope?")
+        self.state.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+        handle_verifying(self.ctx, replace(self.state))
+        self.state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
+        paused = handle_verifying(self.ctx, self.state)
+        handle_verifying(self.ctx, machine.apply_resume(paused, self.cfg, decision_note="保留" * 500))
+        self.assertEqual(len(self.runner.launches), 2)
+        for _, spec in self.runner.launches:
+            self.assertIn("保留" * 500, spec.prompt)
+            self.assertLessEqual(len(spec.prompt.encode()), self.cfg.budgets.brief_max_bytes)
+            refs = [p for p in self.store.prompts_dir.glob("*.json") if str(p) in spec.prompt]
+            self.assertEqual(len(refs), 1)
+            self.assertEqual(self.store.read_json_strict(refs[0])["acceptance_criteria"],
+                             self.ctx.intake.acceptance_criteria)
+
+    def test_initial_audit_rejects_duplicate_items(self):
+        import json
+
+        def duplicate(spec, path, agent):
+            scope = json.dumps(fixture.scope())
+            path.write_text('{"status":"passed","ui_scope":{"items":[],' + scope[1:] + '}')
+
+        self.state.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+        self.runner.handler = duplicate
+        out = handle_verifying(self.ctx, self.state)
+        self.assertEqual(out.state, State.ESCALATED)
+        self.assertIn("重复", out.escalation.reason)
+
+    def test_resume_before_capture_rechecks_scope_base(self):
+        from factory.engine_ui_flow import begin_cycle
+        begin_cycle(self.ctx, self.state, "title", required=True)
+        self.state.ui_checkpoint["scope_base"] = "previous"
+        self.store.save_state(self.state)
+        paused = handle_verifying(self.ctx, self.store.load_state())
+        self.assertEqual(paused.ui_checkpoint["phase"], "scope_audit")
+        self.assertFalse((self.root / self.base / "a0").exists())
+        self.runner.handler = lambda *_: dict(status="needs_human", needs_human_reason="scope?")
+        handle_verifying(self.ctx, machine.apply_resume(paused, self.cfg))
+        self.assertEqual(self.runner.launch_count_for_stage("verifying_audit"), 1)

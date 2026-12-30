@@ -59,13 +59,12 @@ class StageContext:
     phase_locks: PhaseLockManager | None = None
 
 
-def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bool) -> str | None:
+def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bool, intake: IntakeSpec) -> str:
     candidate = None if repairing else state.ui_scope
-    if not (state.ui_scope_baseline or candidate):
-        return None
     name = f"{stem}-input.json"
     ui_store.write_json(store.run_dir, f"prompts/{name}",
-                        dict(ui_scope_baseline=state.ui_scope_baseline, ui_scope=candidate))
+                        dict(acceptance_criteria=intake.acceptance_criteria,
+                             ui_scope_baseline=state.ui_scope_baseline, ui_scope=candidate))
     return str((store.prompts_dir / name).absolute())
 
 

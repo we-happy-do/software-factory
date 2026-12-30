@@ -6,6 +6,8 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import secrets
 import stat
 import struct
 import zlib
@@ -59,18 +61,40 @@ def write_json(root: Path, relative: str, doc: dict[str, Any]) -> None:
         RunStore.write_json_atomic(Path(name), doc, dir_fd=fd)
 
 
+def _finish_publication(fd: int, name: str) -> None:
+    # A crash between link and unlink leaves exactly one private alias.
+    target = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if target.st_nlink != 2 or not stat.S_ISREG(target.st_mode):
+        return
+    for entry in os.listdir(fd):
+        if not re.fullmatch(rf"\.{re.escape(name)}-[0-9a-f]{{32}}\.tmp", entry):
+            continue
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(target, os.stat(entry, dir_fd=fd, follow_symlinks=False)):
+                os.unlink(entry, dir_fd=fd)
+                return
+
+
 def snapshot(root: Path, relative: str, data: bytes) -> None:
     with _parent(root, relative) as (fd, name):
+        temp = f".{name}-{secrets.token_hex(16)}.tmp"
+        target = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
-            target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        except FileExistsError:
-            if _read(root, relative, _MAX_PNG) != data:
-                raise ValueError("已有 UI 快照与当轮内容冲突") from None
-            return
-        with os.fdopen(target, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+            with os.fdopen(target, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish without replacing a snapshot from an earlier registration.
+            try:
+                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                _finish_publication(fd, name)
+                if _read(root, relative, _MAX_PNG) != data:
+                    raise ValueError("已有 UI 快照与当轮内容冲突") from None
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=fd)
+        os.fsync(fd)
 
 
 def _read(root: Path, relative: str, limit: int) -> bytes:

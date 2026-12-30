@@ -263,3 +263,34 @@ class TestDelivery(unittest.TestCase):
         with patch("factory.git_ops.change_scope", return_value=("b"*40, [])):
             self.assertIn("--reverify", self.reject_before_push().escalation.reason)
         self.assertFalse(self.ctx.scm.gist_uploads)
+
+    def test_create_receipt_rechecks_base(self):
+        create = self.ctx.scm.create_or_update_pr
+
+        def retarget(*args, **kwargs):
+            return replace(create(*args, **kwargs), base_branch="other")
+
+        with patch("factory.git_ops.push_branch"), patch.object(self.ctx.scm, "create_or_update_pr", retarget):
+            out = handle_pr_opening(self.ctx, self.state)
+        self.assertEqual(out.state, State.ESCALATED)
+        self.assertEqual(out.escalation.code, "PR_BASE_MISMATCH")
+        self.assertIsNone(out.pending_ui_pr_number)
+
+    def test_create_body_mismatch_pins_number_before_retry(self):
+        create = self.ctx.scm.create_or_update_pr
+
+        def stale(*args, **kwargs):
+            return replace(create(*args, **kwargs), body="stale")
+
+        with patch("factory.git_ops.push_branch"):
+            with patch.object(self.ctx.scm, "create_or_update_pr", stale):
+                paused = handle_pr_opening(self.ctx, self.state)
+            self.assertEqual(paused.state, State.ESCALATED)
+            pr, = self.ctx.scm.prs.values()
+            saved = self.store.load_state()
+            self.assertEqual(saved.pending_ui_pr_number, pr.number)
+            self.assertIsNone(saved.pr_number)
+            pr.state = "CLOSED"
+            retry = handle_pr_opening(self.ctx, saved)
+            self.assertEqual(retry.escalation.code, "PR_QUERY_FAILED")
+            self.assertEqual(len(self.ctx.scm.prs), 1)

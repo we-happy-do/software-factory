@@ -394,7 +394,7 @@ def render_stage_brief(
             "非视觉条款须说明具体理由，同义项沿用 ID，新增差异只追加。",
         ])
         if scope_ref:
-            contract_lines.append(f"- 只读加载完整清单 `{scope_ref}`，保留 ui_scope_baseline 中的 ID 和原文，参考上轮 ui_scope。")
+            contract_lines.append(f"- 必须只读加载完整验收原文 acceptance_criteria 和清单 `{scope_ref}`，保留 ui_scope_baseline 中的 ID 和原文，参考上轮 ui_scope。")
         schema["ui_scope"] = {
             "items": [{"id": "<ID>", "source": "<来源>", "expected": "<可见结果>", "exclusive_group": None}],
             "non_visual": [{"source": "<来源>", "reason": "<原因>"}],
@@ -436,7 +436,9 @@ def render_stage_brief(
     # Variable sections ordered by priority when trimming to brief_max_bytes:
     # human_decision (highest) -> task context -> failure_summary (truncated first if huge).
     variable_sections: list[tuple[str, str]] = []
-    if human_decision and human_decision.strip():
+    if scope_ref and human_decision:
+        contract_block += "\n\n## Human Decision\n" + human_decision
+    elif human_decision and human_decision.strip():
         variable_sections.append(("## Human Decision", human_decision.strip()))
     variable_sections.append(("## Task Context", task_body))
     if failure_summary and failure_summary.strip():
@@ -447,14 +449,12 @@ def render_stage_brief(
 
     full_parts = [fixed_prefix, *(f"{h}\n{b}" for h, b in variable_sections), fixed_suffix]
     full_rendered = "\n\n".join(full_parts) + "\n"
-    if repairing and len(full_rendered.encode("utf-8")) > max_bytes:
-        raise ValueError("清单补审必需内容超过 brief_max_bytes")
     if len(full_rendered.encode("utf-8")) <= max_bytes:
         return full_rendered
 
     # Budget-aware deterministic packing: always protect fixed_prefix + fixed_suffix.
     fixed_overhead = len((fixed_prefix + "\n\n" + fixed_suffix + "\n").encode("utf-8"))
-    if fixed_overhead >= max_bytes:
+    if fixed_overhead > max_bytes:
         if scope_ref:
             raise ValueError("清单审查必需内容超过 brief_max_bytes")
         return _truncate_utf8(full_rendered, max_bytes)

@@ -145,6 +145,8 @@ class FactoryEngine:
         stage_key = stage_config_key(stage, substep)
         stem = f"{stage_key}-r{round_num}"
         scope_audit = is_scope_audit(state, substep)
+        ui = self.repo_cfg.ui_evidence
+        audit_ui = stage_key == "verifying_audit" and (scope_audit or intake.ui_touched or (ui and ui.path_globs))
         if scope_audit:
             stem = f"{stage_key}-scope-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
@@ -184,7 +186,8 @@ class FactoryEngine:
                     stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
                     result_path=str(effective_result_path), failure_summary=failure_summary,
                     human_decision=human_decision, ui_review_ref=ui_review_ref,
-                    scope_ref=write_scope_input(self.store, state, stem, scope_audit) if stage_key == "verifying_audit" else None,
+                    scope_ref=write_scope_input(self.store, state, stem, scope_audit, intake)
+                    if audit_ui else None,
                 )
             except (OSError, ValueError) as exc:
                 return escalate(state, "INVALID_STAGE_INPUT", str(exc), [ui_review_ref] if ui_review_ref else [])
@@ -235,7 +238,7 @@ class FactoryEngine:
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
 
         try:
-            if stage_key == "verifying_visual" or scope_audit:
+            if stage_key in ("verifying_visual", "verifying_audit"):
                 raw_result = read_ui_json(self.store.run_dir, str(effective_result_path.relative_to(self.store.run_dir)))
             else:
                 raw_result = RunStore.read_json_strict(effective_result_path)

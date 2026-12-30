@@ -47,13 +47,26 @@ class TestScope(unittest.TestCase):
     def test_reject_missing_or_contradictory_coverage(self):
         for change in [dict(item_ids=["opened", "closed", "title"]), dict(item_ids=["opened"]),
                        dict(item_ids=["opened", "title", "extra"]), dict(viewports=[]),
-                       dict(id="b"), dict(order=1), dict(order=True), dict(title=" ")]:
+                       dict(order=1), dict(title=" ")]:
             plan = deepcopy(self.plan)
             plan["scenes"][0].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 validate_plan(self.scope, plan)
         self.plan["scenes"].pop()
         with self.assertRaisesRegex(ValueError, "closed"):
+            validate_plan(self.scope, self.plan)
+
+    def test_boolean_order_without_duplicate_order(self):
+        first, second = self.plan["scenes"]
+        first["order"], second["order"] = True, 2
+        with self.assertRaises(ValueError):
+            validate_plan(self.scope, self.plan)
+
+    def test_duplicate_scene_without_duplicate_slot(self):
+        first, second = self.plan["scenes"]
+        second["viewports"][0]["id"] = "tablet"
+        first["id"] = second["id"]
+        with self.assertRaises(ValueError):
             validate_plan(self.scope, self.plan)
 
     def test_invalid_viewports(self):

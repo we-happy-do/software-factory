@@ -72,11 +72,13 @@ class TestReview(unittest.TestCase):
         review = dict(self.complete, status="failed")
         review["items"][0]["covered"] = False
         slot = review["items"][0]["slots"].pop(0)
-        review["images"][0].update(relevant=False, readable=False, verdict="exclude", reason="错页")
-        result = self.evaluate(review)
-        self.assertEqual(result["outcome"], "gap")
-        self.assertEqual(result["gaps"], [dict(slot, reason="错页")])
-        self.assertEqual(result["approved"], self.batch["files"][1:])
+        for verdict in ("exclude", "gap"):
+            with self.subTest(verdict=verdict):
+                review["images"][0].update(relevant=False, readable=False, verdict=verdict, reason="错页")
+                result = self.evaluate(review)
+                self.assertEqual(result["outcome"], "gap")
+                self.assertEqual(result["gaps"], [dict(slot, reason="错页")])
+                self.assertEqual(result["approved"], self.batch["files"][1:])
 
     def test_duplicate_image_cannot_prove_another_viewport(self):
         sha = self.batch["files"][0]["sha256"]

@@ -173,3 +173,22 @@ class TestUIStore(unittest.TestCase):
             (self.root / "fake.png").write_bytes(bad)
             with self.assertRaises(ValueError):
                 read_png(self.root, "fake.png")
+
+    def test_interrupted_snapshot_can_retry_without_overwriting(self):
+        root = self.store.run_dir
+        with patch.object(os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            ui_store.snapshot(root, "shot.png", b"image")
+        self.assertFalse((root / "shot.png").exists())
+        ui_store.snapshot(root, "shot.png", b"image")
+        ui_store.snapshot(root, "shot.png", b"image")
+        with self.assertRaises(ValueError):
+            ui_store.snapshot(root, "shot.png", b"other")
+        self.assertEqual((root / "shot.png").read_bytes(), b"image")
+
+    def test_resume_after_link_before_temp_cleanup(self):
+        root = self.store.run_dir
+        with patch.object(os, "unlink", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            ui_store.snapshot(root, "shot.png", b"image")
+        self.assertEqual((root / "shot.png").read_bytes(), b"image")
+        ui_store.snapshot(root, "shot.png", b"image")
+        self.assertEqual((root / "shot.png").stat().st_nlink, 1)

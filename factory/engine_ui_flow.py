@@ -229,6 +229,10 @@ def _run(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc | RunSta
 
     folder = f"{base}/a{cp['attempt']}"
     request, kept = _request(ctx, state, cp, base)
+    if (cp["phase"] == "verified" and cp["attempt"] == 0
+            and "scope_base" in cp and cp["scope_base"] != request["base_sha"]):
+        cp["phase"] = "scope_audit"
+        raise ValueError("清单补审基点已变化，请 resume 重新补审")
     if cp["phase"] == "reserved":
         raise ValueError("采集命令结果未知，禁止重放，请 --reverify")
     if cp["phase"] != "verified" and cp["request_sha256"] != digest(request):
