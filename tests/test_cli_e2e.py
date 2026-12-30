@@ -549,14 +549,22 @@ class TestFactoryCLIE2E(unittest.TestCase):
             try:
                 with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
                     rc, out, _ = _invoke_cli(["doctor", "--config", str(cfg_path)])
+                    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    config["repos"]["traceboard"] = {
+                        "root": str(tmp_path),
+                        "ui_evidence": {"protocol_version": 1, "embed_in_pr_body": True},
+                    }
+                    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+                    rc_v1, out_v1, _ = _invoke_cli(["doctor", "--config", str(cfg_path)])
+                    self.assertEqual(rc_v1, 0, out_v1)
             finally:
                 unregister_scm_adapter("github")
                 unregister_runner("paseo")
 
             self.assertEqual(rc, 0, out)
             self.assertTrue(out["ok"])
-            self.assertEqual(scm_ok.require_gist_calls, [True])
-            self.assertEqual(runner_ok.called, 1)
+            self.assertEqual(scm_ok.require_gist_calls, [False, True])
+            self.assertEqual(runner_ok.called, 2)
             checks = out["checks"]
             self.assertIsInstance(checks, list)
             assert isinstance(checks, list)
@@ -568,7 +576,7 @@ class TestFactoryCLIE2E(unittest.TestCase):
             )
             ok_by_name = {c["name"]: c for c in checks}
             self.assertTrue(ok_by_name["paseo_config"]["ok"])
-            self.assertEqual(runner_ok.config_called, 1)
+            self.assertEqual(runner_ok.config_called, 2)
 
             # Failure scenario 0: invalid paseo runner config -> non-zero exit with paseo_config failed
             scm_cfg_fail = _HealthySCMStub(ok=True, detail="gh ok")

@@ -62,6 +62,30 @@ def _pr_payload(
 
 
 class TestGitHubAdapter(unittest.TestCase):
+    def test_evidence_edit_does_not_write_title(self):
+        adapter = GitHubAdapter()
+        current = _pr_payload(title="manual")
+        with patch("factory.scm.github.subprocess.run", side_effect=[
+            _completed(json.dumps([_pr_payload()])), _completed(json.dumps([current])),
+            _completed(), _completed(json.dumps(dict(current, body="new"))),
+        ]) as run:
+            original = adapter.find_open_pr(Path("/tmp"), "factory/demo")
+            adapter.create_or_update_pr(Path("/tmp"), "main", "factory/demo", "auto", "new", expected_pr=original)
+        self.assertEqual(run.call_args_list[2].args[0][1:], ["pr", "edit", "42", "--body", "new"])
+
+    def test_guarded_update_never_creates_or_retargets(self):
+        adapter = GitHubAdapter()
+        original = PRSnapshot(number=42, url="url", state="OPEN", head_sha="a"*40,
+                              head_branch="factory/demo", body="PR body")
+        for result in ([], [_pr_payload(head_sha="b"*40)], [_pr_payload(number=44)], [_pr_payload(body="user edit")], [_pr_payload(state="CLOSED")]):
+            with self.subTest(result=result), patch("factory.scm.github.subprocess.run",
+                                                   return_value=_completed(stdout=json.dumps(result))) as run:
+                with self.assertRaises(SCMError):
+                    adapter.create_or_update_pr(Path("/tmp"), "main", "factory/demo", "title", "body",
+                                                expected_pr=original)
+                self.assertEqual([c.args[0][1:3] for c in run.call_args_list], [["pr", "list"]])
+
+
     def test_github_find_open_pr_and_idempotent_create_or_update(self) -> None:
         adapter = GitHubAdapter()
         repo_root = Path("/tmp/fake-repo")

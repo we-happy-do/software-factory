@@ -17,16 +17,12 @@ from factory.engine_concurrency import (
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
-    capture_ui,
     commit_and_verify,
     git_stdout,
     render_pr_body,
     run_csr_resolve_comments,
     slugify_run_id,
-    snapshot_pngs,
     stage_attempt_num,
-    ui_required,
-    upload_ui_assets,
     wt_path,
 )
 from factory.engine_helpers import (
@@ -35,10 +31,13 @@ from factory.engine_helpers import (
 from factory.engine_helpers import (
     run_gates_and_redlines as _run_gates_and_redlines,
 )
-from factory.models import CIStatus, RunState, StageResult, UploadedAsset
+from factory.engine_ui_flow import begin_cycle, check_cycle_identity, check_ui
+from factory.models import CIStatus, PRSnapshot, RunState, StageResult
 from factory.repo_identity import fetch_and_check_base_included
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
+from factory.ui_contract import require_scope
+from factory.ui_delivery import needs_ui_update, prepare_ui_section, replace_ui_section
 
 _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
@@ -107,9 +106,16 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
                 evidence_paths=[str(res_path), *extra_paths],
             )
         passed = norm in _PASS_STATUSES
+        audited = state
+        if passed and substep == VerifySubstep.AUDIT_AND_WIKI:
+            baseline = state.ui_scope_baseline
+            # A missing or rejected candidate must never replace the last valid baseline.
+            with contextlib.suppress(ValueError):
+                baseline = require_scope(state.ui_scope, ctx.intake.acceptance_criteria, baseline)
+            audited = replace(state, ui_scope=parsed.ui_scope, ui_scope_baseline=baseline)
         fail_msg = None if passed else ("; ".join(parsed.defects) or parsed.summary or default_err)
         return machine.on_verifying_step_done(
-            state, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
+            audited, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
             commit_message=parsed.commit_message if substep == VerifySubstep.AUDIT_AND_WIKI else None,
             fallback_title=ctx.intake.title, tree_fp=git_ops.working_tree_fingerprint(wt),
             evidence_paths=[str(res_path), *extra_paths],
@@ -133,28 +139,18 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
             failure_summary=None if ok else err, commit_message=commit_msg if ok else None,
             fallback_title=ctx.intake.title, head_sha=git_ops.current_head_sha(wt) if ok else None,
             tree_sha=git_ops.current_head_tree(wt) if ok else None, tree_fp=git_ops.working_tree_fingerprint(wt),
-            ui_evidence_required=ui_required(wt, base, ctx.intake, ctx.repo_cfg) if ok else False,
+            ui_evidence_required=begin_cycle(ctx, state, commit_msg) if ok else False,
             evidence_paths=logs, escalation_code=esc_code,
         )
 
     if substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
-        active = state.active_agent
-        if active and active.state == State.VERIFYING and active.substep == substep and active.round_num == rnum:
-            if pngs := snapshot_pngs(ctx, state):
-                return _run_verify_agent("Visual UI check failed", [str(p) for p in pngs])
-            ctx.runner.stop(active.agent_id)
-            state.active_agent = None
-            ctx.save_state(state)
-        ok, err, log_p = capture_ui(ctx, wt, state, f"ui-evidence-r{rnum}.log")
-        pngs = snapshot_pngs(ctx, state) if ok else []
-        if not ok or not pngs:
-            return machine.on_verifying_step_done(
-                state, substep=substep, passed=False, repo_cfg=ctx.repo_cfg,
-                failure_summary=err if not ok else "ui_evidence produced zero PNG screenshots",
-                tree_fp=git_ops.working_tree_fingerprint(wt), evidence_paths=[log_p] if log_p else [],
-            )
-        shot_note = "待检查截图路径：\n" + "\n".join(f"- {p}" for p in pngs)
-        return _run_verify_agent("Visual UI check failed", [str(p) for p in pngs], human_decision=state.pending_human_decision, extra_prompt_note=shot_note)
+        approved = check_ui(ctx, state)
+        if isinstance(approved, RunState):
+            return approved
+        return machine.on_verifying_step_done(
+            state, substep=substep, passed=True, repo_cfg=ctx.repo_cfg,
+            tree_fp=git_ops.working_tree_fingerprint(wt), evidence_paths=[approved["review_ref"]],
+        )
 
     ok, err, logs, esc_code = _run_gates_and_redlines(ctx, wt, base, state, f"verify-r{rnum}")
     return machine.on_verifying_step_done(
@@ -163,26 +159,66 @@ def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     )
 
 
+def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, title: str, section: str) -> PRSnapshot:
+    wt = wt_path(state)
+    head = (state.ui_checkpoint or {}).get("head_sha") or git_ops.current_head_sha(wt)
+    existing = ctx.scm.find_open_pr(wt, branch)
+    expected = state.pr_number or state.pending_ui_pr_number
+    if (state.state == State.REVERIFYING or expected is not None) and (
+        existing is None or existing.number != expected
+    ):
+        raise SCMError("无法定位原 PR", code="PR_QUERY_FAILED")
+
+    def check(pr: PRSnapshot) -> None:
+        if (pr.state != "OPEN" or pr.head_branch != branch or pr.head_sha != head
+                or (existing and pr.number != existing.number) or git_ops.current_head_sha(wt) != head):
+            raise SCMError("PR 或工作区版本与验收版本不符", code="PR_UPDATE_FAILED")
+
+        if pr.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
+            raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
+
+    if existing:
+        check(existing)
+        if state.state == State.PR_OPENING and expected is None:
+            state.pending_ui_pr_number = existing.number
+            ctx.save_state(state)
+        if not needs_ui_update(state, section):
+            return existing
+        body = replace_ui_section(existing.body, section)
+        if state.state == State.REVERIFYING and body == existing.body:
+            return existing
+        updated = ctx.scm.create_or_update_pr(wt, base, branch, title, body, expected_pr=existing)
+    else:
+        body = render_pr_body(ctx.intake, state, section)
+        updated = ctx.scm.create_or_update_pr(wt, base, branch, title, body, create_only=True)
+    check(updated)
+    if existing is None:
+        state.pending_ui_pr_number = updated.number
+        ctx.save_state(state)
+    if updated.body != body:
+        raise SCMError("PR 正文与更新回执不符", code="PR_UPDATE_FAILED")
+    return updated
+
+
 def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
     wt, base, branch = wt_path(state), base_branch_for(state, ctx.repo_cfg), state.branch or slugify_run_id(ctx.intake.run_id)
-    assets: list[UploadedAsset] = []
-    if ui_required(wt, base, ctx.intake, ctx.repo_cfg) and ctx.repo_cfg.ui_evidence and ctx.repo_cfg.ui_evidence.embed_in_pr_body:
-        pngs = snapshot_pngs(ctx, state)
-        if not pngs:
-            return machine.escalate(state, "UI_EVIDENCE_MISSING", "Missing or changed UI snapshot", [])
-        up = upload_ui_assets(ctx, state, pngs)
-        if isinstance(up[1], str):
-            return machine.escalate(state, up[0], up[1], [str(p) for p in pngs])
-        assets = up[1]
+    section = prepare_ui_section(ctx, state)
+    if isinstance(section, RunState):
+        return section
     try:
         git_ops.push_branch(wt, branch, force_with_lease=False)
     except git_ops.GitError as exc:
         return machine.escalate(state, "GIT_PUSH_FAILED", str(exc), [])
     title = state.commit_message or machine.validate_commit_message(None, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, assets))
+        if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
+            pr = _publish_ui(ctx, state, base, branch, title, section)
+        else:
+            pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
+    if state.ui_checkpoint:
+        state.ui_checkpoint["published"] = bool(section)
     return machine.on_pr_opened(
         state, pr_number=pr.number, pr_url=pr.url, head_sha=git_ops.current_head_sha(wt),
         ui_evidence_gist_id=state.ui_evidence_gist_id,
@@ -199,39 +235,46 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
             tree_fp=git_ops.working_tree_fingerprint(wt), evidence_paths=paths, escalation_code=code,
         )
 
-    ok, commit_msg, err, logs, esc_code = commit_and_verify(ctx, wt, base, state, f"{tag}-verify.log")
-    if not ok:
-        return _fail(err, logs, esc_code)
-
-    ui_req, pngs = ui_required(wt, base, ctx.intake, ctx.repo_cfg), []
+    cp = state.ui_checkpoint
+    if cp and cp.get("stage") == State.REVERIFYING.value and not cp.get("closed"):
+        try:
+            check_cycle_identity(state, cp)
+            commit_msg, ui_req = cp["commit_message"], cp["required"]
+        except (git_ops.GitError, KeyError, OSError, TypeError, ValueError):
+            return _fail("复验检查点、版本或印章不符，请 --reverify", code="INVALID_STAGE_OUTPUT")
+    else:
+        if state.active_agent:
+            return _fail("缺少视觉会话检查点", code="INVALID_STAGE_OUTPUT")
+        ok, commit_msg, err, logs, esc_code = commit_and_verify(ctx, wt, base, state, f"{tag}-verify.log")
+        if not ok:
+            return _fail(err, logs, esc_code)
+        ui_req = begin_cycle(ctx, state, commit_msg)
+        ctx.save_state(state)
     if ui_req:
-        ui_ok, ui_err, ui_log = capture_ui(ctx, wt, state, f"{tag}-ui-evidence.log")
-        pngs = snapshot_pngs(ctx, state) if ui_ok else []
-        if not ui_ok or not pngs:
-            return _fail(ui_err if not ui_ok else "ui_evidence produced zero PNG screenshots", [ui_log] if ui_log else [])
+        approved = check_ui(ctx, state)
+        if isinstance(approved, RunState):
+            return approved
 
     gates_ok, gates_err, gate_logs, gates_code = _run_gates_and_redlines(ctx, wt, base, state, tag)
     if not gates_ok:
         return _fail(gates_err, gate_logs, gates_code)
 
-    assets: list[UploadedAsset] = []
-    if ui_req and pngs and ctx.repo_cfg.ui_evidence and ctx.repo_cfg.ui_evidence.embed_in_pr_body:
-        up = upload_ui_assets(ctx, state, pngs)
-        if isinstance(up[1], str):
-            return _fail(up[1], [str(p) for p in pngs], up[0])
-        assets = up[1]
-
+    section = prepare_ui_section(ctx, state)
+    if isinstance(section, RunState):
+        return section
     try:
         git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
     except git_ops.GitError as exc:
         return _fail(str(exc), code="GIT_PUSH_FAILED")
 
-    if assets:
+    if needs_ui_update(state, section):
         try:
-            ctx.scm.create_or_update_pr(wt, base, branch, commit_msg, render_pr_body(ctx.intake, state, assets))
+            _publish_ui(ctx, state, base, branch, commit_msg, section)
         except SCMError as exc:
             return _fail(str(exc), code=exc.code)
 
+    if state.ui_checkpoint:
+        state.ui_checkpoint["published"] = bool(section)
     if state.csr_post_push_resolve and state.reverify_origin == ReverifyOrigin.RESOLVING:
         rc_ok, rc_err, rc_log = run_csr_resolve_comments(ctx, wt, state.csr_post_push_resolve, tag)
         if not rc_ok:

@@ -367,6 +367,26 @@ class TestStoreAndLocking(unittest.TestCase):
 
 
 class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
+    def test_ui_config_strict_types_and_local_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp) / "repos.json"
+
+            def load(ui):
+                repo = {"root": tmp, "ui_evidence": ui}
+                user.write_text(json.dumps({"version": 1, "repos": {"demo": repo}}), encoding="utf-8")
+                return load_repo_config("demo", user_config_path=user).ui_evidence
+
+            for ui in (
+                {"protocol_version": True}, {"protocol_version": "1"}, {"supports_retake": 1},
+                {"embed_in_pr_body": "false"}, {"path_globs": ["x", " "]},
+                {"path_globs": [1]}, {"path_globs": "x"},
+            ):
+                with self.subTest(ui=ui), self.assertRaises(ConfigError):
+                    load(ui)
+            cfg = load({"protocol_version": 1, "path_globs": [], "supports_retake": True})
+            self.assertFalse(cfg.embed_in_pr_body)
+            self.assertTrue(cfg.supports_retake)
+
     def test_three_layer_config_merge_and_rejects_secret_env_templates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -426,6 +446,8 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertIsNotNone(cfg_by_name.ui_evidence)
             assert cfg_by_name.ui_evidence is not None
             self.assertEqual(cfg_by_name.ui_evidence.upload_strategy, "gist_git")
+            self.assertIsNone(cfg_by_name.ui_evidence.protocol_version)
+            self.assertFalse(cfg_by_name.ui_evidence.supports_retake)
 
             # Layer 2 overrides Layer 1
             self.assertEqual(cfg_by_name.runner.default_provider, "codex")

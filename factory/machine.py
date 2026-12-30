@@ -54,6 +54,8 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
     nxt.state, nxt.active_agent, nxt.phase_wait = dst, None, None
+    if nxt.ui_checkpoint and dst in {State.LOCAL_FIXING, State.CI_FIXING, State.IMPLEMENTING}:
+        nxt.ui_checkpoint.update(closed=True, phase="closed")
     if not keep_pending_compensation:
         rb.clear_pending_conflict_compensation(nxt)
     return _record(nxt, state.state, dst, event, **extra)
@@ -69,7 +71,8 @@ def _apply_refs(nxt: RunState, *, head_sha: str | None = None, tree_sha: str | N
 
 
 def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
-    nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", reason=reason)
+    keep = state.state == State.REVERIFYING and state.reverify_origin == ReverifyOrigin.MERGING_REBASE
+    nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", keep_pending_compensation=keep, reason=reason)
     nxt.escalation = EscalationInfo(code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(actions))
     return nxt
 
@@ -263,12 +266,12 @@ def on_verifying_step_done(
 def on_pr_opened(
     state: RunState, *, pr_number: int, pr_url: str, head_sha: str, ui_evidence_gist_id: str | None = None,
 ) -> RunState:
-    """Transition PR_OPENING -> REVIEWING."""
     _require_state(state, State.PR_OPENING, "on_pr_opened")
     if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
         raise ValueError("pr_number (>0), pr_url, and head_sha are required")
     nxt = _transition(state, State.REVIEWING, "pr_opened", pr_number=pr_number)
     nxt.pr_number, nxt.pr_url, nxt.head_sha = pr_number, pr_url.strip(), head_sha.strip()
+    nxt.pending_ui_pr_number = None
     if ui_evidence_gist_id is not None:
         nxt.ui_evidence_gist_id = ui_evidence_gist_id
     return nxt
@@ -314,7 +317,6 @@ def on_resolve_done(
     state: RunState, outcome: CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
 ) -> RunState:
     """Advance RESOLVING -> REVERIFYING, REVIEWING (dismissed_only), WAITING_HUMAN, or ESCALATED."""
-    del repo_cfg
     _require_state(state, State.RESOLVING, "on_resolve_done")
     paths = list(evidence_paths or [])
     if outcome.triage_report_path and outcome.triage_report_path not in paths:
@@ -350,17 +352,21 @@ def on_local_fix_done(state: RunState, *, tree_fp: str, status: str = "completed
 def on_reverify_done(
     state: RunState, *, passed: bool, repo_cfg: RepoConfig, head_sha: str | None = None,
     tree_sha: str | None = None, tree_fp: str | None = None, failure_summary: str | None = None,
-    evidence_paths: list[str] | None = None, escalation_code: str | None = None,
+    evidence_paths: list[str] | None = None, escalation_code: str | None = None, needs_human_reason: str | None = None,
 ) -> RunState:
     """Advance REVERIFYING -> REVIEWING on pass, or route by reverify_origin on failure."""
     _require_state(state, State.REVERIFYING, "on_reverify_done")
     if state.reverify_origin is None:
         raise ValueError("REVERIFYING state is missing reverify_origin")
     paths = list(evidence_paths or [])
+    if needs_human_reason is not None:
+        return _pause_for_human(state, needs_human_reason, paths, _RESUME_NOTE_HINT)
     if passed:
         assert_transition(state.state, State.REVIEWING)
         nxt = copy.deepcopy(state)
         nxt.state, nxt.active_agent, nxt.phase_wait = State.REVIEWING, None, None
+        if nxt.ui_checkpoint:
+            nxt.ui_checkpoint["closed"] = True
         _, comp_extra = rb.settle_conflict_review_compensation(nxt, repo_cfg=repo_cfg, new_head_sha=head_sha)
         if state.reverify_origin == ReverifyOrigin.MERGING_REBASE or (head_sha and head_sha.strip() != (nxt.last_review_head_sha or "").strip()):
             nxt.last_review_merge_allowed = False
@@ -438,7 +444,6 @@ def apply_resume(
     allow_ratchet_fp: str | None = None, reverify: bool = False,
 ) -> RunState:
     """Resume a WAITING_HUMAN or ESCALATED run according to Spec §6.6."""
-    del repo_cfg
     if state.state not in PAUSED_STATES:
         raise ValueError(f"Cannot resume run in non-paused state {state.state.value}")
     if extra_rounds < 0:
@@ -466,6 +471,8 @@ def apply_resume(
 
     nxt = _transition(state, target, "resume", keep_pending_compensation=(target == State.REVERIFYING), extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
     nxt.escalation = None
+    if reverify and nxt.ui_checkpoint:
+        nxt.ui_checkpoint["closed"] = True
     if target != State.QUEUED:
         nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = None
     if allow_ratchet_fp is not None:

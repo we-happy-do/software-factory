@@ -11,7 +11,7 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 `software-factory` 采用 **前台对话冻结设计 + 零外部依赖 Python 3.10+ 后台确定性状态机（`factory/`）+ 可插拔顶层 `AgentRunner` / `SCMAdapter`** 架构：
 
 - **上下文彻底隔离**：每个需要 LLM 的后台阶段由编排器按需拉起全新顶层会话（默认经本机 `Paseo`），阶段结束即销毁上下文，绕开 depth-1 子代理嵌套限制，原生支持 Superpowers 与 `code-swarm-review`（CSR）并行子代理。
-- **确定性内核守住所有工程不变量**：状态转移、四路正交预算、`NO_PROGRESS` 熔断、确定性追加提交、`verify-pass-tree` 印章、Gist 二进制截图上传与 6 项 fail-closed 合入终检均由零依赖 Python 标准库确定性执行。
+- **确定性内核守住所有工程不变量**：状态转移、五路正交预算、`NO_PROGRESS` 熔断、确定性追加提交、`verify-pass-tree` 印章、Gist 二进制截图上传与 6 项 fail-closed 合入终检均由零依赖 Python 标准库确定性执行。
 - **不新增重型基础设施**：无独立 Web Server、无数据库、无第三方 Python 依赖；持久化基于原子 JSON 文件与 `fcntl.flock` 文件锁。
 
 ## 2. L0–L4 五层单向 DAG
@@ -21,10 +21,10 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 | 层级 | 模块清单 | 允许依赖 | 职责与物理边界 |
 | :--- | :--- | :--- | :--- |
 | **L0 绝对叶子与契约** | `factory` (`__init__`), `model_base`, `concurrency_models`, `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 通用序列化基类、阶段等待与并发指标模型、纯数据模型、16+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
-| **L1 底层边界与基础设施** | `store`, `queue_store`, `repo_registry`, `repo_identity`, `phase_locks`, `operation_locks`, `git_ops`, `cmd_runner`, `command_guard`, `notify` | L0 + L1 | 原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 验证槽、跨操作组锁与同仓合入锁、Git/worktree/追加提交/红线/印章、受控子命令日志、重命令进程组清理、桌面通知 |
-| **L2 纯核心引擎** | `machine`, `review_budget`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `review_rounds` 冲突补偿与检视额度统计、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
+| **L1 底层边界与基础设施** | `store`, `ui_store`, `queue_store`, `repo_registry`, `repo_identity`, `phase_locks`, `operation_locks`, `git_ops`, `cmd_runner`, `command_guard`, `notify` | L0 + L1 | UI 证据隔离与快照、原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 验证槽、跨操作组锁与同仓合入锁、Git/worktree/追加提交/红线/印章、受控子命令日志、重命令进程组清理、桌面通知 |
+| **L2 纯核心引擎** | `machine`, `review_budget`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack`, `ui_contract`, `ui_review` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `review_rounds` 冲突补偿与检视额度统计、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、UI 计划与逐图覆盖核验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
 | **L3 外部平台适配层** | `runner`, `runner.paseo`, `runner.paseo_helpers`, `scm`, `scm.github` | L0 + L1 + L3 | `paseo` CLI 严格收口于 `factory/runner/paseo.py`（`runner.paseo_helpers` 仅含纯 JSON/校验辅助，零 `paseo` CLI 与 `subprocess` 调用，`ARCH-005`），`gh` CLI 严格收口于 `factory/scm/github.py`；禁反向依赖 L2/L4 |
-| **L4 编排入口与 CLI** | `engine`, `engine_concurrency`, `engine_stages`, `engine_helpers`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs` | L0–L4 | 后台确定性编排循环、阶段感知并发协调与去重指标落盘、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
+| **L4 编排入口与 CLI** | `engine`, `engine_concurrency`, `engine_stages`, `engine_helpers`, `engine_ui`, `engine_ui_flow`, `ui_delivery`, `reporting`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs` | L0–L4 | 定向采集、初复验与批准清单交付、后台确定性编排循环、阶段感知并发协调与去重指标落盘、交付/熔断报告与异步回调编排、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
 
 ### 从准入到命令释放
 

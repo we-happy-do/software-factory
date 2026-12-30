@@ -44,12 +44,7 @@ from factory.scm.base import SCMError
 from factory.scm.github import EvidenceUploadError
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
-
-_MINIMAL_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
-    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+from tests import ui_fixtures
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -181,7 +176,7 @@ class StubSCM:
         del repo_root
         for pr in self.prs.values():
             if pr.head_branch == head_branch and pr.state == "OPEN":
-                return pr
+                return replace(pr, head_sha=self._remote_branch_sha(head_branch))
         return None
 
     def create_or_update_pr(
@@ -191,10 +186,16 @@ class StubSCM:
         head_branch: str,
         title: str,
         body: str,
+        *,
+        expected_pr: PRSnapshot | None = None, create_only: bool = False,
     ) -> PRSnapshot:
         del repo_root
         head_sha = self._remote_branch_sha(head_branch)
         existing = self.find_open_pr(self.origin_bare, head_branch)
+        if create_only and existing is not None:
+            raise SCMError("分支已出现新 PR，请重试", code="PR_UPDATE_FAILED")
+        if expected_pr is not None and existing != expected_pr:
+            raise SCMError("Original PR unavailable", code="PR_UPDATE_FAILED")
         if existing is not None:
             self.pr_update_calls += 1
             updated = PRSnapshot(
@@ -399,19 +400,6 @@ print(f"verify passed and stamped {tree}")
         target_repo / "scripts" / "pr_docs_check.py",
         "#!/usr/bin/env python3\nprint('pr docs ok')\n",
     )
-    _write_exec(
-        target_repo / "scripts" / "ui_evidence.py",
-        f"""#!/usr/bin/env python3
-from pathlib import Path
-out = Path("test-results/evidence")
-out.mkdir(parents=True, exist_ok=True)
-data = {_MINIMAL_PNG!r}
-(out / "toolbar-1280x800.png").write_bytes(data)
-(out / "toolbar-1920x1080.png").write_bytes(data)
-print("captured 2 png screenshots")
-""",
-    )
-
     _git(target_repo, "add", "-A")
     _git(target_repo, "commit", "-m", "chore: initial repo")
     _git(target_repo, "push", "-u", "origin", "main")
@@ -447,9 +435,10 @@ def _make_repo_cfg(target_repo: Path, csr_home: Path, *, ui: bool = True) -> Rep
             "verify": ["python3", "scripts/verify.py"],
             "wiki_index_check": ["python3", "scripts/wiki_check.py"],
             "pr_docs_check": ["python3", "scripts/pr_docs_check.py"],
-            "ui_evidence": ["python3", "scripts/ui_evidence.py"] if ui else None,
+            "ui_evidence": ["python3", ui_fixtures.__file__, "ok"] if ui else None,
         },
         ui_evidence=UIEvidenceConfig(
+            protocol_version=1,
             path_globs=["src/ui/**"],
             output_dir="test-results/evidence",
             embed_in_pr_body=True,
@@ -581,10 +570,11 @@ class TestFactoryEngineE2E(unittest.TestCase):
                         "status": "passed",
                         "commit_message": "feat(ui): add toolbar filter presets",
                         "summary": "Audit and wiki checks passed",
+                        "ui_scope": ui_fixtures.scope(),
                     }
                 if stage == "verifying_visual":
-                    self.assertIn("toolbar-1280x800.png", spec.prompt)
-                    return {"status": "passed", "summary": "Both desktop viewports look clean"}
+                    self.assertIn("review-input.json", spec.prompt)
+                    return ui_fixtures.visual_result(spec.prompt)
                 if stage == "reviewing":
                     review_calls += 1
                     head = current_head_sha(wt)
@@ -890,6 +880,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             state.state = State.VERIFYING
             state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
+            state.ui_scope = ui_fixtures.scope()
             state.worktree_path = str(target_repo)
             state.branch = "factory/idem-branch"
             state.created_worktree_by_factory = False
@@ -902,7 +893,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
                 del aid
                 if spec.labels["factory_stage"] == "verifying_visual":
-                    return {"status": "passed"}
+                    return ui_fixtures.visual_result(spec.prompt)
                 if spec.labels["factory_stage"] == "reviewing":
                     csr_dir = res_p.parent / "csr-r1"
                     _, final_p = _write_csr_artifacts(csr_dir, head_sha=head, merge_allowed=True)
@@ -928,6 +919,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(scm.pr_update_calls, 1)
             self.assertEqual(scm.gist_uploads[0][0], "persisted-gist-77")
             self.assertIn("<img ", scm.prs[77].body)
+            self.assertTrue(scm.prs[77].body.startswith("Old body"))
+            self.assertEqual(len(scm.gist_uploads[0][1]), 6)
 
     def test_timeout_runner_error_and_abort_cleanup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-ctrl-") as td:

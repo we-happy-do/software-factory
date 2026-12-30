@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory.context_pack import render_stage_brief, stage_config_key
+from factory.context_pack import is_scope_audit, render_stage_brief, stage_config_key
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
@@ -24,7 +24,7 @@ from factory.engine_concurrency import (
     record_queued_wait,
     resolve_engine_phase_locks,
 )
-from factory.engine_helpers import check_pr_before_review
+from factory.engine_helpers import check_pr_before_review, write_scope_input
 from factory.engine_stages import (
     StageContext,
     handle_ci_waiting,
@@ -67,6 +67,7 @@ from factory.runner.base import AgentRunner, RunnerError
 from factory.scm.base import SCMAdapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
+from factory.ui_store import read_json as read_ui_json
 
 _RUNNING_AGENT_STATUSES: frozenset[str] = frozenset(
     {"running", "queued", "starting", "pending", "in_progress", "active", "busy"}
@@ -102,23 +103,6 @@ class FactoryEngine:
         self.queue_dir = queue_dir
         self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
 
-    def _wait_for_stage_agent(
-        self,
-        *,
-        agent_id: str,
-        timeout_sec: int,
-        intake: IntakeSpec,
-        state: RunState,
-        stage: State,
-        substep: VerifySubstep | None,
-        round_num: int,
-    ) -> AgentStatus:
-        return wait_for_agent_with_heartbeat(
-            agent_id=agent_id, timeout_sec=timeout_sec, store=self.store, repo_cfg=self.repo_cfg,
-            intake=intake, state=state, runner=self.runner, stage=stage, substep=substep,
-            round_num=round_num, clock_fn=self.clock_fn, wait_fn=self.heartbeat_wait_fn,
-        )
-
     def _save_state(self, state: RunState) -> None:
         state.updated_at = _utc_now_iso()
         self.store.save_state(state)
@@ -152,7 +136,7 @@ class FactoryEngine:
         *,
         failure_summary: str | None = None,
         human_decision: str | None = None,
-        extra_prompt_note: str | None = None,
+        ui_review_ref: str | None = None,
         validator: Callable[[dict[str, Any], Path], Any] | None = None,
         validation_error_code: str = "INVALID_STAGE_OUTPUT",
         on_launch: Callable[[], None] | None = None,
@@ -160,12 +144,19 @@ class FactoryEngine:
         """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
         stage_key = stage_config_key(stage, substep)
         stem = f"{stage_key}-r{round_num}"
+        scope_audit = is_scope_audit(state, substep)
+        ui = self.repo_cfg.ui_evidence
+        audit_ui = stage_key == "verifying_audit" and (scope_audit or intake.ui_touched or (ui and ui.path_globs))
+        if scope_audit:
+            stem = f"{stage_key}-scope-r{round_num}"
         brief_path = self.store.prompts_dir / f"{stem}-brief.md"
         result_path = self.store.results_dir / f"{stem}.json"
         provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
 
         def _wait(aid: str) -> AgentStatus:
-            return self._wait_for_stage_agent(
+            return wait_for_agent_with_heartbeat(
+                store=self.store, repo_cfg=self.repo_cfg, runner=self.runner,
+                clock_fn=self.clock_fn, wait_fn=self.heartbeat_wait_fn,
                 agent_id=aid, timeout_sec=timeout_sec, intake=intake, state=state,
                 stage=stage, substep=substep, round_num=round_num,
             )
@@ -190,12 +181,16 @@ class FactoryEngine:
                 return escalate(state, exc.code, f"Stage {stage_key} (agent={agent_id}) failed: {exc}", ev)
         else:
             effective_result_path = result_path
-            brief_text = render_stage_brief(
-                stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
-                result_path=str(effective_result_path), failure_summary=failure_summary, human_decision=human_decision,
-            )
-            if extra_prompt_note:
-                brief_text = f"{brief_text}\n{extra_prompt_note}\n"
+            try:
+                brief_text = render_stage_brief(
+                    stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
+                    result_path=str(effective_result_path), failure_summary=failure_summary,
+                    human_decision=human_decision, ui_review_ref=ui_review_ref,
+                    scope_ref=write_scope_input(self.store, state, stem, scope_audit, intake)
+                    if audit_ui else None,
+                )
+            except (OSError, ValueError) as exc:
+                return escalate(state, "INVALID_STAGE_INPUT", str(exc), [ui_review_ref] if ui_review_ref else [])
             brief_path.parent.mkdir(parents=True, exist_ok=True)
             brief_path.write_text(brief_text, encoding="utf-8")
             with contextlib.suppress(OSError):
@@ -243,8 +238,11 @@ class FactoryEngine:
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
 
         try:
-            raw_result = RunStore.read_json_strict(effective_result_path)
-        except (OSError, StoreCorruptionError) as exc:
+            if stage_key in ("verifying_visual", "verifying_audit"):
+                raw_result = read_ui_json(self.store.run_dir, str(effective_result_path.relative_to(self.store.run_dir)))
+            else:
+                raw_result = RunStore.read_json_strict(effective_result_path)
+        except (OSError, ValueError, StoreCorruptionError) as exc:
             log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
 
