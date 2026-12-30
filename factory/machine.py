@@ -157,8 +157,8 @@ def on_workspace_ready(
 
 
 def start_planning(state: RunState) -> RunState:
-    """Transition WORKSPACE_READY -> PLANNING."""
-    return _transition(state, State.PLANNING, "start_planning", expected=State.WORKSPACE_READY)
+    """Transition WORKSPACE_READY -> IMPLEMENTING directly (planning is delegated to Skills)."""
+    return _transition(state, State.IMPLEMENTING, "fast_track_implementing", expected=State.WORKSPACE_READY)
 
 
 def on_planning_done(
@@ -194,10 +194,7 @@ def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str],
     return nxt
 
 
-def on_implementing_done(
-    state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None,
-    evidence_paths: list[str] | None = None, repo_cfg: RepoConfig | None = None, failure_summary: str | None = None,
-) -> RunState:
+def on_implementing_done(state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None, repo_cfg: RepoConfig | None = None, failure_summary: str | None = None, ui_touched: bool = False) -> RunState:
     """Advance IMPLEMENTING -> VERIFYING, retry within dev_fix_rounds, WAITING_HUMAN, or ESCALATED."""
     _require_state(state, State.IMPLEMENTING, "on_implementing_done")
     paths, norm = list(evidence_paths or []), status.strip().lower()
@@ -211,8 +208,8 @@ def on_implementing_done(
     if state.budgets.dev_fix_rounds > 0 and state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
         return escalate(state, "NO_PROGRESS", "IMPLEMENTING retry made no tree changes", paths)
     nxt = _transition(state, State.VERIFYING, "implementing_done")
-    nxt.verify_substep, nxt.last_stage_tree_fp = VerifySubstep.AUDIT_AND_WIKI, tree_fp
-    nxt.last_error_summary = nxt.pending_human_decision = None
+    nxt.verify_substep = VerifySubstep.AUDIT_AND_WIKI if ui_touched else VerifySubstep.COMMIT_AND_VERIFY
+    nxt.last_stage_tree_fp, nxt.last_error_summary, nxt.pending_human_decision = tree_fp, None, None
     return nxt
 
 

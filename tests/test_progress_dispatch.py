@@ -94,7 +94,7 @@ class DispatchTests(unittest.TestCase):
                 if delay < 0.250:
                     self.assertIn("first-agent", msg)
                     self.assertIn("主体：阶段代理", msg)
-                    self.assertIn("正在规划", msg)
+                    self.assertIn("正在开发", msg)
                 else:
                     self.assertIn("等待回执", msg)
                     self.assertNotIn("进行中", msg)
@@ -156,7 +156,7 @@ class DispatchTests(unittest.TestCase):
                 dispatch.observe(st, obs)
                 self.assertTrue(blocked.wait(1))
                 st.active_agent = None
-                st.history.extend([{"from": "PLANNING"}, dict(st.history[-1])])
+                st.history.extend([{"from": "IMPLEMENTING"}, dict(st.history[-1])])
                 dispatch.submit(st)
                 st.active_agent = ActiveAgentRef("delayed", st.state, round_num=2)
                 now[0] = 0.100
@@ -167,7 +167,7 @@ class DispatchTests(unittest.TestCase):
                 dispatch.close()
         [_, (_, msg, _)] = engine.runner.sent_messages
         self.assertIn("上次观测", msg)
-        self.assertIn("规划", msg)
+        self.assertIn("开发", msg)
         for text in ("等待回执", "正在", "进行中", "paseo://", "delayed"):
             self.assertNotIn(text, msg)
 
@@ -274,7 +274,7 @@ class DispatchTests(unittest.TestCase):
         step = engine._step
 
         def wait_for_slot(ctx, st):
-            if st.state != State.PLANNING:
+            if st.state != State.IMPLEMENTING:
                 return step(ctx, st)
             st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT")
             engine._save_state(st)
@@ -293,7 +293,7 @@ class DispatchTests(unittest.TestCase):
         save = store.save_state
 
         def fail_planning(st):
-            if st.state == State.PLANNING:
+            if st.state == State.IMPLEMENTING:
                 raise OSError("save failed")
             save(st)
 
@@ -329,14 +329,14 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(engine.run_until_pause().state, State.MERGED)
         self.assertEqual(saved, submitted)
         self.assertEqual(len(set(saved)), len(saved))
-        self.assertEqual(len(engine.runner.sent_messages), 7)
+        self.assertEqual(len(engine.runner.sent_messages), 6)
         self.assertFalse(engine.scm.ci_queue)
 
     def test_delivery_sequence(self):
-        stages = ["规划", "开发", "初验", "第一轮审查", "远端 CI", "合入终检", "最终合入"]
-        completed = [("准备工作区", "已准备"), ("规划", "已完成"), ("开发", "已完成"), ("初验", "通过"),
+        stages = ["开发", "初验", "第一轮审查", "远端 CI", "合入终检", "最终合入"]
+        completed = [("准备工作区", "已准备"), ("开发", "已完成"), ("初验", "通过"),
                      ("建 PR", "已创建"), ("第一轮审查", "通过，评分 96"), ("远端 CI", "通过")]
-        pending = ["开发", "初验", "建 PR", "审查", "远端 CI", "最终合入"]
+        pending = ["初验", "建 PR", "审查", "远端 CI", "最终合入"]
         for with_pr in (False, True):
             engine = self.engine()
             if with_pr:
@@ -344,19 +344,19 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(engine.run_until_pause().state, State.MERGED)
             engine.run_until_pause()
             sent = engine.runner.sent_messages
-            events = ["PROGRESS"] * 6 + ["MERGED"]
+            events = ["PROGRESS"] * 5 + ["MERGED"]
             if with_pr:
-                events[3] = "PR_OPENED"
+                events[2] = "PR_OPENED"
             self.assertEqual([m.split()[1] for _, m, _ in sent], events)
             for i, (target, msg, behavior) in enumerate(sent):
                 self.assertEqual((target, behavior), ("caller", "queue"))
-                self.assertIn(stages[i] if i < 6 else "已合入", msg.splitlines()[0])
-                self.assertIn("demo · Add toolbar filter presets" if i < 3 else
+                self.assertIn(stages[i] if i < 5 else "已合入", msg.splitlines()[0])
+                self.assertIn("demo · Add toolbar filter presets" if i < 2 else
                               "[PR #101](https://github.com/example/demo/pull/101)", msg)
-                rows = [f"| {label} | ✅ {value} |" for label, value in completed[:[1, 2, 3, 5, 6, 7, 7][i]]]
+                rows = [f"| {label} | ✅ {value} |" for label, value in completed[:[1, 2, 4, 5, 6, 6][i]]]
                 detail = "当时进入" if "上次观测" in msg else "进行中"
-                rows.append(f"| {stages[i]} | 🔄 {detail} |" if i < 6 else "| 最终合入 | ✅ 已合入 |")
-                rows.extend(f"| {label} | ⏳ 待完成 |" for label in pending[[0, 1, 2, 4, 5, 5, 6][i]:])
+                rows.append(f"| {stages[i]} | 🔄 {detail} |" if i < 5 else "| 最终合入 | ✅ 已合入 |")
+                rows.extend(f"| {label} | ⏳ 待完成 |" for label in pending[[0, 1, 3, 4, 4, 5][i]:])
                 self.assertEqual(msg.split("| --- | --- |")[1].strip().splitlines()[0:-2], rows)
                 self.assertEqual(msg.split("| --- | --- |")[2].strip().split("\n\n")[0].splitlines(), [
                     "| 开发返工 | 0 / 2 |", "| 审查返工 | 0 / 3 |", "| 本地修复 | 0 / 2 |",
@@ -375,9 +375,9 @@ class DispatchTests(unittest.TestCase):
                     store.load_state(), worktree_path=str(engine.repo_cfg.root),
                     branch="factory/reattach", created_worktree_by_factory=False,
                 )
-                planning = machine.start_planning(ready)
-                planning.active_agent = ActiveAgentRef("A", State.PLANNING)
-                paused = machine.escalate(planning, "WORKER_CRASHED", "crash", [])
+                impl = machine.start_planning(ready)
+                impl.active_agent = ActiveAgentRef("A", State.IMPLEMENTING)
+                paused = machine.escalate(impl, "WORKER_CRASHED", "crash", [])
                 resumed = machine.apply_resume(paused, engine.repo_cfg)
                 store.save_state(park_resumed_in_queue(paused, resumed, queued_at="now") if queued else resumed)
                 runner.agents["A"] = AgentStatus("A", "running")

@@ -154,6 +154,7 @@ def _seed_run(repo: Path, run_id: str, *, title: str = "Demo feature", state_val
         title=title,
         summary=title,
         design=DesignRef(spec_path=str(spec_path), frozen=True),
+        risk_tier="tier_b",
     )
     state = RunState(run_id=run_id, repo_name="demo", state=state_val, base_branch="main")
     store.save_intake(intake)

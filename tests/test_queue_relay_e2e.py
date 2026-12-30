@@ -1754,7 +1754,7 @@ class TestQueueRelayE2E(unittest.TestCase):
             valid_design = tmp_path / "valid.md"
             valid_design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             bad_design = tmp_path / "bad.md"
-            bad_design.write_text("# Design\nNo required H2 sections here.\n", encoding="utf-8")
+            bad_design.write_text("<!-- empty placeholder -->\n   \n", encoding="utf-8")
 
             up_id, _up_dir = _init_and_freeze("repo-a", "Upstream", valid_design, cfg_path, env)
             rc_i, out_i = _invoke_cli(

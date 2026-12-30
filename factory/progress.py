@@ -76,6 +76,7 @@ _PROGRESS_STATES = {
 _PR_OPENED_EDGE = ("pr_opened", State.PR_OPENING, State.REVIEWING)
 _PROGRESS_EDGES = {
     ("start_planning", State.WORKSPACE_READY, State.PLANNING),
+    ("fast_track_implementing", State.WORKSPACE_READY, State.IMPLEMENTING),
     ("planning_done", State.PLANNING, State.IMPLEMENTING),
     ("implementing_done", State.IMPLEMENTING, State.VERIFYING),
     ("verifying_failed", State.VERIFYING, State.IMPLEMENTING),
