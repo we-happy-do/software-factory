@@ -12,11 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from factory.context_pack import render_stage_brief, stage_config_key
-from factory.csr_bridge import (
-    CSRVerificationError,
-    evaluate_csr_review,
-    parse_csr_resolve_result,
-)
+from factory.csr_bridge import CSRVerificationError, evaluate_csr_review, parse_csr_resolve_result
 from factory.engine_concurrency import (
     finalize_interrupted_phase_wait,
     record_baseline_rereview,
@@ -100,6 +96,7 @@ class FactoryEngine:
         self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
         self.clock_fn, self.heartbeat_wait_fn = clock_fn, heartbeat_wait_fn
         self.queue_dir = queue_dir
+        self._archive_after_save: str | None = None
         self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
 
     def _wait_for_stage_agent(
@@ -256,9 +253,11 @@ class FactoryEngine:
                 log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
                 return escalate(state, validation_error_code, str(exc), [str(log_path), str(effective_result_path)])
 
-        if self.repo_cfg.runner.archive_agent_on_done:
-            with contextlib.suppress(RunnerError):
-                self.runner.archive(agent_id)
+        # A valid result can still pause the run or send a failed audit back for rework.
+        passed = not isinstance(payload, StageResult) or payload.status.strip().lower() in _PASS_STATUSES
+        finished = settled in {"idle", "completed", "closed"} and wait_status.exit_code in (None, 0)
+        if self.repo_cfg.runner.archive_agent_on_done and passed and finished:
+            self._archive_after_save = agent_id
         return payload, effective_result_path
 
     def _run_stage_result(
@@ -419,9 +418,6 @@ class FactoryEngine:
             return handle_merging(ctx, state)
         raise ValueError(f"FactoryEngine cannot run in foreground state {st.value}; freeze design first")
 
-    def _finalize(self, intake: IntakeSpec, state: RunState) -> None:
-        finalize_run_reports_and_notify(self.store, self.repo_cfg, intake, state, self.runner)
-
     def run_until_pause(self) -> RunState:
         """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
         with self.store.acquire_lock():
@@ -442,6 +438,7 @@ class FactoryEngine:
             )
             while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                 prev_state = state.state
+                self._archive_after_save = None
                 try:
                     state = self._step(ctx, state)
                 except Exception as exc:
@@ -462,6 +459,9 @@ class FactoryEngine:
                         evidence,
                     )
                 self._save_state(state)
+                if self._archive_after_save and state.state not in PAUSED_STATES:
+                    with contextlib.suppress(RunnerError):
+                        self.runner.archive(self._archive_after_save)
                 if prev_state == State.PR_OPENING and state.state == State.REVIEWING and state.pr_url:
                     notify_paseo_caller(
                         "PR_OPENED",
@@ -471,7 +471,7 @@ class FactoryEngine:
                         state=state,
                         runner=self.runner,
                     )
-            self._finalize(intake, state)
+            finalize_run_reports_and_notify(self.store, self.repo_cfg, intake, state, self.runner)
             return state
 
     def abort(self, reason: str = "aborted by user") -> RunState:

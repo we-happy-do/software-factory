@@ -571,6 +571,16 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
 
+    def test_archive_default_and_user_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user = root / "repos.json"
+            self.assertTrue(load_repo_config(root, user_config_path=user).runner.archive_agent_on_done)
+            user.write_text(json.dumps({
+                "version": 1, "defaults": {"runner": {"archive_agent_on_done": False}}, "repos": {},
+            }), encoding="utf-8")
+            self.assertFalse(load_repo_config(root, user_config_path=user).runner.archive_agent_on_done)
+
     def test_example_config_sets_planning_thinking_high(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_nonexistent = Path(tmp) / "nonexistent-repos.json"

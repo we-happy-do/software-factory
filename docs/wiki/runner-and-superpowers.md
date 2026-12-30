@@ -21,6 +21,8 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
    - 会话结束但未写出合法 `result.json`（或未通过阶段 Schema 校验）时抓尾段日志并转 `ESCALATED (INVALID_STAGE_OUTPUT)`；
    - Paseo Daemon 不可达或返回畸形 JSON 时抛出 `RunnerError` 转 `ESCALATED (RUNNER_UNAVAILABLE)`。
 
+**阶段会话归档**。默认开启 `defaults.runner.archive_agent_on_done`，适用于所有 Paseo Provider。引擎在阶段结果校验通过且下一状态落盘后，尝试归档本阶段的 Agent。超时、输出无效、验收失败退回返工、进入 `WAITING_HUMAN` 或 `ESCALATED` 时保留当前会话。归档失败不阻断后续阶段。该选项不追溯处理历史会话。要保留全部阶段会话，可在用户配置中将 `defaults.runner.archive_agent_on_done` 设为 `false`，也可在单仓的 `runner` 中覆盖。旧配置中显式设置的 `false` 仍然生效。
+
 **Provider 冷启动叶子锁与有限瞬态重试（`PaseoRunner.launch()`）**：
 
 - **按目标三元组隔离的严格叶子锁**：`PaseoRunner.launch()` 在校验 `AgentLaunchSpec` 通过后（非法 spec 直接短路上报 `INVALID_LAUNCH_SPEC`，不建锁目录与锁文件），通过 `_provider_launch_lock` 对每次 `paseo run --no-wait` 按 `(host/PASEO_HOST, home/PASEO_HOME, provider)` 串行加排他 `fcntl.flock(LOCK_EX)`（由 `provider_launch_lock_filename` 生成经大小写/空白/尾部斜杠归一化的 SHA-256 锁文件名；锁目录优先级为 `launch_lock_dir` > 环境变量 `FACTORY_PASEO_LOCK_DIR` > `~/.config/software-factory/locks`，可通过 `launch_lock_enabled=False` 关闭）。该锁遵循严格偏序 `worker.lock` -> `provider-launch.lock`，**仅在单次 `subprocess.run(cmd, timeout=60)` 期间持有**，并在 `finally` 中立即解锁并关闭文件描述符——绝不在退避 `sleep_fn`、JSON 解析或 `wait()` 期间持锁，也不在锁内再获取其他锁；建目录或加锁遇 `OSError` 时以 `RunnerError(code="RUNNER_UNAVAILABLE")` 零重试快速失败。

@@ -28,7 +28,7 @@
         "ci_fixing": {}
       },
       "stage_timeout_sec": 1800,
-      "archive_agent_on_done": false
+      "archive_agent_on_done": true
     },
     "stage_skills": {
       "planning": ["writing-plans"],

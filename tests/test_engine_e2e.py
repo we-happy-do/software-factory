@@ -650,6 +650,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 final_state = engine.run_until_pause()
 
             self.assertEqual(final_state.state, State.MERGED)
+            self.assertEqual(runner.archived, [aid for aid, _ in runner.launches])
             self.assertEqual(final_state.budgets.review_rounds, 1)
             self.assertEqual(final_state.budgets.rebase_rounds, 1)
             self.assertEqual(review_calls, 3)  # fail -> pass -> post-rebase pass
@@ -764,6 +765,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(paused.state, State.WAITING_HUMAN)
             self.assertTrue((store.run_dir / "escalation-report.md").is_file())
 
+            self.assertNotIn(runner.launches[-1][0], runner.archived)
             resumed = apply_resume(paused, repo_cfg, decision_note="Approve T-001 fix")
             store.save_state(resumed)
 
@@ -944,6 +946,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(s1.state, State.ESCALATED)
             self.assertEqual(s1.escalation.code, "STAGE_TIMEOUT")
             self.assertEqual(len(runner1.stopped), 1)
+            self.assertEqual(runner1.archived, [])
             self.assertTrue(Path(s1.escalation.evidence_paths[0]).is_file())
 
             # 2) Abort stops active_agent and removes factory-created worktree
@@ -1169,6 +1172,59 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(merged.state, State.MERGED)
             self.assertEqual(merged.budgets.rebase_rounds, 1)
             self.assertNotEqual(merged.head_sha, orig_head)
+
+    def test_stage_archive_after_successful_transition(self) -> None:
+        def check(enabled: bool | None, result: str, expected: State) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                origin, repo, csr_home = _create_temp_git_env(Path(td))
+                cfg = _make_repo_cfg(repo, csr_home, ui=False)
+                if enabled is not None:
+                    cfg.runner.archive_agent_on_done = enabled
+                store, _, _ = _seed_frozen_run(repo, ui_touched=False)
+                archived_at: list[State] = []
+
+                class RecordingRunner(StubRunner):
+                    def archive(self, agent_id: str) -> None:
+                        archived_at.append(store.load_state().state)
+                        super().archive(agent_id)
+
+                runner = RecordingRunner(lambda spec, path, aid: {
+                    "status": "completed" if spec.labels["factory_stage"] == "planning" else result,
+                })
+                final = FactoryEngine(store, cfg, runner, StubSCM(origin), sleep_fn=lambda _: None).run_until_pause()
+                self.assertEqual(final.state, expected)
+                self.assertEqual(len(runner.launches), 2)
+                self.assertEqual(runner.archived, [] if enabled is False else [runner.launches[0][0]])
+                self.assertEqual(archived_at, [] if enabled is False else [State.IMPLEMENTING])
+
+        for enabled, result, expected in (
+            (None, "needs_human", State.WAITING_HUMAN),
+            (True, "failed", State.ESCALATED),
+            (False, "needs_human", State.WAITING_HUMAN),
+        ):
+            with self.subTest(enabled=enabled, result=result):
+                check(enabled, result, expected)
+
+    def test_failed_audit_and_pending_permission_are_not_archived(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            origin, repo, csr_home = _create_temp_git_env(Path(td))
+            cfg = _make_repo_cfg(repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(repo, ui_touched=False)
+
+            def handle(spec: AgentLaunchSpec, path: Path, aid: str) -> dict[str, Any]:
+                stage = spec.labels["factory_stage"]
+                if stage == "planning":
+                    runner.wait_hooks[aid] = lambda: AgentStatus(agent_id=aid, status="permission")
+                    return {"status": "completed"}
+                if stage == "verifying_audit":
+                    return {"status": "failed", "summary": "Rework needed"}
+                return {"status": "completed" if len(runner.launches) == 2 else "needs_human"}
+
+            runner = StubRunner(handle)
+            final = FactoryEngine(store, cfg, runner, StubSCM(origin), sleep_fn=lambda _: None).run_until_pause()
+            self.assertEqual(final.state, State.WAITING_HUMAN)
+            self.assertEqual(final.budgets.dev_fix_rounds, 1)
+            self.assertEqual(runner.archived, [runner.launches[1][0]])
 
     def test_schema_invalid_resolving_and_verifying_capture_logs_without_archiving(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-schema-inv-") as td:

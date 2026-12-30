@@ -146,7 +146,7 @@ class RunnerConfig(SerializableModel):
     provider_modes: dict[str, str] = field(default_factory=dict)
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_timeout_sec: int = 1800
-    archive_agent_on_done: bool = False
+    archive_agent_on_done: bool = True
 
     def validate(self) -> None:
         _require_non_empty_str(self.type, "RunnerConfig.type")
