@@ -120,6 +120,55 @@ class IsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self._reject_status(Path(tmp), 2, ("loading", "available"))
 
+    def test_daemon_registers_acp_fixture_only_when_explicitly_enabled(self):
+        for env_extra, expect_register in (
+            ({"FACTORY_PASEO_ACP_FIXTURE_CMD": "/sandbox/bin/acp-fixture"}, True),
+            ({}, False),
+        ):
+            with self.subTest(expect_register=expect_register), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                started = dict(pid=77, home=str(root / "daemon"), listen="127.0.0.1:49123", action="started")
+                config_sets = []
+
+                def respond(args, _started=started, _config_sets=config_sets, **_):
+                    if args == ["--version"]:
+                        return subprocess.CompletedProcess(args, 0, "0.23.0", "")
+                    if args[:3] == ["daemon", "config", "set"]:
+                        _config_sets.append(args)
+                        return subprocess.CompletedProcess(args, 0, "{}", "")
+                    if args[:2] == ["daemon", "start"]:
+                        payload = _started
+                    elif args[0] == "status":
+                        payload = dict(
+                            _started,
+                            daemonVersion="0.23.0",
+                            connectedDaemon="reachable",
+                            localDaemon="running",
+                            desktopManaged=False,
+                        )
+                    elif args[0] == "provider":
+                        payload = [{"provider": "acp-fixture", "status": "available"}]
+                    else:
+                        payload = []
+                    return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+                with (
+                    patch.dict(os.environ, env_extra, clear=False),
+                    patch.object(PaseoRunner, "_run_cli", side_effect=respond),
+                    patch("socket.socket") as sock,
+                    patch("builtins.print"),
+                ):
+                    sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 49123)
+                    with _daemon(root, "acp-fixture"):
+                        pass
+                provider_sets = [c for c in config_sets if len(c) >= 4 and c[3] == "agents.providers"]
+                self.assertEqual(len(provider_sets), int(expect_register))
+                if expect_register:
+                    self.assertEqual(
+                        json.loads(provider_sets[0][4]),
+                        {"acp-fixture": {"type": "acp", "command": ["/sandbox/bin/acp-fixture"]}},
+                    )
+
     def test_provider_wait_is_bounded_and_only_for_loading(self):
         for statuses in (("loading",) * 10, ("unavailable",), ("loading", "disabled")):
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as tmp:
@@ -248,6 +297,7 @@ def _control(runner, *args):
 
 @contextlib.contextmanager
 def _daemon(root, provider):
+    fixture_cmd = os.environ.get("FACTORY_PASEO_ACP_FIXTURE_CMD", "").strip()
     home = str(root / "daemon")
     (root / "home").mkdir()
     env = {
@@ -270,6 +320,15 @@ def _daemon(root, provider):
             raise RuntimeError("Paseo CLI 0.23.0 required")
         _control(runner, "daemon", "config", "set", "daemon.listen", listen)
         _control(runner, "daemon", "config", "set", "daemon.relay.enabled", "false")
+        if fixture_cmd:
+            _control(
+                runner,
+                "daemon",
+                "config",
+                "set",
+                "agents.providers",
+                json.dumps({provider: {"type": "acp", "command": [fixture_cmd]}}),
+            )
         sock.close()
         started = _control(runner, "daemon", "start", "--timeout", "60")
         if (

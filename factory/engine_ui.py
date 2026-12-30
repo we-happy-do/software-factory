@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,59 @@ def _check_clean_worktree(wt: Path, expected_head: str) -> str | None:
     if rc != 0 or out.strip():
         return "UI 验收期间工作区被污染，截图必须保存在运行目录而非业务仓"
     return None
+
+
+def _validated_ui_dir(run_dir: Path, cp: dict[str, Any]) -> Path:
+    head = cp.get("head_sha")
+    cycle = cp.get("cycle")
+    if (
+        not isinstance(head, str)
+        or not head
+        or "/" in head
+        or "\\" in head
+        or head in {".", ".."}
+        or type(cycle) is not int
+        or cycle < 1
+    ):
+        raise ValueError("UI 检查点缺少合法的 HEAD 或周期号")
+    expected_rel = f"ui/{head}/{cycle}"
+    raw_rel = cp.get("ui_dir")
+    if raw_rel is not None and raw_rel != expected_rel:
+        raise ValueError(f"UI 截图目录与当前周期不符: {raw_rel!r} != {expected_rel!r}")
+    run_root = run_dir.resolve()
+    cur = run_dir
+    for part in ("ui", head, str(cycle)):
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"UI 截图目录不允许使用符号链接: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"UI 截图路径不是目录: {cur}")
+        resolved = cur.resolve()
+        if resolved == run_root or not resolved.is_relative_to(run_root):
+            raise ValueError(f"UI 截图目录越出运行目录: {cur}")
+    return cur
+
+
+def _clear_ui_dir_pngs(ui_dir: Path, run_dir: Path | None = None) -> None:
+    if ui_dir.is_symlink() or not ui_dir.is_dir():
+        return
+    base = ui_dir.resolve()
+    if run_dir is not None:
+        run_root = run_dir.resolve()
+        if base == run_root or not base.is_relative_to(run_root):
+            raise ValueError(f"拒绝清理运行目录外的 UI 截图目录: {ui_dir}")
+    for root, dirnames, filenames in os.walk(ui_dir, followlinks=False):
+        root_path = Path(root)
+        if root_path.is_symlink() or not root_path.resolve().is_relative_to(base):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if not (root_path / d).is_symlink()]
+        for name in filenames:
+            if not name.endswith(".png"):
+                continue
+            target = root_path / name
+            if target.is_symlink() or target.is_file():
+                target.unlink()
 
 
 def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
@@ -179,8 +233,12 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
     if error := ui_capability_error(ctx.repo_cfg):
         return machine.escalate(state, "UI_CAPABILITY_MISSING", error, [])
 
-    ui_dir = ctx.store.run_dir / str(cp.get("ui_dir") or f"ui/{cp['head_sha']}/{cp['cycle']}")
-    ui_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ui_dir = _validated_ui_dir(ctx.store.run_dir, cp)
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        ui_dir = _validated_ui_dir(ctx.store.run_dir, cp)
+    except (OSError, ValueError) as exc:
+        return machine.escalate(state, "INVALID_STAGE_OUTPUT", str(exc), [])
 
     if cp.get("phase") == "approved":
         try:
@@ -202,6 +260,7 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
             out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
             sync_err: str | None = None
             with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+                _clear_ui_dir_pngs(ui_dir, ctx.store.run_dir)
                 before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
                 ok, err, log_p = run_cmd(
                     ctx, wt, "ui_evidence", log_name, state=state, guard_fds=fds,

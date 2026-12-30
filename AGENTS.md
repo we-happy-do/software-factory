@@ -33,6 +33,7 @@
 - **秒级内循环**：`python3 scripts/check.py`（支持 `--guards-only` / `--tests-only` / `--skip-ruff`；执行 `py_compile`、可选 `ruff`、架构与脚本门禁守卫、`--wiki-only` 与全量 `unittest`）
 - **全量验收与印章**：`python3 scripts/verify.py`（支持 `--skip-ruff` / `--json-out <path>`；核查工作区干净与 `HEAD^{tree}` 不变、在 `LC_ALL=C LANG=C python3 -W error` 下运行全量测试与文档零残留检查，并写入 `verify-pass-tree` 印章）
 - **单文件测试速查**：`python3 -W error -m unittest tests.<module> -v`
+- **Paseo 隔离实机验收**：`python3 scripts/run_paseo_live.py`（单层 `bwrap` 隔离，不挂宿主 `$HOME`，支持 `--provider` / `--dry-run`）
 - **本地 Hooks 与 Wiki**：
   - 安装双钩子：`python3 scripts/install_hooks.py`（配置 `core.hooksPath=scripts/git-hooks`）
   - 更新/校验 Wiki 索引：`python3 scripts/wiki_index.py --write` / `python3 scripts/wiki_index.py --check`
