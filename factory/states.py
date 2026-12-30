@@ -90,7 +90,7 @@ ALLOWED_TRANSITIONS: dict[State, frozenset[State]] = {
     | _CONTROL_TARGETS,
     State.WORKSPACE_READY: frozenset({State.PLANNING}) | _CONTROL_TARGETS,
     State.PLANNING: frozenset({State.IMPLEMENTING}) | _CONTROL_TARGETS,
-    State.IMPLEMENTING: frozenset({State.VERIFYING}) | _CONTROL_TARGETS,
+    State.IMPLEMENTING: frozenset({State.IMPLEMENTING, State.VERIFYING}) | _CONTROL_TARGETS,
     State.VERIFYING: frozenset({State.IMPLEMENTING, State.PR_OPENING}) | _CONTROL_TARGETS,
     State.PR_OPENING: frozenset({State.REVIEWING}) | _CONTROL_TARGETS,
     State.REVIEWING: frozenset({State.RESOLVING, State.CI_WAITING}) | _CONTROL_TARGETS,

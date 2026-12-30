@@ -397,7 +397,7 @@ def run_csr_resolve_comments(
     py_path = f"{csr_home}{os.pathsep}{prev_py}" if prev_py else csr_home
     res = _observed_command(
         ctx, state, "comments", cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
-        env_overrides={"PYTHONPATH": py_path}, timeout_sec=120,
+        env_overrides={"PYTHONPATH": py_path}, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
         False, f"CSR resolve-comments failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
