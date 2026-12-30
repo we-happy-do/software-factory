@@ -40,13 +40,8 @@ class WorkspaceResult:
     created_by_factory: bool
 
 
-def _run_git_bytes(
-    cwd: Path | None, args: Sequence[str], *, check: bool = True, timeout_sec: int = 120
-) -> subprocess.CompletedProcess[bytes]:
-    cmd = ["git", "-c", "core.quotepath=false"]
-    if cwd is not None:
-        cmd.extend(["-C", str(cwd)])
-    cmd.extend(args)
+def _run_git_bytes(cwd: Path | None, args: Sequence[str], *, check: bool = True, timeout_sec: int = 120) -> subprocess.CompletedProcess[bytes]:
+    cmd = ["git", "-c", "core.quotepath=false", *(["-C", str(cwd)] if cwd is not None else []), *args]
     env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=cwd)
     try:
         proc = subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
@@ -84,16 +79,13 @@ def _normalize_rel_path(path: str) -> str:
         norm = norm[2:]
     return norm.strip("/")
 
-
 def _is_safe_env_template(basename: str) -> bool:
     low = basename.lower()
     return (low.startswith(".env.") and low.endswith(_SAFE_ENV_SUFFIXES)) or any(low.endswith(f".env{sfx}") for sfx in _SAFE_ENV_SUFFIXES)
 
-
 def _is_secret_path(rel_path: str) -> bool:
     parts = [p for p in _normalize_rel_path(rel_path).split("/") if p]
     return any(_SECRET_SEG_RE.match(seg) and not (idx == len(parts) - 1 and _is_safe_env_template(seg)) for idx, seg in enumerate(parts))
-
 
 def _fnmatch_ci(value: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(value, pattern) or fnmatch.fnmatchcase(value.lower(), pattern.lower())
@@ -297,6 +289,8 @@ def commit_changes(worktree: Path, base_branch: str, commit_message: str) -> str
     if not msg:
         raise GitError("commit_message must be non-empty")
     _run_git_bytes(wt, ["add", "-A"])
+    if markers := check_conflict_markers(wt):
+        raise GitError(f"Unresolved conflict markers remain in: {', '.join(markers)}")
     merge_base = _merge_base(wt, base_branch)
     if _run_git_text(wt, ["write-tree"]) == _run_git_text(wt, ["rev-parse", f"{merge_base}^{{tree}}"]):
         raise GitError("No changes relative to base branch to commit")
@@ -349,19 +343,24 @@ def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
 
 def prepare_conflict_worktree(worktree: Path, base_branch: str) -> tuple[str, list[str]]:
     """Move branch HEAD to latest base commit and apply net branch diff with conflict markers."""
-    wt = Path(worktree)
-    old_head = current_head_sha(wt)
+    wt, old_head = Path(worktree), current_head_sha(Path(worktree))
     _, target_commit = _fetch_target_base(wt, base_branch)
     _run_git_bytes(wt, ["reset", "--hard", target_commit])
-    _run_git_bytes(wt, ["merge", "--squash", old_head], check=False)
+    proc = _run_git_bytes(wt, ["merge", "--squash", old_head], check=False)
     unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
     conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-    raw_sq = _run_git_text(wt, ["rev-parse", "--git-path", "SQUASH_MSG"], check=False)
-    if raw_sq:
-        sq = Path(raw_sq) if Path(raw_sq).is_absolute() else (wt / raw_sq).resolve()
+    if proc.returncode != 0 and not conflicted:
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        _run_git_bytes(wt, ["reset", "--hard", old_head], check=False)
+        raise GitError(f"git merge --squash {old_head} failed (rc={proc.returncode}): {detail}")
+    if raw_sq := _run_git_text(wt, ["rev-parse", "--git-path", "SQUASH_MSG"], check=False):
         with contextlib.suppress(OSError):
-            sq.unlink()
-    _run_git_bytes(wt, ["reset", "--mixed", "HEAD"])
+            (Path(raw_sq) if Path(raw_sq).is_absolute() else (wt / raw_sq).resolve()).unlink()
+    if conflicted:
+        _run_git_bytes(wt, ["reset", "-q", "HEAD", "--", *conflicted], check=False)
+        missing = [p for p in conflicted if (wt / p).exists() and not _run_git_text(wt, ["ls-files", "--", p], check=False)]
+        if missing:
+            _run_git_bytes(wt, ["add", "-N", "-f", "--", *missing], check=False)
     return target_commit, conflicted
 
 

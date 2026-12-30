@@ -174,6 +174,8 @@ class GitHubAdapter:
                 return None, found
             if transient and attempt < len(_GH_RETRY_BACKOFFS):
                 self._sleep(_GH_RETRY_BACKOFFS[attempt])
+                if abort_on_readback_error and (found := _probe()) is not None:
+                    return None, found
                 continue
             self._require_ok(proc, action=action, code=code)
         raise AssertionError("unreachable")
@@ -307,10 +309,7 @@ class GitHubAdapter:
 
     def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
         """Fetch current PR state, head SHA, and mergeability metadata."""
-        proc = self._run_gh(
-            ["pr", "view", str(pr_number), "--json", _PR_JSON_FIELDS],
-            cwd=repo_root,
-        )
+        proc = self._run_gh(["pr", "view", str(pr_number), "--json", _PR_JSON_FIELDS], cwd=repo_root)
         self._require_ok(proc, action="pr view", code="PR_VIEW_FAILED")
         data = self._parse_json(proc.stdout, action="pr view")
         if not isinstance(data, Mapping):

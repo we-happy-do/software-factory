@@ -138,11 +138,28 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
             log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
             return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
         if not rebased_ok:
-            record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
             if state.budgets.local_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "local_fix_rounds", "max_local_fix_rounds"):
-                target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
-                files_desc = ", ".join(conflicted) if conflicted else "conflicted files"
+                try:
+                    target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+                except git_ops.GitError as exc:
+                    log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
+                    return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
+                if not conflicted:
+                    if not git_ops.changed_files_from_base(wt, base):
+                        msg = f"Rebase onto {base!r} left no net changes relative to base branch"
+                        log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", msg)
+                        return machine.escalate(state, "PRE_VERIFY_REBASE_NO_CHANGES", msg, [str(log_p)])
+                    record_auto_rebase(state, old_sha=local_head, new_sha=target_sha, kind="merging_rebase")
+                    nxt = machine.on_merge_behind_rebased(
+                        state, repo_cfg=ctx.repo_cfg, head_sha=target_sha,
+                        tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
+                    )
+                    if nxt.state == State.REVERIFYING:
+                        nxt.concurrency_metrics.awaiting_baseline_rereview = True
+                    return nxt
+                files_desc = ", ".join(conflicted)
                 detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
+            record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
             log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
             return machine.on_merge_behind_rebased(
                 state, repo_cfg=ctx.repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),

@@ -46,6 +46,8 @@ def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path]:
     subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
     wt = tmp / "wt"
     subprocess.run(["git", "clone", str(origin), str(wt)], check=True, capture_output=True)
+    _git(wt, "config", "user.name", "Test")
+    _git(wt, "config", "user.email", "t@example.com")
     (wt / "README.md").write_text("# Demo\nbase-line\n", encoding="utf-8")
     _git(wt, "add", "README.md")
     _git(wt, "commit", "-m", "chore: init")
@@ -224,6 +226,7 @@ class TestMergingRemoteConflictBehindRouting(unittest.TestCase):
             with patch("factory.engine_stages._run_gates_and_redlines", return_value=(True, "", [], None)):
                 done = handle_reverifying(ctx, rv)
             self.assertEqual(done.state, State.REVIEWING)
+            self.assertEqual(_git(origin, "rev-parse", "refs/heads/factory/r2"), git_ops.current_head_sha(wt))
             anc = subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", upstream_sha, "HEAD"])
             self.assertEqual(anc.returncode, 0)
             self.assertEqual(done.conflict_review_compensations, 1)

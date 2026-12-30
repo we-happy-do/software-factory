@@ -344,7 +344,11 @@ def commit_and_verify(
                 if not rebased_ok:
                     record_conflict_escalation(state, key=f"pre_verify:{head_before}:{base}")
                     if state.budgets.dev_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "dev_fix_rounds", "max_dev_fix_rounds"):
-                        target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+                        try:
+                            target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+                        except git_ops.GitError as exc:
+                            log_p = ctx.store.write_log(rlog, str(exc))
+                            return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
                         files_desc = ", ".join(conflicted) if conflicted else "conflicted files"
                         detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
                     log_p = ctx.store.write_log(rlog, detail)
