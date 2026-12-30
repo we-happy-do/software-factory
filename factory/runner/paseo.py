@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -13,29 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from factory.models import AgentLaunchSpec, AgentStatus, RepoConfig
+from factory.paseo_locks import exclusive_lock
+from factory.runner import paseo_payloads as payloads
 from factory.runner.base import RunnerError
 from factory.runner.paseo_helpers import (
-    _extract_agent_id as _extract_agent_id,
-)
-from factory.runner.paseo_helpers import (
-    _extract_exit_code as _extract_exit_code,
-)
-from factory.runner.paseo_helpers import (
-    _extract_status_text as _extract_status_text,
-)
-from factory.runner.paseo_helpers import (
-    _extract_str_field as _extract_str_field,
-)
-from factory.runner.paseo_helpers import (
-    _format_log_entry as _format_log_entry,
-)
-from factory.runner.paseo_helpers import (
-    _format_logs_output as _format_logs_output,
-)
-from factory.runner.paseo_helpers import (
+    _extract_agent_id,
+    _extract_exit_code,
+    _extract_status_text,
+    _format_logs_output,
     build_paseo_launch_env,
     collect_runner_config_targets,
     evaluate_daemon_status_payload,
+    is_config_rejection,
     is_retryable_launch_failure,
     normalize_launch_retry_params,
     parse_provider_inventory,
@@ -47,16 +37,6 @@ DEFAULT_LAUNCH_MAX_RETRIES: int = 2
 DEFAULT_LAUNCH_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
 LAUNCH_LOCK_DIR_ENV: str = "FACTORY_PASEO_LOCK_DIR"
 VALID_SEND_BEHAVIORS: frozenset[str] = frozenset({"queue", "steer", "interrupt"})
-
-_TIMEOUT_MARKERS: tuple[str, ...] = ("timed out", "timeout", "deadline exceeded")
-_DAEMON_ERROR_MARKERS: tuple[str, ...] = (
-    "econnrefused",
-    "enoent",
-    "not running",
-    "cannot connect",
-    "failed to connect",
-    "daemon",
-)
 
 
 class PaseoRunner:
@@ -94,6 +74,7 @@ class PaseoRunner:
         max_retries, retry_delays = normalize_launch_retry_params(
             launch_max_retries, launch_retry_delays
         )
+        self._supported_target: tuple[str, str] | None = None
         self.binary = binary
         self.host = host
         self.home = home
@@ -116,31 +97,85 @@ class PaseoRunner:
         if not self.launch_lock_enabled:
             yield
             return
-        eff_host = (self.host or "").strip() or os.environ.get("PASEO_HOST", "").strip() or None
-        eff_home_raw = (self.home or "").strip() or os.environ.get("PASEO_HOME", "").strip() or None
-        eff_home = os.path.normpath(str(Path(eff_home_raw).expanduser())) if eff_home_raw else None
+        eff_host, eff_home = self._target()
         lock_dir = self._resolve_launch_lock_dir()
         lock_path = lock_dir / provider_launch_lock_filename(provider, host=eff_host, home=eff_home)
-        fd: int | None = None
         try:
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            with exclusive_lock(lock_path):
+                yield
         except OSError as exc:
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
             raise RunnerError(
                 f"paseo run failed to acquire provider launch lock ({lock_path}): {exc}",
                 code="RUNNER_UNAVAILABLE",
             ) from exc
-        try:
-            yield
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+
+    def _target(self) -> tuple[str | None, str | None]:
+        eff_host = (self.host or "").strip() or os.environ.get("PASEO_HOST", "").strip() or None
+        eff_home_raw = (self.home or "").strip() or os.environ.get("PASEO_HOME", "").strip() or None
+        eff_home = os.path.normpath(str(Path(eff_home_raw).expanduser())) if eff_home_raw else None
+        return eff_host, eff_home
+
+    def target_key(self, *, registration: bool = False) -> str:
+        # An explicit selector suppresses both environment selectors in the CLI.
+        host, home = (self.host, self.home) if self.host or self.home else self._target()
+        if host and home:
+            raise payloads.unsupported("ambiguous daemon selectors")
+        # Only registration shares aliases. Persist the original selector for ownership.
+        normalize = os.path.realpath if registration else os.path.abspath
+        target = ("host", host) if host else ("home", normalize(Path(home or "~/.paseo").expanduser()))
+        return hashlib.sha256(json.dumps(target).encode()).hexdigest()
+
+    def check_workspace_support(self) -> None:
+        key = (self.binary, self.target_key())
+        if self._supported_target == key:
+            return
+        for command, options in payloads.WORKSPACE_COMMANDS.items():
+            proc = self._run_cli([*command.split(), "--help"], context=command, timeout=15)
+            available = set(re.findall(r"--[a-z][a-z-]*", proc.stdout))
+            if proc.returncode or not (options | {"--json"}) <= available:
+                raise payloads.unsupported(command)
+        self._supported_target = key
+
+    def _workspace_command(self, *args: str) -> str:
+        proc = self._run_cli([*args, "--json"], context=args[0], timeout=30)
+        if proc.returncode or proc.stderr.strip():
+            raise RunnerError(f"Paseo {args[0]} operation failed", code="RUNNER_UNAVAILABLE")
+        return proc.stdout
+
+    def list_projects(self) -> list[payloads.Project]:
+        return payloads.inventory(self._workspace_command("project", "ls"), payloads.project)
+
+    def create_project(self, root: Path) -> str:
+        self.check_workspace_support()
+        raw = self._workspace_command("project", "create", str(root))
+        return payloads.project(payloads.receipt(raw)).id
+
+    def list_workspaces(self) -> list[payloads.Workspace]:
+        raw = self._workspace_command("workspace", "ls", "--background")
+        return payloads.inventory(raw, payloads.workspace)
+
+    def create_workspace(self, project_id: str, path: Path, title: str) -> str:
+        self.check_workspace_support()
+        raw = self._workspace_command(
+            "workspace", "create", "--isolation", "local", "--project", payloads.identifier(project_id),
+            "--path", str(path), "--title", title, "--no-background",
+        )
+        return payloads.workspace(payloads.receipt(raw)).id
+
+    def list_agents(self) -> list[payloads.Agent]:
+        raw = self._workspace_command("ls", "--global", "--all")
+        home = str(Path.home())
+        return payloads.inventory(raw, lambda row: payloads.agent(row, home))
+
+    def archive_workspace(self, workspace_id: str, *, preflight: Callable[[], None] | None = None) -> None:
+        self.check_workspace_support()
+        # Opaque IDs have no fixed length. Never let the CLI resolve a prefix.
+        if not any(ws.id == workspace_id and not ws.background for ws in self.list_workspaces()):
+            raise payloads.unsupported("visible workspace ID")
+        if preflight:
+            preflight()
+        raw = self._workspace_command("workspace", "archive", payloads.identifier(workspace_id))
+        payloads.confirm_archive(raw, workspace_id)
 
     def _build_cmd(self, subargs: list[str]) -> list[str]:
         cmd = [self.binary, *subargs]
@@ -162,6 +197,7 @@ class PaseoRunner:
         try:
             return subprocess.run(
                 cmd,
+                env=build_paseo_launch_env(os.environ, None),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -180,28 +216,6 @@ class PaseoRunner:
                 code="RUNNER_UNAVAILABLE",
             ) from exc
 
-    def _parse_json_dict(self, stdout: str, *, context: str) -> dict[str, Any]:
-        stripped = stdout.strip()
-        if not stripped:
-            raise RunnerError(
-                f"Empty JSON stdout from paseo {context}",
-                code="RUNNER_UNAVAILABLE",
-            )
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            snippet = stripped[:200]
-            raise RunnerError(
-                f"Malformed JSON from paseo {context}: {snippet!r}",
-                code="RUNNER_UNAVAILABLE",
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise RunnerError(
-                f"Expected JSON object from paseo {context}, got {type(parsed).__name__}",
-                code="RUNNER_UNAVAILABLE",
-            )
-        return parsed
-
     def _require_ok(self, proc: subprocess.CompletedProcess[str], *, context: str) -> None:
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
@@ -210,7 +224,7 @@ class PaseoRunner:
                 code="RUNNER_UNAVAILABLE",
             )
 
-    def launch(self, spec: AgentLaunchSpec) -> str:
+    def launch(self, spec: AgentLaunchSpec, *, before_attempt: Callable[[], str | None] | None = None) -> str:
         """Start a top-level Paseo agent session asynchronously and return its agent_id."""
         if (
             not spec.cwd.strip()
@@ -235,20 +249,20 @@ class PaseoRunner:
             subargs.extend(["--thinking", spec.thinking])
         if spec.mode:
             subargs.extend(["--mode", spec.mode])
-        subargs.extend(["--cwd", spec.cwd, "--title", spec.title])
+        if spec.workspace_id is None:
+            subargs.extend(["--cwd", spec.cwd])
+        else:
+            subargs.extend(["--workspace", payloads.identifier(spec.workspace_id)])
+        subargs.extend(["--title", spec.title])
         for key in sorted(spec.labels):
             subargs.extend(["--label", f"{key}={spec.labels[key]}"])
         subargs.append("--json")
-        if self.host:
-            subargs.extend(["--host", self.host])
-        if self.home:
-            subargs.extend(["--home", self.home])
-        subargs.extend(["--", spec.prompt])
-
-        cmd = [self.binary, *subargs]
+        cmd = [*self._build_cmd(subargs), "--", spec.prompt]
         launch_env = build_paseo_launch_env(os.environ, spec.origin_agent_id)
         for attempt in range(1, self.launch_max_retries + 2):
             with self._provider_launch_lock(spec.provider):
+                if before_attempt and (existing := before_attempt()) is not None:
+                    return existing
                 try:
                     proc = subprocess.run(
                         cmd,
@@ -265,7 +279,9 @@ class PaseoRunner:
                     ) from exc
 
             if proc.returncode == 0:
-                payload = self._parse_json_dict(proc.stdout, context="run")
+                payload = payloads.parse_json_dict(proc.stdout, context="run")
+                if spec.workspace_id and payload.get("cwd", spec.cwd) != spec.cwd:
+                    raise RunnerError("Unexpected launch cwd", code="PASEO_DISPATCH_UNCERTAIN")
                 agent_id = _extract_agent_id(payload)
                 if not agent_id:
                     raise RunnerError(
@@ -274,9 +290,8 @@ class PaseoRunner:
                     )
                 return agent_id
 
-            if attempt <= self.launch_max_retries and is_retryable_launch_failure(
-                proc.returncode, proc.stdout, proc.stderr
-            ):
+            retryable = is_retryable_launch_failure(proc.returncode, proc.stdout, proc.stderr)
+            if attempt <= self.launch_max_retries and retryable:
                 delay = (
                     self.launch_retry_delays[min(attempt - 1, len(self.launch_retry_delays) - 1)]
                     if self.launch_retry_delays
@@ -285,6 +300,11 @@ class PaseoRunner:
                 self.sleep_fn(delay)
                 continue
 
+            if spec.workspace_id and (
+                retryable or is_config_rejection(proc.stdout, proc.stderr)
+                or re.fullmatch(r"Error: parent agent '[^']+' not found on daemon", proc.stderr.strip())
+            ):
+                raise RunnerError("Paseo rejected launch", code="PASEO_LAUNCH_REJECTED")
             if attempt == 1:
                 self._require_ok(proc, context="run")
             detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
@@ -314,30 +334,12 @@ class PaseoRunner:
             )
 
         if proc.returncode != 0:
-            raw_payload: dict[str, Any] = {}
-            if proc.stdout.strip():
-                try:
-                    maybe = json.loads(proc.stdout.strip())
-                    if isinstance(maybe, dict):
-                        raw_payload = maybe
-                except json.JSONDecodeError:
-                    raw_payload = {}
-            status_from_json = _extract_status_text(raw_payload) if raw_payload else None
-            combined_low = f"{proc.stdout}\n{proc.stderr}".lower()
-            is_daemon_err = any(m in combined_low for m in _DAEMON_ERROR_MARKERS)
-            is_timeout = status_from_json == "timeout" or (
-                not is_daemon_err and any(m in combined_low for m in _TIMEOUT_MARKERS)
-            )
-            if is_timeout:
-                return AgentStatus(
-                    agent_id=_extract_agent_id(raw_payload) or agent_id,
-                    status="timeout",
-                    exit_code=proc.returncode,
-                    raw=raw_payload or {"stderr": proc.stderr.strip(), "stdout": proc.stdout.strip()},
-                )
+            timed_out = payloads.wait_timeout(agent_id, proc.returncode, proc.stdout, proc.stderr)
+            if timed_out:
+                return timed_out
             self._require_ok(proc, context="wait")
 
-        payload = self._parse_json_dict(proc.stdout, context="wait")
+        payload = payloads.parse_json_dict(proc.stdout, context="wait")
         status_text = _extract_status_text(payload)
         if not status_text:
             raise RunnerError(
@@ -353,9 +355,11 @@ class PaseoRunner:
 
     def inspect(self, agent_id: str) -> AgentStatus:
         """Inspect an existing Paseo agent session."""
-        proc = self._run_cli(["inspect", agent_id, "--json"], context="inspect", timeout=30)
-        self._require_ok(proc, context="inspect")
-        payload = self._parse_json_dict(proc.stdout, context="inspect")
+        payload = payloads.receipt(self._workspace_command("inspect", agent_id))
+        if "Status" in payload and payload.setdefault("status", payload["Status"]) != payload["Status"]:
+            raise payloads.unsupported("inspect status")
+        if "Id" in payload:
+            payload.setdefault("id", payload["Id"])
         status_text = _extract_status_text(payload)
         if not status_text:
             raise RunnerError(
@@ -383,6 +387,8 @@ class PaseoRunner:
         """Interrupt a running Paseo agent session."""
         proc = self._run_cli(["stop", agent_id], context="stop", timeout=30)
         self._require_ok(proc, context="stop")
+        if proc.stderr.strip():
+            raise payloads.unsupported("stop confirmation")
 
     def archive(self, agent_id: str) -> None:
         """Archive a completed Paseo agent session."""

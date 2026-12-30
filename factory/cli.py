@@ -30,6 +30,9 @@ from factory import (
 )
 from factory.cli_stubs import StubRunner, StubSCM
 from factory.engine import FactoryEngine
+from factory.engine_cleanup import abort_run, retry_cleanup
+from factory.engine_cleanup import load_run_repo_config as _load_run_repo_config
+from factory.engine_workspace import check_resume_checkout
 from factory.queue_models import QueueValidationError
 from factory.runner import AgentRunner, RunnerError, create_runner
 from factory.scm import SCMAdapter, SCMError, create_scm_adapter
@@ -77,16 +80,6 @@ def _build_runtime_adapters(repo_cfg: models.RepoConfig) -> tuple[AgentRunner, S
         repo_cfg.desktop_notify = False
         return StubRunner(), StubSCM()
     return create_runner(repo_cfg.runner.type), create_scm_adapter("github")
-
-
-def _load_run_repo_config(intake: models.IntakeSpec, config_path: Path | None) -> models.RepoConfig:
-    try:
-        cfg = repo_registry.load_repo_config(intake.target_repo.root or intake.target_repo.name, user_config_path=config_path)
-    except repo_registry.ConfigError:
-        cfg = repo_registry.load_repo_config(intake.target_repo.name, user_config_path=config_path)
-    if intake.target_repo.base_branch:
-        cfg.base_branch = intake.target_repo.base_branch
-    return cfg
 
 
 def _copy_if_distinct(src: Path, dst: Path) -> None:
@@ -291,7 +284,10 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     if args.supervised:
         if len(run_dirs) > 1:
             raise _CliError("INVALID_ARGUMENTS", "--supervised accepts a single --run", exit_code=2)
-        sup_res = watchdog.run_supervised_worker(run_dirs[0], config_path=cfg_path)
+        sup_res = watchdog.run_supervised_worker(
+            run_dirs[0], config_path=cfg_path,
+            on_abort=lambda store: abort_run(store, cfg_path, _build_runtime_adapters, _safe_on_worker_exit),
+        )
         if sup_res.get("escalated"):
             with contextlib.suppress(Exception):
                 queue_relay.trigger_dispatch(config_path=cfg_path, clear_run_id=sup_res.get("run_id"))
@@ -310,7 +306,11 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     queue_dir = queue_relay_helpers.assert_foreground_admission_allowed(store.run_dir, state, config_path=cfg_path)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
 
+    interrupted = False
+
     def _on_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, _on_sigterm)
@@ -328,7 +328,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="replace").strip() == str(os.getpid()):
             with contextlib.suppress(OSError):
                 pid_file.unlink()
-        if final_state is None and not lock_failed:
+        if final_state is None and not lock_failed and not interrupted:
             try:
                 queue_relay.trigger_dispatch(config_path=cfg_path, clear_run_id=state.run_id)
             except Exception as exc:
@@ -367,6 +367,8 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
     with store.acquire_lock():
         intake, paused_state = store.load_intake(), store.load_state()
         repo_cfg = _load_run_repo_config(intake, cfg_path)
+        paseo = not watchdog.is_stub_mode() and repo_cfg.runner.type.strip().lower() == "paseo"
+        check_resume_checkout(paused_state, repo_cfg, paseo=paseo)
         allow_ratchet_fp: str | None = None
         if args.allow_ratchet_once:
             if not paused_state.worktree_path or not Path(paused_state.worktree_path).is_dir():
@@ -389,14 +391,11 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_abort(args: argparse.Namespace) -> dict[str, Any]:
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
-    terminated_pid = watchdog.terminate_run_processes(store)
-    repo_cfg = _load_run_repo_config(store.load_intake(), cfg_path)
-    aborted = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg)).abort(reason=args.reason)
-    for pid_name in (watchdog.WORKER_PID_FILE, watchdog.SUPERVISOR_PID_FILE):
-        with contextlib.suppress(OSError):
-            (store.run_dir / pid_name).unlink()
-    relay = _safe_on_worker_exit(store, aborted, repo_cfg, cfg_path)
-    return {"ok": True, "run_id": aborted.run_id, "state": aborted.state.value, "reason": args.reason, "terminated_pid": terminated_pid, "dispatched": relay.get("dispatched", [])}
+    return abort_run(store, cfg_path, _build_runtime_adapters, _safe_on_worker_exit, args.reason)
+
+
+def _cmd_retry_cleanup(args: argparse.Namespace) -> dict[str, Any]:
+    return retry_cleanup(Path(args.run), _resolve_config_path(args.config), _build_runtime_adapters)
 
 
 def _cmd_queue(args: argparse.Namespace) -> dict[str, Any]:
@@ -432,6 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
         "freeze": ("Freeze design document before background execution", (("--run", {"required": True}), ("--design-file", {"default": None}), ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
         "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"action": "append", "required": True}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
         "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")], ("--extra-rounds", {"type": int, "default": 0}), *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--detach")])),
+        "retry-cleanup": ("Retry terminal cleanup", (("--run", {"required": True}), ("--config", {"default": None}))),
         "abort": ("Stop active worker/agent and abort a run", (("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}))),
         "doctor": ("Check runtime environment, auth, daemon, and config", (("--config", {"default": None}),)),
     }
@@ -480,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
             rc, payload = direct[args.command](args)
             _emit_json(payload)
             return rc
-        handlers = {"init": _cmd_init, "freeze": _cmd_freeze, "run": _cmd_run, "status": _cmd_status, "resume": _cmd_resume, "abort": _cmd_abort, "watchdog": _cmd_watchdog, "queue": _cmd_queue}
+        handlers = {"init": _cmd_init, "freeze": _cmd_freeze, "run": _cmd_run, "status": _cmd_status, "resume": _cmd_resume, "abort": _cmd_abort, "retry-cleanup": _cmd_retry_cleanup, "watchdog": _cmd_watchdog, "queue": _cmd_queue}
         _emit_json(handlers[args.command](args))
         return 0
     except SystemExit as exc:

@@ -290,9 +290,9 @@ class TestVerifyStampHooksAndCi(unittest.TestCase):
         self.assertNotIn("check_pr_commits.py", ci_text)
         runs_on = re.findall(r"runs-on:\s*(\S+)", ci_text)
         timeouts = re.findall(r"timeout-minutes:\s*(\d+)", ci_text)
-        self.assertEqual(len(runs_on), 4)
+        self.assertEqual(len(runs_on), 6)
         self.assertTrue(all(r == "ubuntu-24.04" for r in runs_on), runs_on)
-        self.assertEqual(len(timeouts), 4)
+        self.assertEqual(len(timeouts), 6)
         self.assertTrue(all(int(t) <= 3 for t in timeouts), timeouts)
 
         pr_title_path = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"

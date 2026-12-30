@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
 import time
 import traceback
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory.context_pack import is_scope_audit, render_stage_brief, stage_config_key
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
     parse_csr_resolve_result,
 )
+from factory.engine_cleanup import abort_locked
 from factory.engine_concurrency import (
     finalize_interrupted_phase_wait,
     record_baseline_rereview,
@@ -24,7 +22,8 @@ from factory.engine_concurrency import (
     record_queued_wait,
     resolve_engine_phase_locks,
 )
-from factory.engine_helpers import check_pr_before_review, write_scope_input
+from factory.engine_dispatch import StageDispatcher, _utc_now_iso
+from factory.engine_helpers import check_pr_before_review
 from factory.engine_stages import (
     StageContext,
     handle_ci_waiting,
@@ -35,10 +34,9 @@ from factory.engine_stages import (
     handle_workspace_ready,
     stage_attempt_num,
 )
-from factory.git_ops import GitError, cleanup_worktree, current_head_sha, working_tree_fingerprint
+from factory.git_ops import current_head_sha, working_tree_fingerprint
 from factory.machine import (
     escalate,
-    on_aborted,
     on_ci_fix_done,
     on_implementing_done,
     on_local_fix_done,
@@ -48,9 +46,6 @@ from factory.machine import (
     start_planning,
 )
 from factory.models import (
-    ActiveAgentRef,
-    AgentLaunchSpec,
-    AgentStatus,
     IntakeSpec,
     RepoConfig,
     RunState,
@@ -61,26 +56,16 @@ from factory.queue_scheduler import activate_queued_resume
 from factory.reporting import (
     finalize_run_reports_and_notify,
     notify_paseo_caller,
-    wait_for_agent_with_heartbeat,
 )
-from factory.runner.base import AgentRunner, RunnerError
+from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
-from factory.states import PAUSED_STATES, TERMINAL_STATES, State, VerifySubstep
-from factory.store import RunStore, StoreCorruptionError
-from factory.ui_store import read_json as read_ui_json
+from factory.states import PAUSED_STATES, TERMINAL_STATES, State
+from factory.store import RunStore
 
-_RUNNING_AGENT_STATUSES: frozenset[str] = frozenset(
-    {"running", "queued", "starting", "pending", "in_progress", "active", "busy"}
-)
-_FAILED_AGENT_STATUSES: frozenset[str] = frozenset({"error", "failed", "crashed", "killed"})
 _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-class FactoryEngine:
+class FactoryEngine(StageDispatcher):
     """Deterministic L4 background orchestration loop with crash-safe agent dispatch."""
 
     def __init__(
@@ -102,162 +87,6 @@ class FactoryEngine:
         self.clock_fn, self.heartbeat_wait_fn = clock_fn, heartbeat_wait_fn
         self.queue_dir = queue_dir
         self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
-
-    def _save_state(self, state: RunState) -> None:
-        state.updated_at = _utc_now_iso()
-        self.store.save_state(state)
-
-    def _capture_agent_logs(self, agent_id: str, log_name: str) -> Path:
-        try:
-            content = self.runner.logs(agent_id, tail=40)
-        except RunnerError as exc:
-            content = f"[factory:engine] Failed to retrieve logs for {agent_id}: {exc}\n"
-        return self.store.write_log(log_name, content)
-
-    def _resolve_runner_params(
-        self, intake: IntakeSpec, stage_key: str
-    ) -> tuple[str, str | None, str | None, str | None, int]:
-        rcfg = self.repo_cfg.runner
-        override = rcfg.stage_overrides.get(stage_key, {})
-        provider = str(intake.overrides.provider or override.get("provider") or rcfg.default_provider)
-        model = override.get("model") or rcfg.default_model
-        thinking = override.get("thinking") or rcfg.default_thinking
-        mode = override.get("mode") or rcfg.provider_modes.get(provider)
-        timeout_sec = int(override.get("timeout_sec") or rcfg.stage_timeout_sec)
-        return provider, model, thinking, mode, timeout_sec
-
-    def _dispatch_stage_agent(
-        self,
-        intake: IntakeSpec,
-        state: RunState,
-        stage: State,
-        substep: VerifySubstep | None,
-        round_num: int,
-        *,
-        failure_summary: str | None = None,
-        human_decision: str | None = None,
-        ui_review_ref: str | None = None,
-        validator: Callable[[dict[str, Any], Path], Any] | None = None,
-        validation_error_code: str = "INVALID_STAGE_OUTPUT",
-        on_launch: Callable[[], None] | None = None,
-    ) -> tuple[Any, Path] | RunState:
-        """Two-step crash-safe agent dispatch: inspect active_agent -> launch/persist -> wait."""
-        stage_key = stage_config_key(stage, substep)
-        stem = f"{stage_key}-r{round_num}"
-        scope_audit = is_scope_audit(state, substep)
-        ui = self.repo_cfg.ui_evidence
-        audit_ui = stage_key == "verifying_audit" and (scope_audit or intake.ui_touched or (ui and ui.path_globs))
-        if scope_audit:
-            stem = f"{stage_key}-scope-r{round_num}"
-        brief_path = self.store.prompts_dir / f"{stem}-brief.md"
-        result_path = self.store.results_dir / f"{stem}.json"
-        provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
-
-        def _wait(aid: str) -> AgentStatus:
-            return wait_for_agent_with_heartbeat(
-                store=self.store, repo_cfg=self.repo_cfg, runner=self.runner,
-                clock_fn=self.clock_fn, wait_fn=self.heartbeat_wait_fn,
-                agent_id=aid, timeout_sec=timeout_sec, intake=intake, state=state,
-                stage=stage, substep=substep, round_num=round_num,
-            )
-
-        active = state.active_agent
-        reusing = (
-            active is not None
-            and active.state == stage
-            and active.substep == substep
-            and active.round_num == round_num
-        )
-        if reusing and active is not None:
-            agent_id = active.agent_id
-            effective_result_path = Path(active.result_path) if active.result_path else result_path
-            try:
-                inspected = self.runner.inspect(agent_id)
-                wait_status = _wait(agent_id) if inspected.status.strip().lower() in _RUNNING_AGENT_STATUSES else inspected
-            except RunnerError as exc:
-                with contextlib.suppress(RunnerError):
-                    self.runner.stop(agent_id)
-                ev = [str(brief_path)] if brief_path.is_file() else []
-                return escalate(state, exc.code, f"Stage {stage_key} (agent={agent_id}) failed: {exc}", ev)
-        else:
-            effective_result_path = result_path
-            try:
-                brief_text = render_stage_brief(
-                    stage=stage, substep=substep, intake=intake, state=state, repo_cfg=self.repo_cfg,
-                    result_path=str(effective_result_path), failure_summary=failure_summary,
-                    human_decision=human_decision, ui_review_ref=ui_review_ref,
-                    scope_ref=write_scope_input(self.store, state, stem, scope_audit, intake)
-                    if audit_ui else None,
-                )
-            except (OSError, ValueError) as exc:
-                return escalate(state, "INVALID_STAGE_INPUT", str(exc), [ui_review_ref] if ui_review_ref else [])
-            brief_path.parent.mkdir(parents=True, exist_ok=True)
-            brief_path.write_text(brief_text, encoding="utf-8")
-            with contextlib.suppress(OSError):
-                if effective_result_path.exists():
-                    effective_result_path.unlink()
-
-            stage_label = f"{stage.value}/{substep.value}" if substep else stage.value
-            spec = AgentLaunchSpec(
-                cwd=str(state.worktree_path or self.repo_cfg.root),
-                prompt=brief_text,
-                title=f"[factory:{self.repo_cfg.name}] {stage_label} r{round_num}",
-                provider=provider, model=model, thinking=thinking, mode=mode,
-                labels={"factory_run": intake.run_id, "factory_stage": stage_key, "factory_round": str(round_num)},
-                timeout_sec=timeout_sec, origin_agent_id=state.origin_agent_id,
-            )
-            try:
-                agent_id = self.runner.launch(spec)
-            except RunnerError as exc:
-                return escalate(state, exc.code, str(exc), [str(brief_path)])
-
-            state.active_agent = ActiveAgentRef(
-                agent_id=agent_id, state=stage, substep=substep, round_num=round_num,
-                provider=provider, result_path=str(effective_result_path), launched_at=_utc_now_iso(),
-            )
-            if on_launch is not None:
-                on_launch()
-            self._save_state(state)
-            try:
-                wait_status = _wait(agent_id)
-            except RunnerError as exc:
-                with contextlib.suppress(RunnerError):
-                    self.runner.stop(agent_id)
-                return escalate(state, exc.code, f"Stage {stage_key} (agent={agent_id}) failed: {exc}", [str(brief_path)])
-
-        settled = wait_status.status.strip().lower()
-        if settled == "timeout":
-            with contextlib.suppress(RunnerError):
-                self.runner.stop(agent_id)
-            log_path = self._capture_agent_logs(agent_id, f"{stem}-timeout.log")
-            return escalate(state, "STAGE_TIMEOUT", f"Stage {stage_key} (agent={agent_id}) timed out after {timeout_sec}s", [str(log_path)])
-
-        if not effective_result_path.is_file():
-            log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
-            extra = f" (agent status={wait_status.status!r})" if settled in _FAILED_AGENT_STATUSES else ""
-            return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
-
-        try:
-            if stage_key in ("verifying_visual", "verifying_audit"):
-                raw_result = read_ui_json(self.store.run_dir, str(effective_result_path.relative_to(self.store.run_dir)))
-            else:
-                raw_result = RunStore.read_json_strict(effective_result_path)
-        except (OSError, ValueError, StoreCorruptionError) as exc:
-            log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
-            return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
-
-        payload: Any = raw_result
-        if validator is not None:
-            try:
-                payload = validator(raw_result, effective_result_path)
-            except (ValueError, TypeError, KeyError, OSError, StoreCorruptionError, CSRVerificationError) as exc:
-                log_path = self._capture_agent_logs(agent_id, f"{stem}-invalid-output.log")
-                return escalate(state, validation_error_code, str(exc), [str(log_path), str(effective_result_path)])
-
-        if self.repo_cfg.runner.archive_agent_on_done:
-            with contextlib.suppress(RunnerError):
-                self.runner.archive(agent_id)
-        return payload, effective_result_path
 
     def _run_stage_result(
         self, intake: IntakeSpec, state: RunState, stage: State, **kw: Any
@@ -309,7 +138,7 @@ class FactoryEngine:
             and active.substep is None
             and active.round_num == round_num
         )
-        if not reusing_active and state.pr_number is not None:
+        if not reusing_active and not state.pending_dispatch and state.pr_number is not None:
             guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
                 if guard_esc.escalation and guard_esc.escalation.code == "MERGE_CONFLICT":
@@ -382,6 +211,9 @@ class FactoryEngine:
 
     def _step(self, ctx: StageContext, state: RunState) -> RunState:
         st = state.state
+        blocked = self._guard_dispatch(state)
+        if blocked:
+            return blocked
         if st == State.QUEUED:
             record_queued_wait(state, now_iso=_utc_now_iso())
             return (
@@ -475,23 +307,4 @@ class FactoryEngine:
     def abort(self, reason: str = "aborted by user") -> RunState:
         """Stop active agent, transition to ABORTED, and clean up factory-created worktree."""
         with self.store.acquire_lock():
-            state = self.store.load_state()
-            if state.state == State.ABORTED:
-                return state
-            if state.active_agent is not None:
-                try:
-                    self.runner.stop(state.active_agent.agent_id)
-                except RunnerError as exc:
-                    self.store.write_log("abort.log", f"Failed stopping agent: {exc}\n")
-            finalize_interrupted_phase_wait(
-                state, now_iso=_utc_now_iso(), max_pre_verify_wait_sec=self.repo_cfg.queue.pre_verify_merge_wait_sec,
-            )
-            aborted = on_aborted(state, reason=reason)
-            aborted.phase_wait = None
-            self._save_state(aborted)
-            if aborted.worktree_path and aborted.created_worktree_by_factory:
-                try:
-                    cleanup_worktree(Path(self.repo_cfg.root), Path(aborted.worktree_path), created_by_factory=True)
-                except GitError as exc:
-                    self.store.write_log("abort.log", f"Failed cleaning worktree: {exc}\n")
-            return aborted
+            return abort_locked(self.store, self.repo_cfg, self.runner, reason)[0]

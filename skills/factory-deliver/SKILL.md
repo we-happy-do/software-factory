@@ -175,7 +175,12 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 - 若状态为 `MERGED`，可读取 `<run_dir>/delivery-report.md` 向用户总结交付结果。
 - 若状态为 `WAITING_HUMAN` 或 `ESCALATED`，先读取 `<run_dir>/escalation-report.md` 及 `escalation.evidence_paths` 指向的报告/日志，向用户清晰说明暂停原因并征求决策。
 
+- **定位工作区**：新 Paseo run 首派后在目标主仓项目下查看「🏭 需求短标题」（同名追加短标识）。如 `status --run` 节选 `{"paseo_workspace":{"title":"🏭 优化队列","workspace_id":"w1","phase":"bound","archive_status":"pending"}}`，同时报告 `project_id`、主仓 `root` 与执行目录 `path`。发起会话和回调目标均不选择工作区。不同阶段 Agent 独立，暂停、排队和恢复复用原绑定。
+- **异常与升级**：检查 `paseo_workspace.error`、`recovery`、`pending_dispatch` 和 `active_agent`。核对原 daemon、完整 ID、成员、阶段标签和目录后再建议恢复。未决派发不能用 `--reverify` 跳过。缺失回执、身份冲突或版本不兼容时保留现场，请用户决策，不补造记录或改用目录派发。旧状态可能返回 `paseo_workspace: null`，已有 Agent 原位续接，不认领历史工作区。升级前核验 [Paseo 隔离验收规程](../../docs/wiki/verification-and-ci.md)。
+
 ### 2. 恢复暂停或熔断的运行（`resume`）
+
+自建树恢复前核对 `<run_dir>/worktree-owner.json`、原始 Git 管理目录及其随机标记。缺证或身份变化时保留现场，不手工补录、复制标记或用同路径重建树代替原树。旧版无凭证自建树的原 Agent 可原位续接，无法继续新派或自动删除。
 
 获得用户明确决策后，按实际暂停场景组合标志并加 `--detach` 唤醒后台：
 
@@ -225,13 +230,17 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
 
 ### 3. 中止运行与现场清理（`abort`）
 
-需要取消正在运行或暂停的任务时，执行 `abort`（优先向监督进程发终止信号并协同停止后台 worker，避免误报 `WORKER_CRASHED`，同时停止活跃 Agent、清理 `supervisor.pid`/`worker.pid` 与工厂自建 worktree，并接力拉起其他无依赖的就绪任务）：
+需要取消正在运行或暂停的任务时，执行 `abort`（优先向监督进程发终止信号并协同停止后台 worker，避免误报 `WORKER_CRASHED`，在归属确证后停止本次 Agent，先归档专属工作区再清理工厂自建 worktree，保留外部目录，并接力拉起其他无依赖的就绪任务）：
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
   --run <run_dir> \
   --reason "<abort reason>"
 ```
+
+已进入 `MERGED` 或 `ABORTED` 且归档或 Git 收尾未完成时，核对原 daemon、工作区归属与成员后执行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>`。此操作只重试清理，不重新派单或合入。回执丢失且工作区已不可见时不能推断成功。核查 `logs/paseo-cleanup.log` 与 `archive_status`，仅 `done` 表示绑定的收尾完成。首次清理在确认自建路径后、停止 Agent 或远端核验前保存 HEAD 与工作树指纹。基线缺失、归属或路径不明、工作树发生变化时保留目录，向用户报告并先备份改动。若 Git 收尾受阻，在工作树运行 `git ls-files --others` 查看全部未跟踪文件。首次清理和重试都会保留含这些文件的工作树，包括基线中已有的忽略项。备份后人工处理，重试不会补录基线，不要手工填入当前值或强制清理。新绑定首次清理与重试均保留尚存的远端分支，请单独报告人工核查。
+
+对已绑定工作树，还请在工作树内运行 `git ls-files -v`，核对小写标记（`assume-unchanged`）或 `S`（`skip-worktree`）。这些标记可能隐藏草稿，首次清理和重试都会保留工作树与标记。请先备份并人工核查，不要批量清除标记。
 
 ### 4. 死进程巡检与宿主机定时守护（`watchdog`）
 

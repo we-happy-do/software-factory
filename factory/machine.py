@@ -6,25 +6,11 @@ import copy
 import re
 from typing import Any
 
+from factory import models, states
 from factory import review_budget as rb
 from factory.context_pack import validate_design_doc
-from factory.models import (
-    CIStatus,
-    CSRResolveOutcome,
-    CSRReviewOutcome,
-    EscalationInfo,
-    IntakeSpec,
-    RepoConfig,
-    RunState,
-)
-from factory.states import (
-    PAUSED_STATES,
-    InvalidTransitionError,
-    ReverifyOrigin,
-    State,
-    VerifySubstep,
-    assert_transition,
-)
+from factory.models import CIStatus, EscalationInfo, IntakeSpec, RepoConfig, RunState
+from factory.states import PAUSED_STATES, ReverifyOrigin, State, VerifySubstep, assert_transition
 
 _CONVENTIONAL_RE = re.compile(r"^(feat|fix|refactor|docs|test|chore|perf|ci|build|style)(?:\(([a-z0-9._/-]+)\))?!?: .+$")
 _PROCESS_PREFIX_RE = re.compile(r"^(?:(?:wip|tmp|temp)(?=$|[:\s(-])|(?:fixup!|squash!|amend!)(?=$|\s))", re.I)
@@ -45,7 +31,7 @@ def _record(nxt: RunState, src: State, dst: State, event: str, **extra: Any) -> 
 
 def _require_state(state: RunState, expected: State, fn_name: str) -> None:
     if state.state != expected:
-        raise InvalidTransitionError(state.state, expected, f"{fn_name} requires {expected.value}")
+        raise states.InvalidTransitionError(state.state, expected, f"{fn_name} requires {expected.value}")
 
 
 def _transition(state: RunState, dst: State, event: str, *, expected: State | None = None, keep_pending_compensation: bool = False, **extra: Any) -> RunState:
@@ -53,7 +39,15 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
         _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
-    nxt.state, nxt.active_agent, nxt.phase_wait = dst, None, None
+    nxt.state, nxt.phase_wait = dst, None
+    code = str(extra.get("code", ""))
+    uncertain = (
+        state.pending_dispatch
+        or code.startswith("PASEO_")
+        or code in {"WORKER_CRASHED", "WORKER_DEAD", "RUNTIME_ERROR", "RUNNER_UNAVAILABLE"}
+    )
+    if event != "resume" and not (dst == State.ESCALATED and uncertain):
+        nxt.active_agent = None
     if nxt.ui_checkpoint and dst in {State.LOCAL_FIXING, State.CI_FIXING, State.IMPLEMENTING}:
         nxt.ui_checkpoint.update(closed=True, phase="closed")
     if not keep_pending_compensation:
@@ -149,9 +143,9 @@ def on_workspace_ready(
 ) -> RunState:
     """Transition DESIGN_FROZEN or QUEUED (non-resume) -> WORKSPACE_READY once setup succeeds."""
     if state.state not in {State.DESIGN_FROZEN, State.QUEUED}:
-        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "on_workspace_ready requires DESIGN_FROZEN or QUEUED")
+        raise states.InvalidTransitionError(state.state, State.WORKSPACE_READY, "on_workspace_ready requires DESIGN_FROZEN or QUEUED")
     if state.state == State.QUEUED and state.resume_target_state is not None:
-        raise InvalidTransitionError(state.state, State.WORKSPACE_READY, "queued resume must use activate_queued_resume")
+        raise states.InvalidTransitionError(state.state, State.WORKSPACE_READY, "queued resume must use activate_queued_resume")
     if intake is not None and not intake.design.frozen:
         raise ValueError("Cannot advance to WORKSPACE_READY while intake.design.frozen is False")
     if not worktree_path.strip() or not branch.strip():
@@ -278,7 +272,7 @@ def on_pr_opened(
 
 
 def on_review_done(
-    state: RunState, outcome: CSRReviewOutcome, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
+    state: RunState, outcome: models.CSRReviewOutcome, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
 ) -> RunState:
     """Advance REVIEWING -> CI_WAITING (pass) or RESOLVING / ESCALATED (fail)."""
     _require_state(state, State.REVIEWING, "on_review_done")
@@ -314,7 +308,7 @@ def on_review_done(
 
 
 def on_resolve_done(
-    state: RunState, outcome: CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
+    state: RunState, outcome: models.CSRResolveOutcome, tree_fp: str, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
 ) -> RunState:
     """Advance RESOLVING -> REVERIFYING, REVIEWING (dismissed_only), WAITING_HUMAN, or ESCALATED."""
     _require_state(state, State.RESOLVING, "on_resolve_done")
@@ -453,6 +447,8 @@ def apply_resume(
 
     esc = state.escalation
     if reverify:
+        if state.active_agent or state.pending_dispatch:
+            raise ValueError("Cannot --reverify with an unfinished dispatch")
         missing_ws = not (state.worktree_path and state.worktree_path.strip() and state.branch and state.branch.strip())
         src_state = state.resume_target_state if (esc is not None and esc.paused_from_state == State.QUEUED and state.resume_target_state is not None) else (esc.paused_from_state if esc is not None else None)
         if missing_ws or src_state in {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED, State.WORKSPACE_READY}:
@@ -462,6 +458,8 @@ def apply_resume(
         target = esc.paused_from_state if esc else State.REVERIFYING
         if target == State.QUEUED and state.resume_target_state is not None:
             target = state.resume_target_state
+    if not state.dispatch_matches(target):
+        raise ValueError("Resume conflicts with unfinished dispatch")
     granted_key, granted_rounds = None, 0
     if state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":

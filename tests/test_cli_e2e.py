@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from factory.git_ops import prepare_worktree
 from factory.models import ActiveAgentRef, EscalationInfo, IntakeSpec, RunState
 from factory.runner import register_runner, unregister_runner
 from factory.scm import register_scm_adapter, unregister_scm_adapter
@@ -391,14 +392,6 @@ class TestFactoryCLIE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sf-cli-resume-") as tmp:
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "resume-repo")
-            wt_dir = repo_dir / ".worktrees" / "factory-resume-test"
-            wt_dir.parent.mkdir(parents=True, exist_ok=True)
-            _run_git(repo_dir, "worktree", "add", "-b", "factory/resume-test", str(wt_dir), "main")
-
-            # Modify ratchet file in worktree so --allow-ratchet-once computes real fingerprint
-            ratchet_file = wt_dir / "tests" / "arch" / "ratchet-baseline.json"
-            ratchet_file.write_text('{"defaultMaxSourceLines": 520}\n', encoding="utf-8")
-
             design_src = tmp_path / "design.md"
             design_src.write_text("# Resume Test Design\n", encoding="utf-8")
             rc, init_out, _ = _invoke_cli(
@@ -415,6 +408,11 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(rc, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
             store = RunStore(run_dir)
+            wt_dir = prepare_worktree(repo_dir, run_dir.name, "resume-test", "main").worktree_path
+            # Modify ratchet file in worktree so --allow-ratchet-once computes real fingerprint
+            ratchet_file = wt_dir / "tests" / "arch" / "ratchet-baseline.json"
+            ratchet_file.write_text('{"defaultMaxSourceLines": 520}\n', encoding="utf-8")
+
             st = store.load_state()
             st.state = State.ESCALATED
             st.worktree_path = str(wt_dir)

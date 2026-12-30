@@ -13,12 +13,12 @@
 ## 集成与适配
 
 - [交付清单冻结与只读预览](./delivery-preview.md)：单项与三项示例、人工批准摘要、版本与路径冲突检查、独立验收清单、范围与依赖错误处理
-- [Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)：PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
+- [Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)：Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
 - [业务仓定向 UI 视觉验收与交付](./ui-evidence.md)：协议 v1 的触发条件、旧命令迁移、场景与视口选择、逐图审查、定向补拍、离线验收、恢复和批准清单发布
 
 ## 工程与门禁
 
-- [本地验证、双钩子与 CI 门禁](./verification-and-ci.md)：check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子与 3 分钟 CI 预算
+- [本地验证、双钩子与 CI 门禁](./verification-and-ci.md)：check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收、工作树创建凭证与恢复检查
 
 ## 常青契约与操作手册
 

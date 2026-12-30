@@ -290,6 +290,9 @@ def validate_runner_models(
 
 
 _PERMANENT_AGENT_CREATE_MARKERS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "deadline exceeded",
     "unknown provider",
     "invalid provider",
     "provider not found",
@@ -360,6 +363,28 @@ def extract_paseo_error_info(stdout: str, stderr: str) -> tuple[str | None, str]
         if found is not None:
             return found
     return None, ""
+
+
+def is_config_rejection(stdout: str, stderr: str) -> bool:
+    """Require one unambiguous creation error, without a competing receipt."""
+    if bool(stdout.strip()) == bool(stderr.strip()):
+        return False
+    try:
+        payload = json.loads(stdout.strip() or stderr.strip())
+    except ValueError:
+        return False
+    if not isinstance(payload, dict) or set(payload) != {"error"}:
+        return False
+    error = payload["error"]
+    return (
+        isinstance(error, dict) and set(error) == {"code", "message"}
+        and error["code"] == "AGENT_CREATE_FAILED"
+        and isinstance(error["message"], str)
+        and bool(re.fullmatch(
+            r"(?:(?:unknown|invalid) (?:model|provider)|invalid (?:mode|thinking))[: ]+[-\w./:]+",
+            error["message"], re.IGNORECASE,
+        ))
+    )
 
 
 def is_retryable_launch_failure(returncode: int, stdout: str, stderr: str) -> bool:

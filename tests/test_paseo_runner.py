@@ -54,6 +54,36 @@ class TestPaseoRunner(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
 
+    def test_inspect_rejects_ambiguous_or_warned_evidence(self) -> None:
+        runner = PaseoRunner()
+        for raw in (
+            '{"id":"agt-1","status":"running","status":"idle"}',
+            '{"id":"agt-1","status":"idle","labels":{"run":"other","run":"mine"}}',
+            '{"id":"agt-1","status":"idle","warnings":["incomplete"]}',
+        ):
+            with (
+                self.subTest(raw=raw),
+                patch("factory.runner.paseo.subprocess.run", return_value=_completed(stdout=raw)),
+                self.assertRaises(RunnerError),
+            ):
+                runner.inspect("agt-1")
+
+    def test_bound_launch_uses_workspace_and_origin(self) -> None:
+        runner = PaseoRunner(host="remote", home="/home/test")
+        spec = AgentLaunchSpec("/wt", "-prompt", "stage", "codex", workspace_id="W", origin_agent_id="origin")
+        with (
+            patch.dict(os.environ, {"PASEO_WORKSPACE_ID": "other"}),
+            patch("factory.runner.paseo.subprocess.run", return_value=_completed('{"id":"new"}')) as run,
+        ):
+            self.assertEqual(runner.launch(spec), "new")
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--workspace")+1], "W")
+        self.assertNotIn("--cwd", args)
+        self.assertNotIn("--new-workspace", args)
+        self.assertEqual(args[-6:], ["--host", "remote", "--home", "/home/test", "--", "-prompt"])
+        self.assertNotIn("PASEO_WORKSPACE_ID", run.call_args.kwargs["env"])
+        self.assertEqual(run.call_args.kwargs["env"]["PASEO_AGENT_ID"], "origin")
+
     def test_paseo_launch_constructs_flags_and_parses_agent_id(self) -> None:
         runner = PaseoRunner()
         spec = AgentLaunchSpec(

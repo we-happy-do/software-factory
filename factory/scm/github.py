@@ -171,9 +171,9 @@ class GitHubAdapter:
             raise EvidenceUploadError(f"Failed to resolve GitHub login via gh api user: {detail}", gist_id=gist_id)
         return proc.stdout.strip().splitlines()[0].strip()
 
-    def _fetch_failed_run_log_tail(self, repo_root: Path, run_id: str) -> str:
+    def _fetch_failed_log_tail(self, repo_root: Path, *selector: str) -> str:
         try:
-            proc = self._run_gh(["run", "view", run_id, "--log-failed"], cwd=repo_root, timeout=60)
+            proc = self._run_gh(["run", "view", *selector, "--log-failed"], cwd=repo_root, timeout=60)
         except SCMError:
             return ""
         if proc.returncode != 0:
@@ -181,15 +181,21 @@ class GitHubAdapter:
         combined = proc.stdout.strip() or proc.stderr.strip()
         return _truncate_log_tail(combined, self.log_tail_lines) if combined else ""
 
-    def _fetch_failed_job_log_tail(self, repo_root: Path, job_id: str) -> str:
+    def _required_names(self, repo_root: Path, branch: str) -> set[str]:
+        """Best-effort ruleset diagnostics. Only GitHub can clear a blocked PR."""
+        if not branch:
+            return set()
+        endpoint = "repos/{owner}/{repo}/rules/branches/" + quote(branch, safe="")
+        query = '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]'
         try:
-            proc = self._run_gh(["run", "view", "--job", job_id, "--log-failed"], cwd=repo_root, timeout=60)
+            proc = self._run_gh(["api", endpoint, "--jq", query], cwd=repo_root, timeout=15)
+            if proc.returncode == 0:
+                names = self._parse_json(proc.stdout, action="api branch rules")
+                if isinstance(names, list):
+                    return {name for name in names if isinstance(name, str) and name}
         except SCMError:
-            return ""
-        if proc.returncode != 0:
-            return ""
-        combined = proc.stdout.strip() or proc.stderr.strip()
-        return _truncate_log_tail(combined, self.log_tail_lines) if combined else ""
+            pass
+        return set()
 
     def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
         """Locate an existing open PR for `head_branch`, or return None."""
@@ -258,13 +264,7 @@ class GitHubAdapter:
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
         """Inspect PR status checks and attach truncated failed Actions run logs."""
         proc = self._run_gh(
-            [
-                "pr",
-                "view",
-                str(pr_number),
-                "--json",
-                "statusCheckRollup,headRefOid,mergeStateStatus",
-            ],
+            ["pr", "view", str(pr_number), "--json", "statusCheckRollup,headRefOid,mergeStateStatus,baseRefName"],
             cwd=repo_root,
         )
         self._require_ok(proc, action="pr view checks", code="CI_QUERY_FAILED")
@@ -282,7 +282,7 @@ class GitHubAdapter:
 
         rollup = data.get("statusCheckRollup")
         entries = rollup if isinstance(rollup, list) else []
-        passed_count = 0
+        passed_names: list[str] = []
         pending_names: list[str] = []
         failed_entries: list[dict[str, Any]] = []
         log_cache: dict[str, str] = {}
@@ -292,7 +292,7 @@ class GitHubAdapter:
                 continue
             category, name, detail_status, url = _classify_check_entry(raw_entry)
             if category == "pass":
-                passed_count += 1
+                passed_names.append(name)
             elif category == "pending":
                 pending_names.append(name)
             else:
@@ -303,31 +303,23 @@ class GitHubAdapter:
                 }
                 job_match = _ACTIONS_JOB_ID_RE.search(url)
                 run_match = _ACTIONS_RUN_ID_RE.search(url)
-                if job_match:
-                    run_id, job_id = job_match.group(1), job_match.group(2)
-                    fail_item["run_id"] = run_id
-                    fail_item["job_id"] = job_id
-                    job_key = f"job:{job_id}"
-                    if job_key not in log_cache:
-                        log_cache[job_key] = self._fetch_failed_job_log_tail(repo_root, job_id)
-                    tail = log_cache[job_key]
-                    if not tail:
-                        run_key = f"run:{run_id}"
-                        if run_key not in log_cache:
-                            log_cache[run_key] = self._fetch_failed_run_log_tail(repo_root, run_id)
-                        tail = log_cache[run_key]
-                    if tail:
-                        fail_item["log_tail"] = tail
-                elif run_match:
+                if run_match:
                     run_id = run_match.group(1)
                     fail_item["run_id"] = run_id
-                    run_key = f"run:{run_id}"
-                    if run_key not in log_cache:
-                        log_cache[run_key] = self._fetch_failed_run_log_tail(repo_root, run_id)
-                    if log_cache[run_key]:
-                        fail_item["log_tail"] = log_cache[run_key]
+                    selectors = [(f"run:{run_id}", (run_id,))]
+                    if job_match:
+                        job_id = job_match.group(2)
+                        fail_item["job_id"] = job_id
+                        selectors.insert(0, (f"job:{job_id}", ("--job", job_id)))
+                    for key, selector in selectors:
+                        if key not in log_cache:
+                            log_cache[key] = self._fetch_failed_log_tail(repo_root, *selector)
+                        if log_cache[key]:
+                            fail_item["log_tail"] = log_cache[key]
+                            break
                 failed_entries.append(fail_item)
 
+        passed_count = len(passed_names)
         total = passed_count + len(pending_names) + len(failed_entries)
         merge_state = str(data.get("mergeStateStatus") or "").strip().upper()
         if failed_entries:
@@ -337,9 +329,15 @@ class GitHubAdapter:
         elif pending_names:
             state = "PENDING"
             summary = f"{len(pending_names)}/{total} checks pending: {', '.join(pending_names)}"
-        elif total == 0 and merge_state in {"BLOCKED", "UNKNOWN"}:
+        elif merge_state in {"BLOCKED", "UNKNOWN"}:
             state = "PENDING"
-            summary = f"No status checks reported yet while PR mergeStateStatus={merge_state}"
+            summary = f"Waiting for GitHub merge requirements (mergeStateStatus={merge_state})"
+            if merge_state == "BLOCKED":
+                required = self._required_names(repo_root, str(data.get("baseRefName") or ""))
+                pending_names = sorted(required.difference(passed_names))
+                if pending_names:
+                    total += len(pending_names)
+                    summary += f"; missing required checks: {', '.join(pending_names)}"
         else:
             state = "SUCCESS"
             summary = f"All {total} status checks passed" if total else "No status checks reported"

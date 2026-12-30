@@ -327,6 +327,20 @@ def collect_phase_resources(qstore: QueueStore, defaults_queue: QueueConfig, sna
     ).to_dict()
 
 
+def workspace_status(state: RunState) -> dict[str, Any] | None:
+    binding, pending = state.paseo_workspace, state.pending_dispatch
+    if not binding and not pending:
+        return None
+    fields = ("project_id", "workspace_id", "title", "root", "path", "phase", "archive_status", "error", "recovery")
+    return {
+        **{k: getattr(binding, k, None) for k in fields},
+        "pending_dispatch": {
+            "stage": pending.stage.value, "round_num": pending.round_num,
+            "substep": pending.substep.value if pending.substep else None,
+        } if pending else None,
+    }
+
+
 def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -> dict[str, Any]:
     """Build single-run CLI status payload including phase_wait, concurrency metrics, and review_budget."""
     esc = (
@@ -346,7 +360,7 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -
         "concurrency_metrics": st.concurrency_metrics.to_public_dict(),
         "budgets": st.budgets.to_dict(),
         "review_budget": build_review_budget_summary(st, repo_cfg),
-        "escalation": esc, "active_agent": act,
+        "escalation": esc, "active_agent": act, "paseo_workspace": workspace_status(st),
         "origin_agent_id": st.origin_agent_id, "caller_agent_id": st.caller_agent_id,
         "updated_at": st.updated_at,
     }

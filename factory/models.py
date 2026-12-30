@@ -277,6 +277,7 @@ class ActiveAgentRef(SerializableModel):
     provider: str = ""
     result_path: str = ""
     launched_at: str = ""
+    dispatch_token: str | None = None
 
 
 @dataclass
@@ -286,6 +287,37 @@ class EscalationInfo(SerializableModel):
     paused_from_state: State
     evidence_paths: list[str] = field(default_factory=list)
     suggested_actions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PaseoWorkspace(SerializableModel):
+    run_id: str
+    target_key: str
+    root: str
+    path: str
+    title: str
+    phase: str = "creating"
+    project_id: str | None = None
+    workspace_id: str | None = None
+    receipt_id: str | None = None
+    error: str | None = None
+    recovery: str | None = None
+    archive_status: str = "pending"
+    cleanup_head: str | None = None
+    cleanup_fingerprint: str | None = None
+    agent_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PendingDispatch(SerializableModel):
+    token: str
+    stage: State
+    substep: VerifySubstep | None
+    round_num: int
+    provider: str
+    result_path: str
+    receipt_agent_id: str | None = None
+    receipt_conflict: str | None = None
 
 
 @dataclass
@@ -338,6 +370,31 @@ class RunState(SerializableModel):
     ui_checkpoint: dict[str, Any] | None = None
     ui_scope_baseline: dict[str, Any] | None = None
     pending_ui_pr_number: int | None = None
+    paseo_workspace: PaseoWorkspace | None = None
+    pending_dispatch: PendingDispatch | None = None
+    worktree_receipt_required: bool = False
+
+    def dispatch_matches(self, stage: State | None) -> bool:
+        """Match in-flight work to the stage and its UI checkpoint before resuming."""
+        active, pending = self.active_agent, self.pending_dispatch
+        if not active and not pending:
+            return True
+        if active and pending:
+            return False
+        step = (self.verify_substep or VerifySubstep.AUDIT_AND_WIKI) if stage == State.VERIFYING else None
+        if stage == State.REVERIFYING or step == VerifySubstep.CAPTURE_AND_CHECK_UI:
+            cp = self.ui_checkpoint or {}
+            if cp.get("stage") != stage.value or cp.get("closed"):
+                return False
+            step = {"reviewing": VerifySubstep.CAPTURE_AND_CHECK_UI,
+                    "scope_audit": VerifySubstep.AUDIT_AND_WIKI}.get(cp.get("phase"))
+            if not step:
+                return False
+        if step in {VerifySubstep.COMMIT_AND_VERIFY, VerifySubstep.GATES}:
+            return False
+        if active:
+            return (active.state, active.substep) == (stage, step)
+        return (pending.stage, pending.substep) == (stage, step)
 
 
 @dataclass
@@ -425,6 +482,7 @@ class AgentLaunchSpec(SerializableModel):
     labels: dict[str, str] = field(default_factory=dict)
     timeout_sec: int = 1800
     origin_agent_id: str | None = None
+    workspace_id: str | None = None
 
 
 @dataclass

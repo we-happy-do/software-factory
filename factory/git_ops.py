@@ -14,21 +14,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from factory import repo_identity
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
-from factory.repo_identity import (
-    check_git_credential_for_host as check_git_credential_for_host,
-)
-from factory.repo_identity import repo_git_admin_lock
+from factory.repo_identity import GitError, WorktreeOwner, repo_git_admin_lock
+from factory.repo_identity import check_git_credential_for_host as check_git_credential_for_host
 from factory.store import ensure_factory_excluded
 
 _SAFE_ENV_SUFFIXES: tuple[str, ...] = (".example", ".sample")
 _WILDCARDS: frozenset[str] = frozenset({"*", "?", "["})
 _SECRET_SEG_RE = re.compile(r"^(?:\.env(?:\.[^/\\]+)?|\.config\.json|.*\.(?:pem|key))$", re.I)
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-class GitError(RuntimeError):
-    """Raised when a Git operation, worktree setup, or Gist push fails."""
 
 
 @dataclass(frozen=True)
@@ -162,20 +157,15 @@ def _list_untracked_files(worktree: Path) -> list[str]:
 def _run_setup_command(
     cmd: list[str], worktree: Path, log_dir: Path | None, name: str, *, guard_fds: tuple[int, ...] = (),
 ) -> None:
-    if log_dir is not None:
-        res = run_logged_command(cmd, worktree, Path(log_dir) / name, guard_fds=guard_fds)
-    else:
-        with tempfile.TemporaryDirectory(prefix="factory-setup-log-") as tmp_dir:
-            res = run_logged_command(cmd, worktree, Path(tmp_dir) / name, guard_fds=guard_fds)
+    logs = contextlib.nullcontext(log_dir) if log_dir is not None else tempfile.TemporaryDirectory(prefix="factory-setup-log-")
+    with logs as directory:
+        res = run_logged_command(cmd, worktree, Path(directory) / name, guard_fds=guard_fds)
     if res.returncode != 0:
         raise GitError(f"Workspace setup command {cmd!r} failed (rc={res.returncode}): {res.tail}")
 
 
 def prepare_worktree(
-    repo_root: Path,
-    run_id: str,
-    slug: str,
-    base_branch: str,
+    repo_root: Path, run_id: str, slug: str, base_branch: str,
     *,
     existing_worktree: Path | None = None,
     sync_skills_script: Path | None = None,
@@ -191,33 +181,23 @@ def prepare_worktree(
         raise GitError("slug must be non-empty")
     branch_name = clean_slug if clean_slug.startswith("factory/") else f"factory/{clean_slug}"
 
+    owner = None
     if existing_worktree is not None:
         wt = Path(existing_worktree).expanduser().resolve()
-        if not wt.is_dir() or _run_git_text(wt, ["rev-parse", "--is-inside-work-tree"]) != "true":
-            raise GitError(f"Path is not a valid git worktree: {wt}")
-        cur = _run_git_text(wt, ["rev-parse", "--abbrev-ref", "HEAD"])
-        if not cur or cur == "HEAD":
-            raise GitError(f"Existing worktree is in detached HEAD state: {wt}")
-        norm_base = base_branch.strip().removeprefix("origin/")
-        if cur in {base_branch.strip(), norm_base}:
-            raise GitError(f"Existing worktree must not be on base branch {cur!r}: {wt}")
-        if _run_git_text(wt, ["status", "--porcelain"]):
-            raise GitError(f"Existing worktree has uncommitted changes: {wt}")
-        branch, created_by_factory = cur, False
+        branch, created_by_factory = repo_identity.external_branch(wt, base_branch), False
     else:
+        owner = WorktreeOwner(resolved_root, run_id, branch_name)
         with repo_git_admin_lock(resolved_root):
             if _run_git_bytes(resolved_root, ["remote", "get-url", "origin"], check=False).returncode == 0:
                 _run_git_bytes(resolved_root, ["fetch", "origin", base_branch], check=False)
             start_ref = _resolve_base_ref(resolved_root, base_branch)
-            worktree_path = resolved_root / ".worktrees" / f"factory-{run_id}"
-            worktree_path.parent.mkdir(parents=True, exist_ok=True)
-            if worktree_path.exists():
-                proc = _run_git_bytes(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-                if proc.returncode != 0 or proc.stdout.decode("utf-8", errors="replace").strip() != branch_name:
-                    raise GitError(f"Worktree path already exists and is not on {branch_name!r}: {worktree_path}")
-            else:
-                _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch_name, str(worktree_path), start_ref])
-        wt, branch, created_by_factory = worktree_path.resolve(), branch_name, True
+            owner.check_destination()
+            wt, branch, created_by_factory = owner.path, branch_name, True
+            if not wt.exists() and not owner.receipt.exists():
+                wt.parent.mkdir(parents=True, exist_ok=True)
+                _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch, str(wt), start_ref])
+                owner.record_creation()
+            owner.verify(wt)
 
     workspace = WorkspaceResult(worktree_path=wt, branch=branch, created_by_factory=created_by_factory)
     if on_worktree is not None:
@@ -229,18 +209,26 @@ def prepare_worktree(
         if not script.is_file():
             raise GitError(f"sync_skills_script not found: {script}")
         sync_cmd = [str(script), "--repo", str(wt)] if os.access(script, os.X_OK) else ["bash", str(script), "--repo", str(wt)]
+        if owner:
+            owner.verify(wt)
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
 
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
-        cmd = list(raw_cmd)
-        with setup_guard(wt) if setup_guard and cmd else contextlib.nullcontext(()) as fds:
-            _run_setup_command(cmd, wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
+        with setup_guard(wt) if setup_guard and raw_cmd else contextlib.nullcontext(()) as fds:
+            if owner:
+                owner.verify(wt)
+            _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
 
+    if owner:
+        owner.verify(wt)
     return workspace
 
 
-def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory: bool) -> None:
-    """Remove a factory-created worktree; never deletes user/Paseo-owned worktrees."""
+def cleanup_worktree(
+    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected: tuple[str, str] | None = None,
+    owner: WorktreeOwner | None = None,
+) -> None:
+    """Retain bound checkouts intact because writers need not take our admin lock."""
     if not created_by_factory:
         return
     resolved_root, resolved_wt = Path(repo_root).expanduser().resolve(), Path(worktree_path).expanduser().resolve()
@@ -248,24 +236,44 @@ def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory
         raise GitError("Refusing to remove main repository root as a worktree")
     with repo_git_admin_lock(resolved_root):
         if resolved_wt.exists():
+            dest = repo_identity.retention_destination(resolved_wt, expected) if expected is not None else None
+            if owner:
+                owner.verify(resolved_wt)
+            if dest is not None:
+                _run_git_bytes(resolved_root, ["worktree", "move", str(resolved_wt), str(dest)])
+                return
             proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
             if proc.returncode != 0 and resolved_wt.exists():
-                detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-                raise GitError(f"Failed to remove worktree {resolved_wt}: {detail}")
-        _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
+                raise GitError(f"Failed to remove worktree {resolved_wt}: {proc.stderr!r}")
+        if expected is None:
+            _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
 
 
-def delete_merged_branch(repo_root: Path, branch: str) -> None:
-    """Best-effort delete remote and local branch after PR merge and worktree cleanup."""
-    root, clean_branch = Path(repo_root).expanduser().resolve(), branch.strip()
-    if not clean_branch:
+def delete_merged_branch(
+    repo_root: Path, branch: str, *, expected_head: str | None = None, preserve_remote: bool = False
+) -> None:
+    """Only remove matching merged refs. A bound run cannot prove remote ref continuity."""
+    root, ref = Path(repo_root).expanduser().resolve(), f"refs/heads/{branch.strip()}"
+    if not branch.strip():
         return
     with repo_git_admin_lock(root):
-        with contextlib.suppress(GitError):
-            if _run_git_bytes(root, ["remote", "get-url", "origin"], check=False).returncode == 0:
-                _run_git_bytes(root, ["push", "origin", "--delete", clean_branch], check=False, timeout_sec=30)
-        with contextlib.suppress(GitError):
-            _run_git_bytes(root, ["branch", "-D", clean_branch], check=False, timeout_sec=30)
+        _run_git_bytes(root, ["check-ref-format", ref])
+        query = ["for-each-ref", "--format=%(objectname) %(worktreepath)", ref]
+        local = _run_git_text(root, query)
+        if preserve_remote and expected_head and local.partition(" ")[0] == expected_head:
+            local = ""  # The retained checkout still needs its branch.
+        if local and (not _SHA40_RE.fullmatch(local) or (expected_head and local != expected_head)):
+            raise GitError("Local branch changed or checked out")
+        if "origin" in _run_git_text(root, ["remote"]).splitlines():
+            remote = _run_git_text(root, ["ls-remote", "--heads", "origin", ref])
+            if remote:
+                if preserve_remote or (expected_head and remote != f"{expected_head}\t{ref}"):
+                    raise GitError("Cannot safely delete remote branch")
+                _run_git_bytes(root, ["push", "origin", "--delete", ref], timeout_sec=30)
+        if local:
+            if _run_git_text(root, query) != local:
+                raise GitError("Local branch changed or checked out during remote lookup")
+            _run_git_bytes(root, ["update-ref", "--no-deref", "-d", ref, local], timeout_sec=30)
 
 
 def current_head_sha(worktree: Path) -> str:
@@ -368,13 +376,8 @@ def changed_files_from_base(worktree: Path, base_branch: str) -> list[str]:
 
 def change_scope(wt: Path, base: str) -> tuple[str, list[str]]:
     sha = _merge_base(wt, base)
-    paths: set[str] = set(_list_untracked_files(wt))
-    for _, path1, path2 in _collect_diff_entries(wt, sha):
-        if path1:
-            paths.add(path1)
-        if path2:
-            paths.add(path2)
-    return sha, sorted(paths)
+    paths = {path for _, first, second in _collect_diff_entries(wt, sha) for path in (first, second) if path}
+    return sha, sorted(paths.union(_list_untracked_files(wt)))
 
 
 def _compute_ratchet_fingerprint(worktree: Path, merge_base: str, ratchet_paths: list[str]) -> str:
@@ -395,11 +398,8 @@ def _compute_ratchet_fingerprint(worktree: Path, merge_base: str, ratchet_paths:
 
 
 def scan_redlines(
-    worktree: Path,
-    base_branch: str,
-    *,
-    ratchet_paths: list[str],
-    forbidden_globs: list[str],
+    worktree: Path, base_branch: str, *,
+    ratchet_paths: list[str], forbidden_globs: list[str],
     allowed_ratchet_fingerprint: str | None = None,
 ) -> list[RedlineViolation]:
     """Scan committed, staged, unstaged, renamed, and untracked files for redline violations."""

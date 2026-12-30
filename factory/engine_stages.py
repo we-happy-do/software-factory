@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
+from factory.engine_cleanup import finish_cleanup
 from factory.engine_concurrency import (
     hold_merge_lock,
     hold_operation,
@@ -18,6 +19,7 @@ from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     commit_and_verify,
+    dispatch_round,
     git_stdout,
     render_pr_body,
     run_csr_resolve_comments,
@@ -78,17 +80,21 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
         )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])
-    return machine.on_workspace_ready(
+    ready = machine.on_workspace_ready(
         state, worktree_path=str(ws.worktree_path), branch=ws.branch,
         created_worktree_by_factory=ws.created_by_factory, base_branch=base,
         initial_tree_fp=git_ops.working_tree_fingerprint(ws.worktree_path), intake=ctx.intake,
     )
+    ready.worktree_receipt_required = ws.created_by_factory
+    return ready
 
 
 def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     wt, base = wt_path(state), base_branch_for(state, ctx.repo_cfg)
     substep = state.verify_substep or VerifySubstep.AUDIT_AND_WIKI
     rnum = sum(1 for e in state.history if e.get("from") == State.VERIFYING.value and e.get("to") != State.VERIFYING.value) + 1
+
+    rnum = dispatch_round(state, State.VERIFYING, substep, rnum)
 
     def _run_verify_agent(default_err: str, extra_paths: list[str], **dispatch_kw: Any) -> RunState:
         res = ctx.dispatch_agent(
@@ -243,7 +249,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
         except (git_ops.GitError, KeyError, OSError, TypeError, ValueError):
             return _fail("复验检查点、版本或印章不符，请 --reverify", code="INVALID_STAGE_OUTPUT")
     else:
-        if state.active_agent:
+        if state.active_agent or state.pending_dispatch:
             return _fail("缺少视觉会话检查点", code="INVALID_STAGE_OUTPUT")
         ok, commit_msg, err, logs, esc_code = commit_and_verify(ctx, wt, base, state, f"{tag}-verify.log")
         if not ok:
@@ -473,12 +479,4 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
         return machine.escalate(state, "MERGE_LOCK_IDENTITY_UNRESOLVED", str(exc), [])
     if result.state != State.MERGED:
         return result
-    try:
-        git_ops.cleanup_worktree(Path(ctx.repo_cfg.root), wt, created_by_factory=state.created_worktree_by_factory)
-    except (git_ops.GitError, OSError) as exc:
-        with contextlib.suppress(OSError):
-            ctx.store.write_log("cleanup-after-merge.log", f"Best-effort worktree cleanup failed: {exc}\n")
-    if ctx.repo_cfg.delete_branch_on_merge and state.branch:
-        with contextlib.suppress(git_ops.GitError, OSError):
-            git_ops.delete_merged_branch(Path(ctx.repo_cfg.root), state.branch)
-    return result
+    return finish_cleanup(ctx.store, ctx.repo_cfg, result, ctx.runner)
