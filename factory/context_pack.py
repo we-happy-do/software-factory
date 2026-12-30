@@ -346,6 +346,10 @@ def render_stage_brief(
     # Budget-aware deterministic packing: always protect fixed_prefix + fixed_suffix.
     fixed_overhead = len((fixed_prefix + "\n\n" + fixed_suffix + "\n").encode("utf-8"))
     if fixed_overhead > max_bytes:
+        if stage_config_key(stage, substep) == "verifying_visual":
+            raise ValueError(
+                f"verifying_visual 固定简报段 ({fixed_overhead}B) 超过 brief_max_bytes ({max_bytes}B)"
+            )
         return _truncate_utf8(full_rendered, max_bytes)
 
     remaining = max_bytes - fixed_overhead

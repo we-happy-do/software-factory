@@ -92,6 +92,15 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
     if attention and not members:
         raise ValueError("Unexplained workspace attention")
     for agent in members:
+        has_evidence = any(
+            row.agent_id == agent.id
+            and row.token == agent.labels.get("factory_dispatch")
+            and row.workspace_id == binding.workspace_id
+            and agent.labels.get("factory_stage") == stage_config_key(row.stage, row.substep)
+            and agent.labels.get("factory_round") == str(row.round_num)
+            for row in state.stage_archives
+        )
+        allow_bg = has_evidence and agent.status.lower() in {"idle", "closed"}
         if (
             agent.id not in expected
             or agent.id in seen
@@ -102,7 +111,7 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
             or agent.labels.get("factory_run") != state.run_id
             or not agent.labels.get("factory_dispatch")
             or binding.dispatch_tokens.get(agent.id, agent.labels["factory_dispatch"]) != agent.labels["factory_dispatch"]
-            or agent.background
+            or (agent.background and not allow_bg)
             or agent.status.lower() not in {"idle", "closed", "error"}
         ):
             raise ValueError("Unsafe workspace member")
@@ -117,11 +126,12 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False, s
         if strict and (not {"Archived", "ArchivedAt", "PendingPermissions"} <= inspected.raw.keys()
                        or agent.status != ("closed" if agent.archived_at else "idle")):
             raise ValueError("Incomplete stage inspection")
-        _check_inspection(state, inspected, agent.id, agent.labels)
+        _check_inspection(state, inspected, agent.id, agent.labels, allow_background=allow_bg)
         if inspected.status.lower() != agent.status.lower():
             raise ValueError("Agent status changed")
         check_activity(
-            agent, inspected.raw, archived=binding.archive_status == "archived", attention=attention
+            agent, inspected.raw, archived=binding.archive_status == "archived",
+            attention=attention, allow_background=allow_bg,
         )
         seen.add(agent.id)
     if seen != expected or len(seen) != len(binding.agent_ids):

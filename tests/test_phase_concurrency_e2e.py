@@ -409,9 +409,9 @@ class TestOperationStages(unittest.TestCase):
 
     def test_shared_output_excludes_untouched_peer_screenshots(self):
         peer = self.shot.with_name("peer.png")
-        peer.write_text("peer")
-        self.shot.write_text("old")
-        self.cfg.ui_evidence.output_dir = ""
+        peer.write_bytes(ui_fixtures.png(9))
+        stale_same_name = self.shot.with_name("shot-0.png")
+        stale_same_name.write_bytes(ui_fixtures.png(8))
         original_upload = self.scm.upload_evidence
         uploaded = []
 
@@ -423,11 +423,11 @@ class TestOperationStages(unittest.TestCase):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
         self.assertEqual(uploaded, [ui_fixtures.png(0)])
-        self.assertEqual(peer.read_text(), "peer")
+        self.assertEqual(peer.read_bytes(), ui_fixtures.png(9))
+        self.assertEqual(stale_same_name.read_bytes(), ui_fixtures.png(8))
 
     def test_shared_output_without_fresh_screenshots_fails_verification(self):
-        self.shot.write_text("peer")
-        self.cfg.ui_evidence.output_dir = ""
+        self.shot.write_bytes(ui_fixtures.png(9))
         self.cfg.commands["ui_evidence"] = ["true"]
         self.cfg.budgets.max_dev_fix_rounds = 0
         final = self._engine().run_until_pause()
@@ -437,14 +437,18 @@ class TestOperationStages(unittest.TestCase):
     def test_shared_output_overwritten_immediately_after_unlock(self):
         uploaded = []
         original_upload = self.scm.upload_evidence
-        self.cfg.ui_evidence.output_dir = ""
+        self.cfg.commands["ui_evidence"] = [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(self.shot)!r}).write_bytes({ui_fixtures.png(5)!r})",
+        ]
 
         @contextmanager
         def overwrite_after_unlock(*args):
             with engine_concurrency.hold_operation(*args) as fds:
                 yield fds
             if args[-1] == "ui_evidence":
-                self.shot.write_text("peer")
+                self.shot.write_bytes(ui_fixtures.png(9))
 
         def upload(files, **kwargs):
             uploaded.append((files[0], files[0].read_bytes()))
@@ -458,8 +462,8 @@ class TestOperationStages(unittest.TestCase):
         ):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
-        self.assertEqual(self.shot.read_text(), "peer")
-        self.assertEqual([data for _, data in uploaded], [ui_fixtures.png(0)] * 2)
+        self.assertEqual(self.shot.read_bytes(), ui_fixtures.png(9))
+        self.assertEqual([data for _, data in uploaded], [ui_fixtures.png(5)] * 2)
         self.assertNotEqual(uploaded[0][0], uploaded[1][0])
 
     def test_pr_opening_requires_visual_files(self):
@@ -566,6 +570,8 @@ class TestOperationStages(unittest.TestCase):
         def command(cmd, *args, **kw):
             if cmd == self.cfg.commands["verify"]:
                 events.append("verify")
+            elif cmd == self.cfg.commands["ui_evidence"]:
+                events.append("ui_evidence")
             return run_logged_command(cmd, *args, **kw)
 
         def interrupt_visual(agent_id, timeout_sec):
@@ -590,15 +596,19 @@ class TestOperationStages(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt),
             ):
                 self._engine(advance).run_until_pause()
-        self.assertEqual(events, ["advance", "both_claimed", "rebase", "verify"])
+        self.assertEqual(events, ["advance", "both_claimed", "rebase", "verify", "ui_evidence"])
         active = self.store.load_state().active_agent
         self.assertIsNotNone(active)
         captures = list(self.store.run_dir.glob("ui/*/*/shot-0.png"))
         self.assertEqual(len(captures), 1)
-        with mock.patch.object(self.runner, "inspect", inspect):
+        with (
+            mock.patch("factory.engine_helpers.run_logged_command", command),
+            mock.patch.object(self.runner, "inspect", inspect),
+        ):
             final = self._engine().run_until_pause()
         self.assertEqual(final.state, State.MERGED, final.escalation)
         self.assertEqual(list(self.store.run_dir.glob("ui/*/*/shot-0.png")), captures)
+        self.assertEqual(events.count("ui_evidence"), 1)
         self.assertEqual(self.runner.launch_count_for_stage("verifying_visual"), 1)
         self.assertEqual(inspected, [active.agent_id])
 

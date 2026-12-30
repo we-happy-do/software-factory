@@ -466,10 +466,27 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(ref.agent_id, aid)
                     self.assertEqual(obs.status, status)
 
-            # Still reject when pending_permissions is non-empty, result missing, or not settled.
+                    # Re-attaching after restart (settled=False) also accepts settled idle/completed with valid result.
+                    with (
+                        patch.object(runner, "list_agents", return_value=[agent_row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                    ):
+                        ref2, obs2 = _reconcile(state, runner, settled=False)
+                    self.assertEqual(ref2.agent_id, aid)
+                    self.assertEqual(obs2.status, status)
+
+            # Still reject when pending_permissions is non-empty, running, stopping, or result missing.
             agent_bg = Agent(
                 aid, "ws-1", str(wt), "idle", dict(labels),
                 background_work=None, waiting_on=0, archived_at=None, background=True,
+            )
+            inspected_clean = AgentStatus(
+                aid, "idle",
+                raw={
+                    "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt), "Status": "idle",
+                    "Labels": dict(labels), "Background": True,
+                    "WaitingOn": 0, "PendingPermissions": [], "Archived": False, "ArchivedAt": None,
+                },
             )
             inspected_pending = AgentStatus(
                 aid, "idle",
@@ -479,26 +496,43 @@ class DispatchTests(unittest.TestCase):
                     "WaitingOn": 0, "PendingPermissions": ["perm-1"], "Archived": False, "ArchivedAt": None,
                 },
             )
-            with (
-                patch.object(runner, "list_agents", return_value=[agent_bg]),
-                patch.object(runner, "inspect", return_value=inspected_pending),
-                self.assertRaises(RunnerError) as ctx_perm,
-            ):
-                _reconcile(state, runner, settled=True)
-            self.assertEqual(ctx_perm.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            for settled_flag in (True, False):
+                with (
+                    patch.object(runner, "list_agents", return_value=[agent_bg]),
+                    patch.object(runner, "inspect", return_value=inspected_pending),
+                    self.assertRaises(RunnerError) as ctx_perm,
+                ):
+                    _reconcile(state, runner, settled=settled_flag)
+                self.assertEqual(ctx_perm.exception.code, "PASEO_DISPATCH_UNCERTAIN")
 
             with (
                 patch.object(runner, "list_agents", return_value=[agent_bg]),
-                patch.object(runner, "inspect", return_value=inspected_pending),
-                self.assertRaises(RunnerError) as ctx_unsettled,
+                patch.object(runner, "inspect", return_value=inspected_clean) as mock_stop_inspect,
+                self.assertRaises(RunnerError) as ctx_stopping,
+            ):
+                _reconcile(state, runner, stopping=True)
+            self.assertEqual(ctx_stopping.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            mock_stop_inspect.assert_not_called()
+
+            agent_running = Agent(
+                aid, "ws-1", str(wt), "running", dict(labels),
+                background_work=None, waiting_on=0, archived_at=None, background=True,
+            )
+            with (
+                patch.object(runner, "list_agents", return_value=[agent_running]),
+                patch.object(runner, "inspect", return_value=inspected_clean) as mock_run_inspect,
+                self.assertRaises(RunnerError) as ctx_running,
             ):
                 _reconcile(state, runner, settled=False)
-            self.assertEqual(ctx_unsettled.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            self.assertEqual(ctx_running.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            mock_run_inspect.assert_not_called()
 
             result_file.unlink()
             with (
                 patch.object(runner, "list_agents", return_value=[agent_bg]),
+                patch.object(runner, "inspect", return_value=inspected_clean) as mock_missing_inspect,
                 self.assertRaises(RunnerError) as ctx_missing,
             ):
                 _reconcile(state, runner, settled=True)
             self.assertEqual(ctx_missing.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            mock_missing_inspect.assert_not_called()

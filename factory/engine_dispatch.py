@@ -112,7 +112,7 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
         agent = matches[0]
         labels = _labels(state.run_id, active.state, active.substep, active.round_num)
         allow_background = (
-            settled
+            not stopping
             and agent.status.lower() in {"idle", "completed"}
             and _has_valid_result_json(active.result_path)
         )
@@ -131,7 +131,7 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
                 check_inspect_fields(agent, inspected.raw, stopping=True)
             except ValueError:
                 raise _uncertain(state) from None
-        if settled:
+        if settled or (agent.background and allow_background):
             if agent.status.lower() not in _SETTLED or inspected.status.lower() != agent.status.lower():
                 raise _uncertain(state)
             try:

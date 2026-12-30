@@ -92,20 +92,52 @@ def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
     return collected
 
 
-def _sync_output_dir_pngs(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> None:
+def _resolve_output_dir(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> Path | None:
     if not cfg_output_dir:
-        return
+        return None
     src = Path(cfg_output_dir)
     if not src.is_absolute():
         src = wt / src
     if not src.is_dir() or src.resolve() == ui_dir.resolve():
+        return None
+    return src
+
+
+def _snapshot_output_dir_pngs(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> dict[str, tuple[int, int]]:
+    src = _resolve_output_dir(wt, cfg_output_dir, ui_dir)
+    if src is None:
+        return {}
+    snap: dict[str, tuple[int, int]] = {}
+    for png in sorted(src.rglob("*.png")):
+        if png.is_file() and not png.is_symlink():
+            st = png.stat()
+            snap[png.relative_to(src).as_posix()] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def _sync_output_dir_pngs(
+    wt: Path,
+    cfg_output_dir: str | None,
+    ui_dir: Path,
+    before: dict[str, tuple[int, int]],
+) -> None:
+    src = _resolve_output_dir(wt, cfg_output_dir, ui_dir)
+    if src is None:
         return
     for png in sorted(src.rglob("*.png")):
-        if png.is_file() and not png.is_symlink() and png.stat().st_size > 0:
-            rel = png.relative_to(src)
-            dst = ui_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(png, dst)
+        if not png.is_file() or png.is_symlink():
+            continue
+        st = png.stat()
+        if st.st_size <= 0:
+            continue
+        rel = png.relative_to(src)
+        if before.get(rel.as_posix()) == (st.st_mtime_ns, st.st_size):
+            continue
+        dst = ui_dir / rel
+        if dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png, dst)
 
 
 def _route_failure(
@@ -155,26 +187,42 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
             images = _collect_valid_pngs(ui_dir, ctx.store.run_dir)
         except (OSError, ValueError) as exc:
             return _route_failure(ctx, state, str(exc))
-        if images:
-            cp["images"] = images
+        approved_images = cp.get("images") or []
+        if images and images == approved_images:
             return cp
-        cp["phase"] = "verified"
+        cp.pop("delivery", None)
+        cp["images"] = []
+        cp["phase"] = "captured" if images else "verified"
+        ctx.save_state(state)
 
     if cp.get("phase") == "verified":
         cmd = ctx.repo_cfg.commands.get("ui_evidence")
         if cmd:
             log_name = f"ui-{cp['cycle']}.log"
+            out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
+            sync_err: str | None = None
             with hold_operation(ctx, wt, state, "ui_evidence") as fds:
+                before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
                 ok, err, log_p = run_cmd(
                     ctx, wt, "ui_evidence", log_name, state=state, guard_fds=fds,
                     env_overrides={"FACTORY_UI_OUTPUT_DIR": str(ui_dir.resolve())},
                 )
+                if ok:
+                    try:
+                        _sync_output_dir_pngs(wt, out_dir, ui_dir, before)
+                    except OSError as exc:
+                        sync_err = f"UI 截图同步失败: {exc}"
+            dirty = _check_clean_worktree(wt, cp["head_sha"])
+            ev = [log_p] if log_p else []
             if not ok:
-                return _route_failure(ctx, state, err or f"ui_evidence failed ({log_name})", evidence_paths=[log_p] if log_p else [])
-            out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
-            _sync_output_dir_pngs(wt, out_dir, ui_dir)
-            if dirty := _check_clean_worktree(wt, cp["head_sha"]):
-                return _route_failure(ctx, state, dirty, evidence_paths=[log_p] if log_p else [])
+                msg = err or f"ui_evidence failed ({log_name})"
+                if dirty:
+                    msg = f"{msg}；{dirty}"
+                return _route_failure(ctx, state, msg, evidence_paths=ev)
+            if sync_err:
+                return _route_failure(ctx, state, f"{sync_err}；{dirty}" if dirty else sync_err, evidence_paths=ev)
+            if dirty:
+                return _route_failure(ctx, state, dirty, evidence_paths=ev)
         cp["phase"] = "captured"
         ctx.save_state(state)
 
