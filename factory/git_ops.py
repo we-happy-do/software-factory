@@ -16,7 +16,7 @@ from pathlib import Path
 
 from factory import repo_identity
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
-from factory.repo_identity import GitError, WorktreeOwner, cleanup_fingerprint, repo_git_admin_lock
+from factory.repo_identity import GitError, WorktreeOwner, repo_git_admin_lock
 from factory.repo_identity import check_git_credential_for_host as check_git_credential_for_host
 from factory.store import ensure_factory_excluded
 
@@ -228,7 +228,7 @@ def cleanup_worktree(
     repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected: tuple[str, str] | None = None,
     owner: WorktreeOwner | None = None,
 ) -> None:
-    """Remove a factory-created worktree; never deletes user/Paseo-owned worktrees."""
+    """Retain bound checkouts intact because writers need not take our admin lock."""
     if not created_by_factory:
         return
     resolved_root, resolved_wt = Path(repo_root).expanduser().resolve(), Path(worktree_path).expanduser().resolve()
@@ -236,22 +236,17 @@ def cleanup_worktree(
         raise GitError("Refusing to remove main repository root as a worktree")
     with repo_git_admin_lock(resolved_root):
         if resolved_wt.exists():
-            if expected is not None:
-                if expected != (current_head_sha(resolved_wt), cleanup_fingerprint(resolved_wt)):
-                    raise GitError("Worktree changed since cleanup started")
-                if _run_git_bytes(resolved_wt, ["ls-files", "--others", "-z"]).stdout:
-                    raise GitError("Worktree contains untracked files (including ignored files)")
-                entries = _run_git_bytes(resolved_wt, ["ls-files", "-v", "-z"]).stdout
-                if any(item[:1].islower() or item.startswith(b"S") for item in entries.split(b"\0")):
-                    raise GitError("Index contains assume-unchanged or skip-worktree entries")
+            dest = repo_identity.retention_destination(resolved_wt, expected) if expected is not None else None
             if owner:
                 owner.verify(resolved_wt)
-            flags = ["--force"] if expected is None else []
-            proc = _run_git_bytes(resolved_root, ["worktree", "remove", *flags, str(resolved_wt)], check=False)
+            if dest is not None:
+                _run_git_bytes(resolved_root, ["worktree", "move", str(resolved_wt), str(dest)])
+                return
+            proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
             if proc.returncode != 0 and resolved_wt.exists():
-                detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-                raise GitError(f"Failed to remove worktree {resolved_wt}: {detail}")
-        _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
+                raise GitError(f"Failed to remove worktree {resolved_wt}: {proc.stderr!r}")
+        if expected is None:
+            _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
 
 
 def delete_merged_branch(
@@ -263,7 +258,10 @@ def delete_merged_branch(
         return
     with repo_git_admin_lock(root):
         _run_git_bytes(root, ["check-ref-format", ref])
-        local = _run_git_text(root, ["for-each-ref", "--format=%(objectname) %(worktreepath)", ref])
+        query = ["for-each-ref", "--format=%(objectname) %(worktreepath)", ref]
+        local = _run_git_text(root, query)
+        if preserve_remote and expected_head and local.partition(" ")[0] == expected_head:
+            local = ""  # The retained checkout still needs its branch.
         if local and (not _SHA40_RE.fullmatch(local) or (expected_head and local != expected_head)):
             raise GitError("Local branch changed or checked out")
         if "origin" in _run_git_text(root, ["remote"]).splitlines():
@@ -273,6 +271,8 @@ def delete_merged_branch(
                     raise GitError("Cannot safely delete remote branch")
                 _run_git_bytes(root, ["push", "origin", "--delete", ref], timeout_sec=30)
         if local:
+            if _run_git_text(root, query) != local:
+                raise GitError("Local branch changed or checked out during remote lookup")
             _run_git_bytes(root, ["update-ref", "--no-deref", "-d", ref, local], timeout_sec=30)
 
 

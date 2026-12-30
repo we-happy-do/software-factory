@@ -19,7 +19,7 @@ from factory.paseo_locks import exclusive_lock
 from factory.repo_identity import WorktreeOwner, cleanup_fingerprint
 from factory.runner import AgentRunner
 from factory.runner.paseo import PaseoRunner
-from factory.runner.paseo_payloads import Agent
+from factory.runner.paseo_payloads import Agent, check_activity
 from factory.states import TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -53,47 +53,6 @@ def _inventory(state: RunState, runner: PaseoRunner) -> list[Agent]:
     )
 
 
-def _check_activity(agent: Agent, raw: dict[str, Any], *, archived: bool, attention: bool) -> None:
-    # An individual stage may already be archived before its workspace.
-    closed = bool(agent.archived_at)
-    expected = {
-        "id": agent.id,
-        "agentId": agent.id,
-        "workspaceId": agent.workspace_id,
-        "cwd": agent.cwd,
-        "status": agent.status,
-        "background": False,
-        "pendingPermissions": [],
-        "archived": closed,
-        "archivedAt": agent.archived_at,
-        "waitingOn": agent.waiting_on,
-        "backgroundWork": agent.background_work,
-    }
-    for key, value in raw.items():
-        field = key[:1].lower() + key[1:]
-        if field in expected and (
-            type(value) is not type(expected[field]) or value != expected[field]
-        ):
-            raise ValueError("Conflicting inspection evidence")
-    if agent.background_work is not None:
-        if (
-            not agent.background_work
-            or any(agent.background_work.values())
-            or agent.waiting_on != 0
-        ):
-            raise ValueError("Unsafe activity counters")
-        if not attention:
-            return
-    # Paseo 0.23 omits zero background work and, once archived, the waiting count.
-    if (
-        not {"PendingPermissions", "Archived", "ArchivedAt"} <= raw.keys()
-        or (archived and not closed)
-        or agent.status != ("closed" if closed else "idle")
-        or agent.waiting_on != (None if closed else 0)
-    ):
-        raise ValueError("Incomplete activity evidence")
-
-
 def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False) -> list[Agent]:
     binding = state.paseo_workspace
     expected = set(binding.agent_ids)
@@ -117,7 +76,7 @@ def _members(state: RunState, runner: PaseoRunner, *, attention: bool = False) -
         _check_inspection(state, inspected, agent.id, agent.labels)
         if inspected.status.lower() != agent.status.lower():
             raise ValueError("Agent status changed")
-        _check_activity(
+        check_activity(
             agent, inspected.raw, archived=binding.archive_status == "archived", attention=attention
         )
         seen.add(agent.id)
@@ -349,9 +308,15 @@ def abort_locked(
         if state.paseo_workspace:
             step = "IDENTITY"
             _check_run(store, state, cfg, runner)
-            _capture_baseline(store, state, cfg)
+            try:
+                _capture_baseline(store, state, cfg)
+            except Exception as exc:
+                state.paseo_workspace.cleanup_head = state.paseo_workspace.cleanup_fingerprint = None
+                failure = exc
             step = "STOP"
             _stop_owned(state, cfg, runner)
+            if failure:
+                step = "GIT"
         elif state.active_agent and isinstance(runner, PaseoRunner):
             raise ValueError("Legacy active session has no ownership evidence")
         elif (
@@ -387,14 +352,17 @@ def retry_cleanup(
         if binding and binding.archive_status != "done":
             cfg = load_run_repo_config(store.load_intake(), config_path)
             finish_cleanup(store, cfg, state, adapters(cfg)[0], retry=True)
+        retained = not binding and state.created_worktree_by_factory and (
+            not state.worktree_path or Path(state.worktree_path).exists()
+        )
         return {
             "ok": binding.archive_status == "done"
             if binding
-            else not (state.active_agent or state.pending_dispatch),
+            else not (retained or state.active_agent or state.pending_dispatch),
             "run_id": state.run_id,
             "state": state.state.value,
             "archive_status": binding.archive_status if binding else None,
-            "recovery": binding.recovery if binding else None,
+            "recovery": binding.recovery if binding else ("无绑定，保留自建工作树，请人工核查。" if retained else None),
         }
 
 

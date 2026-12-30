@@ -85,6 +85,7 @@ class BindingTest(unittest.TestCase):
                     "user.email=t@example.com",
                     "commit",
                     "-q",
+                    "--no-gpg-sign",
                     "--allow-empty",
                     "-m",
                     "fixture",

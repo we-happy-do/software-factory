@@ -168,6 +168,47 @@ def agent(row: Row, home: str) -> Agent:
     )
 
 
+def check_activity(agent: Agent, raw: dict[str, Any], *, archived: bool, attention: bool) -> None:
+    # An individual stage may already be archived before its workspace.
+    closed = bool(agent.archived_at)
+    expected = {
+        "id": agent.id,
+        "agentId": agent.id,
+        "workspaceId": agent.workspace_id,
+        "cwd": agent.cwd,
+        "status": agent.status,
+        "background": False,
+        "pendingPermissions": [],
+        "archived": closed,
+        "archivedAt": agent.archived_at,
+        "waitingOn": agent.waiting_on,
+        "backgroundWork": agent.background_work,
+    }
+    for key, value in raw.items():
+        field = key[:1].lower() + key[1:]
+        if field in expected and (
+            type(value) is not type(expected[field]) or value != expected[field]
+        ):
+            raise ValueError("Conflicting inspection evidence")
+    if agent.background_work is not None:
+        if (
+            not agent.background_work
+            or any(agent.background_work.values())
+            or agent.waiting_on != 0
+        ):
+            raise ValueError("Unsafe activity counters")
+        if not attention:
+            return
+    # Paseo 0.23 omits zero background work and, once archived, the waiting count.
+    if (
+        not {"PendingPermissions", "Archived", "ArchivedAt"} <= raw.keys()
+        or (archived and not closed)
+        or agent.status != ("closed" if closed else "idle")
+        or agent.waiting_on != (None if closed else 0)
+    ):
+        raise ValueError("Incomplete activity evidence")
+
+
 def confirm_archive(raw: str, expected: str) -> None:
     row = receipt(raw)
     if row.get("workspaceId") != expected or row.get("status") != "archived":

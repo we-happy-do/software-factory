@@ -14,6 +14,7 @@ from factory.engine_helpers import (
 )
 from factory.engine_ui import _check_tree, capture, check_exclusive, output_digest, register
 from factory.models import RunState
+from factory.runner.paseo import PaseoRunner
 from factory.states import State, VerifySubstep
 from factory.ui_contract import Doc, Slot, digest, require_scope
 from factory.ui_review import evaluate
@@ -184,6 +185,7 @@ def _repair_scope(ctx: StageContext, state: RunState, cp: Doc) -> RunState | Non
     if isinstance(outcome, RunState):
         return outcome
     raw, path = outcome
+    state.active_agent = None
     check_cycle_identity(state, cp)
     if git_ops.change_scope(wt, branch)[0] != base_sha:
         raise ValueError("清单补审基点已变化，请 --reverify")
@@ -198,9 +200,14 @@ def _repair_scope(ctx: StageContext, state: RunState, cp: Doc) -> RunState | Non
     state.ui_scope = require_scope(raw.get("ui_scope"), ctx.intake.acceptance_criteria, state.ui_scope_baseline)
     state.pending_human_decision = None
     cp.update(phase="verified")
-    state.active_agent = None
     ctx.save_state(state)
     return None
+
+
+def _preflight_code(ctx: StageContext, state: RunState, code: str) -> str:
+    if state.active_agent and (state.paseo_workspace or isinstance(ctx.runner, PaseoRunner)):
+        return "PASEO_DISPATCH_UNCERTAIN"
+    return code
 
 
 def _run(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc | RunState:
@@ -211,7 +218,8 @@ def _run(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc | RunSta
     if (state.active_agent or state.pending_dispatch) and cp["phase"] not in ("reviewing", "scope_audit"):
         raise ValueError("存在未匹配的视觉会话")
     if error := ui_capability_error(ctx.repo_cfg):
-        return machine.escalate(state, "UI_CAPABILITY_MISSING", error, [base])
+        code = _preflight_code(ctx, state, "UI_CAPABILITY_MISSING")
+        return machine.escalate(state, code, error, [base])
     if cp["phase"] == "verified" and cp["attempt"] == 0:
         try:
             require_scope(state.ui_scope, ctx.intake.acceptance_criteria, state.ui_scope_baseline)
@@ -318,4 +326,5 @@ def check_ui(ctx: StageContext, state: RunState) -> Doc | RunState:
         return _run(ctx, state, cp, base)
     except (OSError, git_ops.GitError, ValueError, KeyError, TypeError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "UI 文件、检查点或 Git 身份无效"
-        return machine.escalate(state, "INVALID_STAGE_OUTPUT", reason, [base])
+        code = _preflight_code(ctx, state, "INVALID_STAGE_OUTPUT")
+        return machine.escalate(state, code, reason, [base])

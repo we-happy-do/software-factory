@@ -25,6 +25,7 @@ from factory.runner.paseo_helpers import (
     build_paseo_launch_env,
     collect_runner_config_targets,
     evaluate_daemon_status_payload,
+    is_config_rejection,
     is_retryable_launch_failure,
     normalize_launch_retry_params,
     parse_provider_inventory,
@@ -289,9 +290,8 @@ class PaseoRunner:
                     )
                 return agent_id
 
-            if attempt <= self.launch_max_retries and is_retryable_launch_failure(
-                proc.returncode, proc.stdout, proc.stderr
-            ):
+            retryable = is_retryable_launch_failure(proc.returncode, proc.stdout, proc.stderr)
+            if attempt <= self.launch_max_retries and retryable:
                 delay = (
                     self.launch_retry_delays[min(attempt - 1, len(self.launch_retry_delays) - 1)]
                     if self.launch_retry_delays
@@ -301,7 +301,7 @@ class PaseoRunner:
                 continue
 
             if spec.workspace_id and (
-                is_retryable_launch_failure(proc.returncode, proc.stdout, proc.stderr)
+                retryable or is_config_rejection(proc.stdout, proc.stderr)
                 or re.fullmatch(r"Error: parent agent '[^']+' not found on daemon", proc.stderr.strip())
             ):
                 raise RunnerError("Paseo rejected launch", code="PASEO_LAUNCH_REJECTED")

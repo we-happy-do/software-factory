@@ -28,6 +28,7 @@ from factory.models import (
 from factory.reporting import wait_for_agent_with_heartbeat
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
+from factory.runner.paseo_payloads import check_activity
 from factory.states import State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
 
@@ -78,7 +79,7 @@ def _check_inspection(
         raise _uncertain(state)
 
 
-def _reconcile(state: RunState, runner: PaseoRunner) -> tuple[ActiveAgentRef, AgentStatus]:
+def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False) -> tuple[ActiveAgentRef, AgentStatus]:
     active, pending, binding = state.active_agent, state.pending_dispatch, state.paseo_workspace
     if not binding or not binding.workspace_id or bool(active) == bool(pending):
         raise _uncertain(state)
@@ -115,6 +116,13 @@ def _reconcile(state: RunState, runner: PaseoRunner) -> tuple[ActiveAgentRef, Ag
             raise _uncertain(state)
         inspected = runner.inspect(agent.id)
         _check_inspection(state, inspected, agent.id, agent.labels)
+        if settled:
+            if agent.status.lower() not in _SETTLED or inspected.status.lower() != agent.status.lower():
+                raise _uncertain(state)
+            try:
+                check_activity(agent, inspected.raw, archived=False, attention=False)
+            except ValueError:
+                raise _uncertain(state) from None
         active.dispatch_token = agent.labels["factory_dispatch"]
         return active, inspected
     except RunnerError:
@@ -248,6 +256,7 @@ class StageDispatcher:
                     raise _uncertain(state) from None
                 if not created:
                     state.pending_dispatch = None
+                    self._save_state(state)
                     raise RunnerError(str(exc), code="RUNNER_UNAVAILABLE") from None
             if exc.code in {"PASEO_BINDING_INVALID", "INVALID_LAUNCH_SPEC"}:
                 if not attempted:
@@ -416,6 +425,12 @@ class StageDispatcher:
                 return escalate(state, _uncertain(state).code, _RECOVERY, [str(brief_path)])
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-timeout.log")
             return escalate(state, "STAGE_TIMEOUT", f"Stage {stage_key} (agent={agent_id}) timed out after {timeout_sec}s", [str(log_path)])
+
+        if state.paseo_workspace:
+            try:
+                _reconcile(state, self.runner, settled=True)
+            except RunnerError:
+                return escalate(state, _uncertain(state).code, _RECOVERY, [str(brief_path)])
 
         if not effective_result_path.is_file():
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-invalid-output.log")

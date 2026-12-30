@@ -61,6 +61,69 @@ class CleanupTests(unittest.TestCase):
         )
         self.assertFalse(any(h.get("code") == "WORKER_CRASHED" for h in state.history))
 
+    def test_ignored_write_after_inventory_survives_cleanup(self):
+        state = self.pause()
+        wt = Path(state.worktree_path)
+        with (self.repo / ".git/info/exclude").open("a") as f:
+            print("late.txt", file=f)
+        real = git_ops._run_git_bytes
+
+        def race(cwd, args, **kwargs):
+            if args[:2] in (["worktree", "remove"], ["worktree", "move"]):
+                (wt / "late.txt").write_text("draft")
+            return real(cwd, args, **kwargs)
+
+        cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
+        with self.store.acquire_lock(), patch.dict(os.environ, self.h.make_env(), clear=True), patch.object(
+            git_ops, "_run_git_bytes", side_effect=race
+        ):
+            engine_cleanup.abort_locked(self.store, cfg, PaseoRunner(binary=str(self.h.bin_dir / "paseo")), "test")
+        drafts = list(wt.parent.rglob("late.txt"))
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0].read_text(), "draft")
+        self.assertEqual(_run_git(drafts[0].parent, "branch", "--show-current"), state.branch)
+        self.check_done()
+
+    def test_checkout_during_remote_lookup_protects_local_branch(self):
+        sha = _run_git(self.repo, "rev-parse", "HEAD")
+        _run_git(self.repo, "branch", "race")
+        real = git_ops._run_git_bytes
+
+        def race(cwd, args, **kwargs):
+            if args[0] == "ls-remote":
+                _run_git(self.repo, "switch", "race")
+            return real(cwd, args, **kwargs)
+
+        with patch.object(git_ops, "_run_git_bytes", side_effect=race), self.assertRaises(git_ops.GitError):
+            git_ops.delete_merged_branch(self.repo, "race", expected_head=sha)
+        self.assertEqual(_run_git(self.repo, "rev-parse", "HEAD"), sha)
+
+    def test_unbound_retained_checkout_requires_manual_review(self):
+        state = self.pause()
+        state.paseo_workspace = None
+        self.store.save_state(state)
+        self.cli("abort")
+        result = self.cli("retry-cleanup")
+        self.assertFalse(result["ok"])
+        self.assertIn("人工", result["recovery"])
+        self.assertTrue(Path(state.worktree_path).exists())
+
+    def test_baseline_error_still_stops_owned_agent(self):
+        state = self.pause()
+        aid, = state.paseo_workspace.agent_ids
+        path = self.h.state_dir / "agents" / (aid + ".json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), status="running")))
+        state.active_agent = ActiveAgentRef(aid, State.PLANNING)
+        self.store.save_state(state)
+        cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
+        with self.store.acquire_lock(), patch.dict(os.environ, self.h.make_env(), clear=True), patch.object(
+            engine_cleanup, "cleanup_fingerprint", side_effect=OSError
+        ):
+            engine_cleanup.abort_locked(self.store, cfg, PaseoRunner(binary=str(self.h.bin_dir / "paseo")), "test")
+        self.assertEqual(json.loads((self.h.state_dir / "agents" / (aid + ".json")).read_text())["status"], "closed")
+        self.assertFalse(self.cli("retry-cleanup")["ok"])
+        self.assertTrue(Path(state.worktree_path).exists())
+
     def test_foreign_agent_blocks_cleanup_then_retry_without_launch(self):
         state = self.pause()
         directory = self.h.state_dir / "agents"

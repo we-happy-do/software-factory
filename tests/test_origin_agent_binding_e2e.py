@@ -106,6 +106,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
         import os
         import re
         import sys
+        import tempfile
         import time
         from pathlib import Path
 
@@ -119,6 +120,12 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
         INSPECT_LOG = STATE_DIR / "paseo_inspect_events.jsonl"
         COUNTERS_FILE = STATE_DIR / "paseo_counters.json"
         LOCK_FILE = STATE_DIR / "paseo.lock"
+
+
+        def _save_agent(path, meta):
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+                json.dump(meta, tmp)
+            os.replace(tmp.name, path)
 
 
         def _append_jsonl(path: Path, record: dict) -> None:
@@ -255,16 +262,14 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 "labels": labels,
                 "status": "running",
             }}
-            (AGENTS_DIR / f"{{agent_id}}.json").write_text(
-                json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-            )
+            _save_agent(AGENTS_DIR / f"{{agent_id}}.json", meta)
             sys.stderr.write("Using workspace " + str(workspace))
             if behavior.get("transient_after_create") == stage:
                 sys.stderr.write(json.dumps(dict(error=dict(code="AGENT_CREATE_FAILED", message="busy"))))
                 return 1
             if behavior.get("duplicate") == stage:
                 duplicate = dict(meta, agent_id=agent_id+"-other")
-                (AGENTS_DIR / (duplicate["agent_id"]+".json")).write_text(json.dumps(duplicate))
+                _save_agent(AGENTS_DIR / (duplicate["agent_id"]+".json"), duplicate)
                 Path(result_path).write_bytes(b"unchanged")
                 return 1
             if behavior.get("lost_response") == stage:
@@ -436,7 +441,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
 
             _complete_stage_work(meta, behavior)
             meta["status"] = "idle"
-            meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            _save_agent(meta_file, meta)
             sys.stdout.write(json.dumps({{"id": agent_id, "status": "completed", "exitCode": 0}}) + "\\n")
             return 0
 
@@ -458,11 +463,12 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             if _load_behavior().get("join_during_inspect"):
                 other = dict(meta, agent_id="late-user", labels={{}})
-                (AGENTS_DIR / "late-user.json").write_text(json.dumps(other))
+                _save_agent(AGENTS_DIR / "late-user.json", other)
             if _load_behavior().get("warn_inspect"):
                 sys.stderr.write("incomplete inspection")
             status = meta.get("status", "completed")
-            sys.stdout.write(json.dumps({{"Id": agent_id, "Status": status, "Cwd": meta["cwd"]}}) + "\\n")
+            sys.stdout.write(json.dumps({{"Id": agent_id, "Status": status, "Cwd": meta["cwd"],
+                "PendingPermissions": ["ask"] if _load_behavior().get("permission_idle")==meta.get("stage","-") else []}}) + "\\n")
             return 0
 
 
@@ -513,8 +519,10 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                         aid = m["agent_id"]
                         rows.append(dict(id=aid, shortId=aid[:7], background=False,
                                          workspaceId=m.get("workspaceId"), labels=m.get("labels", {{}}),
-                                         cwd=m["cwd"], status=m["status"], waitingOn=0,
-                                         backgroundWork=dict(count=0), archivedAt=m.get("archivedAt")))
+                                         cwd=m["cwd"], status=m["status"],
+                                         waitingOn=int(_load_behavior().get("waiting_idle")==m.get("stage","-")),
+                                         backgroundWork=dict(count=int(_load_behavior().get("busy_idle")==m.get("stage","-"))),
+                                         archivedAt=m.get("archivedAt")))
                     print(json.dumps(rows))
                 elif args[1] == "create":
                     key = cmd + "-" + str(_bump_counter(cmd))
@@ -544,7 +552,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     if _load_behavior().get("join_after_archive"):
                         meta = json.loads(next(AGENTS_DIR.glob("*.json")).read_text())
                         meta.update(agent_id="after-archive", status="running", labels={{}})
-                        (AGENTS_DIR / "after-archive.json").write_text(json.dumps(meta))
+                        _save_agent(AGENTS_DIR / "after-archive.json", meta)
                     if _load_behavior().get("lose_archive_ack"):
                         return 1
                     print(json.dumps(dict(workspaceId=args[2], status="archived", archivedAt="2026-12-29T00:00:00Z")))
@@ -571,7 +579,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     item["status"] = "closed"
                 else:
                     item["archivedAt"] = "2026-12-29T00:00:00Z"
-                path.write_text(json.dumps(item))
+                _save_agent(path, item)
                 return 0
             if cmd == "status":
                 sys.stdout.write(json.dumps({{"localDaemon": "running", "connectedDaemon": "reachable", "providers": []}}) + "\\n")
@@ -1156,6 +1164,21 @@ class _E2EHarness:
                 pid = parse_pid_text(ready_file.read_text(encoding="utf-8", errors="replace"), exclude_self=True)
                 if pid is not None:
                     self._terminate_pid(pid)
+
+
+class AgentInventoryTests(unittest.TestCase):
+    def test_reader_with_open_record_observes_previous_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "fake.py"
+            script.write_text(_build_fake_paseo_script(root))
+            record = root / "agents" / "session.json"
+            record.parent.mkdir()
+            record.write_text('{"status":"running"}')
+            with record.open() as snapshot:
+                subprocess.run([sys.executable, script, "stop", "session"], check=True)
+                self.assertEqual(json.load(snapshot)["status"], "running")
+            self.assertEqual(json.loads(record.read_text())["status"], "closed")
 
 
 class TestOriginAgentBindingE2E(unittest.TestCase):

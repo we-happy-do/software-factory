@@ -91,7 +91,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 自建工作树在 setup 前保存 `<run_dir>/worktree-owner.json`，并在该树的 Git 管理目录留下随机标记。setup 失败可在原树重试。若工作树被替换或凭证丢失，保留现场，核查原树和运行记录。即使路径、分支与 HEAD 一致，也不要手工补录凭证。
 
-`MERGED` 或 `ABORTED` 后先归档本次专属工作区再清理自建 worktree。归档异常不改变终态，核对成员及归档回执后用 `retry-cleanup`，首次清理在核实自建工作树后、停止 Agent 或查询归档状态前保存 HEAD 和工作树指纹。若基线缺失、归属或路径无法确认，或 HEAD、索引或文件元数据发生变化，则保留目录并提示人工核查。首次清理和重试也会保留含未跟踪文件的工作树，包括基线中已有的 Git 忽略项。可在工作树运行 `git ls-files --others` 列出这些文件，备份后人工处理。重试不会补录基线。新绑定首次清理与重试均保留尚存的远端分支，启用分支清理时请按 recovery 提示人工核查。外部 worktree 始终保留。旧 run 续接原 Agent，不迁移或认领历史工作区。以 Paseo 0.23.0 为参考，升级前按[隔离验收规程](./docs/wiki/verification-and-ci.md)核验，缺少必要能力时停止派发。
+`MERGED` 或 `ABORTED` 后先归档本次专属工作区再清理自建 worktree。归档异常不改变终态，核对成员及归档回执后用 `retry-cleanup`，首次清理在核实自建工作树后、停止 Agent 或查询归档状态前保存 HEAD 和工作树指纹。若基线缺失、归属或路径无法确认，或 HEAD、索引或文件元数据发生变化，则保留目录并提示人工核查。首次清理和重试也会保留含未跟踪文件的工作树，包括基线中已有的 Git 忽略项。可在工作树运行 `git ls-files --others` 列出这些文件，备份后人工处理。重试不会补录基线。已绑定的自建工作树通过 `git worktree move` 整体移至原路径加 `.retained` 后缀的位置，保留本地分支和检查后写入的文件。用 `git worktree list` 定位，确认写入已停止并备份后再人工回收。目标已占用或移动失败时保留现场。新绑定首次清理与重试均保留尚存的远端分支，启用分支清理时请按 recovery 提示人工核查。外部 worktree 始终保留。旧 run 续接原 Agent，不迁移或认领历史工作区。以 Paseo 0.23.0 为参考，升级前按[隔离验收规程](./docs/wiki/verification-and-ci.md)核验，缺少必要能力时停止派发。
 
 新绑定工作树如果含有 `assume-unchanged` 或 `skip-worktree` 标记，首次清理和重试都会保留目录和索引标记。请在工作树内用 `git ls-files -v` 核对小写或 `S` 开头的记录，先备份草稿再人工处理。
 

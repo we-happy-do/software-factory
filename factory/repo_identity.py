@@ -29,6 +29,7 @@ __all__ = [
     "resolve_repo_identity",
     "resolve_worktree_branch",
     "resolve_worktree_real_path",
+    "retention_destination",
 ]
 
 
@@ -282,6 +283,29 @@ def cleanup_fingerprint(wt: Path) -> str:
 
 class GitError(RuntimeError):
     """Git command, checkout identity or setup failure."""
+
+
+def retention_destination(wt: Path, expected: tuple[str, str]) -> Path:
+    """Check the original checkout only. Git move changes paths and inode metadata."""
+    def query(*args: str) -> str:
+        proc = _run_git(wt, args)
+        if proc.returncode:
+            raise GitError("Cannot verify worktree for retention")
+        return proc.stdout
+
+    if expected != (query("rev-parse", "HEAD").strip(), cleanup_fingerprint(wt)):
+        raise GitError("Worktree changed since cleanup started")
+    if query("ls-files", "--others", "-z"):
+        raise GitError("Worktree contains untracked files (including ignored files)")
+    entries = query("ls-files", "-v", "-z").split("\0")
+    if any(item[:1].islower() or item.startswith("S") for item in entries):
+        raise GitError("Index contains assume-unchanged or skip-worktree entries")
+    if query("--no-optional-locks", "status", "--porcelain"):
+        raise GitError("Dirty worktree")
+    dest = wt.with_name(wt.name + ".retained")
+    if os.path.lexists(dest):
+        raise GitError(f"Recovery path occupied: {dest}")
+    return dest
 
 
 def external_branch(wt: Path, base: str) -> str:

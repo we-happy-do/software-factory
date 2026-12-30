@@ -1,6 +1,7 @@
 """Recovery after a worker dies or loses the launch receipt."""
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -32,6 +33,10 @@ from tests.test_origin_agent_binding_e2e import _E2EHarness, _init_git_repo_with
 class DispatchTests(unittest.TestCase):
     def test_binding_and_retry_token_rechecked_after_provider_lock_wait(self):
         for event, expected_runs, error in (
+            ("config", 1, "RUNNER_UNAVAILABLE"),
+            ("config_timeout", 1, "PASEO_DISPATCH_UNCERTAIN"),
+            ("config_conflict", 1, "PASEO_DISPATCH_UNCERTAIN"),
+            ("config_partial", 1, "PASEO_DISPATCH_UNCERTAIN"),
             ("lock_first", 0, "RUNNER_UNAVAILABLE"),
             ("lock_retry", 1, "PASEO_DISPATCH_UNCERTAIN"),
             ("lost_first", 0, "PASEO_BINDING_INVALID"),
@@ -87,7 +92,7 @@ class DispatchTests(unittest.TestCase):
                 with lock(provider):
                     if event == "lost_first" or (event == "lost_retry" and runs):
                         workspaces.clear()
-                    elif runs and event != "lock_retry":
+                    elif runs and event in ("visible_retry", "duplicate_retry"):
                         ids = (
                             ["original"] if event == "visible_retry" else ["original", "duplicate"]
                         )
@@ -99,6 +104,13 @@ class DispatchTests(unittest.TestCase):
 
             def run(cmd, **kwargs):
                 runs.append(cmd)
+                if event.startswith("config"):
+                    message = "timeout" if event == "config_timeout" else "unknown model foo"
+                    if event == "config_partial":
+                        runner.list_agents.side_effect = RunnerError("partial")
+                    stdout = '{"agentId":"other"}' if event == "config_conflict" else ""
+                    error = {"code": "AGENT_CREATE_FAILED", "message": message}
+                    return CompletedProcess(cmd, 1, stdout, json.dumps({"error": error}))
                 if len(runs) == 1:
                     return CompletedProcess(
                         cmd, 1, "", '{"error":{"code":"AGENT_CREATE_FAILED","message":"busy"}}'
@@ -127,6 +139,10 @@ class DispatchTests(unittest.TestCase):
                         engine._start(state, state.state, None, 1, spec, wt / "result")
                     self.assertEqual(len(runs), expected_runs)
                     self.assertEqual(caught.exception.code, error)
+                    if event == "config":
+                        self.assertIsNone(engine.store.load_state().pending_dispatch)
+                        self.assertIsNone(state.pending_dispatch)
+                        return
                     if event.startswith("lock_"):
                         saved = engine.store.load_state()
                         self.assertEqual(saved.pending_dispatch is not None, bool(expected_runs))
@@ -199,12 +215,31 @@ class DispatchTests(unittest.TestCase):
         )
         return harness, rid, directory, cfg, out
 
+    def test_idle_with_work_or_pending_permissions_blocks_consumption(self):
+        for event in ("busy_idle", "permission_idle", "waiting_idle"):
+            with self.subTest(event=event):
+                harness, rid, directory, cfg, out = self._run(event)
+                self.assertEqual(out["state"], "ESCALATED")
+                ref = RunStore(directory).load_state().active_agent
+                self.assertIsNotNone(ref)
+                Path(ref.result_path).unlink()
+                args = ["--run", str(directory), "--config", str(cfg)]
+                self.assertEqual(harness.invoke_cli(["resume", *args])[0], 0)
+                _, after = harness.invoke_cli(["run", *args])
+                self.assertEqual(after["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
+                self.assertEqual(RunStore(directory).load_state().active_agent, ref)
+                self.assertEqual(len(harness.read_run_events(rid)), 1)
+
     def test_duplicate_token_never_relaunches_or_deletes_result(self):
         harness, rid, directory, cfg, out = self._run("duplicate")
         self.assertEqual(out["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
         args = ["--run", str(directory), "--config", str(cfg)]
-        harness.invoke_cli(["resume", *args])
-        harness.invoke_cli(["run", *args])
+        rc, resumed = harness.invoke_cli(["resume", *args])
+        self.assertEqual(rc, 0)
+        self.assertEqual(resumed["state"], "PLANNING")
+        rc, after = harness.invoke_cli(["run", *args])
+        self.assertEqual(rc, 0)
+        self.assertEqual(after["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
         _, status = harness.invoke_cli(["status", *args])
         self.assertEqual(status["state"], "ESCALATED")
         self.assertTrue(status["paseo_workspace"]["pending_dispatch"])
@@ -263,6 +298,9 @@ class DispatchTests(unittest.TestCase):
         state = store.load_state()
         state.state = State.PLANNING
         cfg = RepoConfig("target", str(directory.parents[2]))
+        env = patch.dict(os.environ, harness.make_env(), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         runner = PaseoRunner(binary=str(harness.bin_dir / "paseo"))
         engine = FactoryEngine(store, cfg, runner, None)
         intake = store.load_intake()

@@ -158,7 +158,13 @@ class TestWorkspaceCLI(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.help = HELP
         self.workspaces = [WORKSPACE]
-        self.reply = '{"workspaceId":"other","status":"archived"}'
+        self.reply = '{"workspaceId":"other","status":"archived","archivedAt":"2026-01-01T00:00:00Z"}'
+        with self.assertRaises(RunnerError):
+            self.runner.archive_workspace("W")
+
+    def test_archive_requires_timestamp(self):
+        self.workspaces = [WORKSPACE]
+        self.reply = '{"workspaceId":"W","status":"archived"}'
         with self.assertRaises(RunnerError):
             self.runner.archive_workspace("W")
 

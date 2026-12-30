@@ -10,6 +10,7 @@ from factory.engine import FactoryEngine
 from factory.engine_helpers import StageContext
 from factory.engine_stages import handle_reverifying, handle_verifying
 from factory.models import PendingConflictReviewCompensation, PendingDispatch, UIEvidenceConfig
+from factory.runner.paseo import PaseoRunner
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from tests import ui_fixtures as fixture
 from tests.test_audit_regressions import _init_repo, _make_repo_cfg
@@ -78,6 +79,26 @@ class TestUIFlow(unittest.TestCase):
         self.assertEqual(seen, [(State.VERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI, 1)] * 2)
         self.assertEqual(blocked.escalation.code, "INVALID_STAGE_OUTPUT")
         self.assertEqual(blocked.pending_dispatch.token, "token")
+
+    def test_visual_preflight_failure_keeps_live_agent(self):
+        self.runner.wait_hooks["stub-agent-1"] = lambda: sys.exit(1)
+        with self.assertRaises(SystemExit):
+            handle_verifying(self.ctx, self.state)
+        ctx = replace(self.ctx, runner=PaseoRunner(binary="/missing/paseo"))
+        for failure in ("checkpoint", "config"):
+            with self.subTest(failure=failure):
+                state = self.store.load_state()
+                if failure == "checkpoint":
+                    state.ui_checkpoint["head_sha"] = "wrong"
+                else:
+                    self.cfg.ui_evidence = None
+                paused = handle_verifying(ctx, state)
+                self.assertEqual(paused.state, State.ESCALATED)
+                self.assertIsNotNone(paused.active_agent)
+                self.assertEqual(paused.active_agent, state.active_agent)
+                with self.assertRaisesRegex(ValueError, "unfinished dispatch"):
+                    machine.apply_resume(paused, self.cfg, reverify=True)
+                self.assertEqual(len(self.runner.launches), 1)
 
     def test_reverify_resume_matches_inflight_ui_checkpoint(self):
         self.reverify(ReverifyOrigin.MERGING_REBASE)

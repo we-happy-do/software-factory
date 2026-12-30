@@ -24,7 +24,7 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 
 后台引擎（`factory/engine_dispatch.py`）对每个需要 LLM 的阶段执行**双步防重派协议**：
 
-1. **崩溃续接检查**：已绑定的 run 先核对 Git 路径、分支、daemon、项目和工作区回执，再从全局清单按派发 token 唯一匹配会话。转存 `active_agent` 时保留原 token，续接时还须核对完整 Agent ID。若旧版已绑定记录缺少 token，先按完整 ID 找到原会话，确认当前标签全局唯一且其余证据一致后补存。核对阶段、轮次、标签、工作区、cwd 和 inspect 后，运行中则继续等待，已结束则读取原结果。缺少唯一证据时保留现场。旧 run 无绑定但有活跃会话时只检查原 Agent，不补派。
+1. **崩溃续接检查**：已绑定的 run 先核对 Git 路径、分支、daemon、项目和工作区回执，再从全局清单按派发 token 唯一匹配会话。转存 `active_agent` 时保留原 token，续接时还须核对完整 Agent ID。若旧版已绑定记录缺少 token，先按完整 ID 找到原会话，确认当前标签全局唯一且其余证据一致后补存。核对阶段、轮次、标签、工作区、cwd 和 inspect 后，运行中则继续等待，已结束则再次按令牌与完整 ID 对账，核对清单、inspect、后台计数与待处理权限后读取原结果。明确的结构化配置拒绝仅在完整清单确认令牌缺席后清除派发意图。缺少唯一证据时保留现场。旧 run 无绑定但有活跃会话时只检查原 Agent，不补派。
 2. **先持久化再等待**：新阶段由 `FactoryEngine._dispatch_stage_agent` 将 `RunState.origin_agent_id` 通过 `AgentLaunchSpec.origin_agent_id` 传入 `PaseoRunner.launch()`，调用 `paseo run --no-wait --provider <p> [--model <m>] [--mode <mode>] --workspace <workspace_id> --title "[factory:<repo>] <stage> r<N>" --label factory_run=<run_id> --label factory_stage=<stage> --label factory_round=<N> --label factory_dispatch=<token> --json -- <prompt>`，调用前先写入带唯一 token、阶段、轮次与结果路径的 `pending_dispatch`，收到启动回执后核对全局清单与 inspect，唯一匹配才转存 `active_agent` 至 `state.json`，再执行 `paseo wait <agent_id> --timeout <effective_timeout_sec> --json`（其中 `<effective_timeout_sec>` 优先取阶段级 `stage_overrides.<stage>.timeout_sec`，未设置或显式置 `null` 时回退全局 `stage_timeout_sec`）。
 3. **超时、缺产出与故障兜底**：
    - 超时先核验归属，再尝试停止并确认状态。确认停止后记录日志并报 `STAGE_TIMEOUT`。无法确认停止时保留活跃引用并报 `PASEO_DISPATCH_UNCERTAIN`。
