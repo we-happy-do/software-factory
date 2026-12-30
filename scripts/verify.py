@@ -158,6 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to write structured JSON verification summary.",
     )
+    parser.add_argument("--ci-shard", help="Run only one CI partition, without a full stamp.")
     return parser
 
 
@@ -217,13 +218,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return rc
 
+    tests = ["unittest", "discover", "-s", "tests", "-v"]
+    step = "unittest_ci_parity"
+    if args.ci_shard is not None:
+        tests = ["scripts.ci_shard", args.ci_shard]
+        step += f":{args.ci_shard}"
     rc, elapsed = _run_step(
-        "CI 等价全量测试（-W error + C locale）",
-        [py, "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        f"{step}（-W error + C locale）",
+        [py, "-W", "error", "-m", *tests],
         extra_env={"LC_ALL": "C", "LANG": "C"},
         isolated_pycache=True,
     )
-    steps.append({"name": "unittest_ci_parity", "returncode": rc, "elapsed_sec": round(elapsed, 3)})
+    steps.append({"name": step, "returncode": rc, "elapsed_sec": round(elapsed, 3)})
     if rc != 0:
         _write_json_summary(
             args.json_out,
@@ -253,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             return rc
 
     total_sec = time.monotonic() - overall_start
-    can_stamp = not args.skip_ruff and not args.skip_docs_gate and not args.allow_draft_rfc
+    can_stamp = args.ci_shard is None and not args.skip_ruff and not args.skip_docs_gate and not args.allow_draft_rfc
     stamp_written: str | None = None
     if can_stamp:
         stamp = write_verify_stamp(

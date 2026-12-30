@@ -76,7 +76,11 @@ jobs:
           fi
 
   core-tests:
-    name: Full Verify & Evidence Artifact (Python 3.12)
+    name: Full Verify & Evidence Artifact (Python 3.12) / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [origin, cleanup, engine, queue, other]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -94,19 +98,23 @@ jobs:
           git config --global user.email "ci@example.com"
 
       - name: Run full verification and emit JSON evidence
-        run: python3 scripts/verify.py --skip-ruff --skip-docs-gate --json-out .factory/reports/verify-summary.json
+        run: python3 scripts/verify.py --ci-shard ${{ matrix.shard }} --skip-ruff --skip-docs-gate --json-out .factory/reports/verify-summary.json
 
       - name: Upload verification summary artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: verify-summary
+          name: verify-summary-${{ matrix.shard }}
           path: .factory/reports/verify-summary.json
           include-hidden-files: true
           retention-days: 7
 
   python-310-compat:
-    name: Python 3.10 Compatibility
+    name: Python 3.10 Compatibility / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [origin, cleanup, engine, queue, other]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -127,4 +135,4 @@ jobs:
         env:
           LC_ALL: C
           LANG: C
-        run: python3 -W error -m unittest discover -s tests -q
+        run: python3 -W error -m scripts.ci_shard ${{ matrix.shard }}
