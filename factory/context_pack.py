@@ -11,7 +11,7 @@ from factory.states import State, VerifySubstep
 
 _DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
     "planning": ["writing-plans"],
-    "implementing": ["subagent-driven-development", "test-driven-development"],
+    "implementing": ["test-driven-development"],
     "verifying_audit": ["verification-before-completion"],
     "verifying_visual": ["verification-before-completion"],
     "reviewing": ["csr-swarm-review"],
@@ -166,13 +166,19 @@ def _stage_specific_contract(
     repo_cfg: RepoConfig,
 ) -> list[str]:
     if stage == State.PLANNING:
+        plan_scope = (
+            "- 风险档位 `tier_a`：保持计划短小直白（仅列最小必要改动与验证步骤），严禁为小改动编造冗长拆解。"
+            if intake.risk_tier == "tier_a"
+            else "- 风险档位 `tier_b`：仅聚焦真实高风险边界与最小可行方案，避免提前抽象或引入假想扩展点。"
+        )
         return [
             "- 通读冻结设计文档、`AGENTS.md` 与 `docs/wiki/`，在运行目录产出 `plan.md` 与结构化 `plan.json`（含规范常规 `commit_message`）。",
+            plan_scope,
             "- 无头模式禁止询问 inline 还是 subagent 执行；直接落盘并写入 `result_path` 退出。",
         ]
     if stage == State.IMPLEMENTING:
         return [
-            "- 按 `plan.json` 使用 `subagent-driven-development` 与 `test-driven-development`（红灯先行、最小实现）在工作区完成代码与单测。",
+            "- 按 `plan.json` 遵循 `test-driven-development`（红灯先行、最小实现）与刚刚好原则完成代码与单测，不为假想需求新增抽象层、跨仓框架或零信任防内鬼协议。",
             "- 仅修改工作区并执行目标仓快检命令（`check`）；严禁执行 `git commit`、`git push` 或调用 `finishing-a-development-branch`。",
             "- 若遇到真正无法自洽的需求歧义，写 `status: \"needs_human\"` 与 `needs_human_reason` 后退出。",
         ]
@@ -188,18 +194,19 @@ def _stage_specific_contract(
         ]
     if stage == State.VERIFYING:
         tier_line = (
-            "- 风险档位 `tier_b`（完整对抗验收清单）：强制逐项核验状态机不变量、权限与边界条件、并发/故障恢复、负向回归测试，并同步更新 `docs/wiki/` 与 `wiki:index`。"
+            "- 风险档位 `tier_b`（高风险验收清单）：逐项核验核心状态机、权限/数据边界与关键回归测试，并同步更新 `docs/wiki/` 与 `wiki:index`。"
             if intake.risk_tier == "tier_b"
-            else "- 风险档位 `tier_a`（聚焦验收清单）：逐条核对验收标准与局部回归测试，同步更新 `docs/wiki/` 与 `wiki:index`。"
+            else "- 风险档位 `tier_a`（聚焦验收清单）：逐条核对验收标准与局部回归测试，按需同步 `docs/wiki/` 与 `wiki:index`。"
         )
         return [
             tier_line,
+            "- 信任边界与反过度设计：按本机工程防粗心/防回归标准验收，禁止要求零信任防内鬼/防自批/防伪造重型协议；若发现明显过度设计、重复造轮子、Mock 重复测已有真实集成路径或配套代码远超核心改动，应直接记为缺陷要求精简。",
             "- 产出校验后的常规提交信息 `commit_message`（用于 PR 标题与提交说明）；严禁 `git commit`、`git push` 或擅自放宽 `ratchet-baseline.json`。",
         ]
     if stage == State.REVIEWING:
         return [
             f"- 针对 PR #{state.pr_number}（head_sha={state.head_sha or 'unknown'}）完整执行 CSR 图增强两阶段审查（CSR 路径：`{repo_cfg.csr_home}`）。",
-            "- 完成后将 `csr_run_dir`、`final_json_path`、`publish_json_path` 写入 `result_path` 退出；严禁直接合并或改写分支提交。",
+            "- 完成后将 `csr_run_dir`、`final_json_path`、`publish_json_path` 写入 `result_path` 退出；若确需人工决策（如发布权限受限），写 `status: \"needs_human\"` 与 `needs_human_reason` 退出；严禁直接合并或改写分支提交。",
         ]
     if stage == State.RESOLVING:
         auto_resolve = (
@@ -237,10 +244,11 @@ def _stage_specific_contract(
 def _result_schema_for_stage(stage: State, substep: VerifySubstep | None) -> dict[str, object]:
     if stage == State.REVIEWING:
         return {
-            "status": "completed",
-            "csr_run_dir": "<path>",
-            "final_json_path": "<path/to/final.json>",
+            "status": "completed | needs_human",
+            "csr_run_dir": "<path or null>",
+            "final_json_path": "<path/to/final.json or null>",
             "publish_json_path": "<path/to/publish.json or null>",
+            "needs_human_reason": "<reason when status=needs_human else null>",
             "summary": "<concise summary>",
         }
     if stage == State.RESOLVING:

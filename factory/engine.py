@@ -124,7 +124,8 @@ class FactoryEngine(StageDispatcher):
         parsed, res_path = out
         return on_implementing_done(
             state, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
-            status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary, evidence_paths=[str(res_path)],
+            status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary,
+            evidence_paths=[str(res_path)], repo_cfg=self.repo_cfg, failure_summary=parsed.summary,
         )
 
     def _handle_reviewing(self, intake: IntakeSpec, state: RunState) -> RunState:
@@ -145,7 +146,10 @@ class FactoryEngine(StageDispatcher):
                     record_conflict_escalation(guard_esc, key=f"pre_review:{state.pr_number}:{state.head_sha or ''}")
                 return guard_esc
 
-        def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path]:
+        def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path | None, str | None]:
+            if isinstance(raw.get("status"), str) and raw["status"].strip().lower() == "needs_human":
+                reason = raw.get("needs_human_reason") or raw.get("summary") or "REVIEWING stage requested human decision"
+                return None, None, str(reason).strip() or "REVIEWING stage requested human decision"
             final_raw, csr_dir_raw = raw.get("final_json_path"), raw.get("csr_run_dir")
             if not isinstance(final_raw, str) or not final_raw.strip():
                 raise CSRVerificationError(f"REVIEWING missing final_json_path: {res_path}")
@@ -161,7 +165,7 @@ class FactoryEngine(StageDispatcher):
                 raw, RunStore.read_json_strict(preflight_p), RunStore.read_json_strict(final_p),
                 expected_head_sha=state.head_sha or current_head_sha(wt),
             )
-            return outcome, final_p
+            return outcome, final_p, None
 
         rereview_cb = (
             (lambda: record_baseline_rereview(state, head_sha=state.head_sha or current_head_sha(wt)))
@@ -176,7 +180,12 @@ class FactoryEngine(StageDispatcher):
         )
         if isinstance(res, RunState):
             return res
-        (outcome, final_p), res_path = res
+        (outcome, final_p, needs_human_reason), res_path = res
+        if needs_human_reason is not None:
+            return on_review_done(
+                state, None, self.repo_cfg,
+                needs_human_reason=needs_human_reason, evidence_paths=[str(res_path)],
+            )
         return on_review_done(state, outcome, self.repo_cfg, evidence_paths=[str(res_path), str(final_p)])
 
     def _handle_resolving(self, intake: IntakeSpec, state: RunState) -> RunState:

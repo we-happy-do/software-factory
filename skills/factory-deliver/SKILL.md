@@ -29,7 +29,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 
 可选的[交付清单预览](../../docs/wiki/delivery-preview.md)通过 `delivery-freeze` 和 `delivery-preview` 只读核对范围。按固定基线阅读目标仓规范，先解决阻塞未知项，再按可独立验收和回退的结果拆分。保留人工确认，禁止将预览自动转入 `run`。
 
-1. 与用户确认目标仓（`--repo`）、需求标题（`--title`）、摘要（`--summary`）、风险档位（`--risk-tier`：`tier_a` 或 `tier_b`）、是否涉及 UI 改动（`--ui-touched`）及可验证的验收标准（`--acceptance`，可重复指定）。
+1. 与用户确认目标仓（`--repo`）、需求标题（`--title`）、摘要（`--summary`）、风险档位（`--risk-tier`：**默认 `tier_a`**，仅在涉及核心数据损坏、安全凭据边界或核心状态机破坏时才升 `tier_b` 并写明理由）、是否涉及 UI 改动（`--ui-touched`）及可验证的验收标准（`--acceptance`，可重复指定）。
+   - **信任边界与反过度设计**：本机研发工具按“防粗心/防回归”设计，禁止在方案中引入零信任防内鬼/防自批/防伪造重型协议或为单一业务仓特例提前造跨仓框架；大需求优先在前台拆分为 2–4 个正交、可独立验收与回退的小 PR（小步快跑），尽量错开文件面，仅确有代码接口依赖时用 `--after` 串联。
 2. 必要时先执行环境自检，确认本机依赖、凭据与 Paseo 守护进程就绪：
 
 ```bash
@@ -48,8 +49,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
 说明本次变更要解决的核心问题、动机与背景。
 
 ## Goals / Non-Goals
-- **Goals**: 明确本次交付必须达成的目标。
-- **Non-Goals**: 明确本次不做的范围，防止需求蔓延。
+- **Goals**: 明确本次交付必须达成的最小目标与预估改动面。
+- **Non-Goals**: 明确本次不做的范围，防止需求蔓延与过度设计。
 
 ## Constraints
 列出架构分层、零外部依赖、安全红线、兼容性与验证门禁等硬约束。

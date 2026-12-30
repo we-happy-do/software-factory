@@ -41,11 +41,7 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
     nxt = copy.deepcopy(state)
     nxt.state, nxt.phase_wait = dst, None
     code = str(extra.get("code", ""))
-    uncertain = (
-        state.pending_dispatch
-        or code.startswith("PASEO_")
-        or code in {"WORKER_CRASHED", "WORKER_DEAD", "RUNTIME_ERROR", "RUNNER_UNAVAILABLE"}
-    )
+    uncertain = state.pending_dispatch or code.startswith("PASEO_") or code in {"WORKER_CRASHED", "WORKER_DEAD", "RUNTIME_ERROR", "RUNNER_UNAVAILABLE"}
     if event != "resume" and not (dst == State.ESCALATED and uncertain):
         nxt.active_agent = None
     if nxt.ui_checkpoint and dst in {State.LOCAL_FIXING, State.CI_FIXING, State.IMPLEMENTING}:
@@ -199,16 +195,19 @@ def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str],
 
 
 def on_implementing_done(
-    state: RunState, *, tree_fp: str, status: str = "completed",
-    needs_human_reason: str | None = None, evidence_paths: list[str] | None = None,
+    state: RunState, *, tree_fp: str, status: str = "completed", needs_human_reason: str | None = None,
+    evidence_paths: list[str] | None = None, repo_cfg: RepoConfig | None = None, failure_summary: str | None = None,
 ) -> RunState:
-    """Advance IMPLEMENTING -> VERIFYING, WAITING_HUMAN, or ESCALATED(NO_PROGRESS)."""
+    """Advance IMPLEMENTING -> VERIFYING, retry within dev_fix_rounds, WAITING_HUMAN, or ESCALATED."""
     _require_state(state, State.IMPLEMENTING, "on_implementing_done")
     paths, norm = list(evidence_paths or []), status.strip().lower()
     if norm == "needs_human":
         return _pause_for_human(state, needs_human_reason or "IMPLEMENTING stage requested human decision", paths, _RESUME_NOTE_HINT)
     if norm not in _SUCCESS_STATUSES:
-        return escalate(state, "IMPLEMENTING_FAILED", f"IMPLEMENTING failed: {status!r}", paths)
+        msg = failure_summary or f"IMPLEMENTING failed: {status!r}"
+        if repo_cfg is not None:
+            return _route_retry(state, repo_cfg, counter="dev_fix_rounds", max_attr="max_dev_fix_rounds", target=State.IMPLEMENTING, event="implementing_failed_retry", failure_summary=msg, tree_fp=tree_fp, evidence_paths=paths)
+        return escalate(state, "IMPLEMENTING_FAILED", msg, paths)
     if state.budgets.dev_fix_rounds > 0 and state.last_stage_tree_fp is not None and tree_fp == state.last_stage_tree_fp:
         return escalate(state, "NO_PROGRESS", "IMPLEMENTING retry made no tree changes", paths)
     nxt = _transition(state, State.VERIFYING, "implementing_done")
@@ -272,14 +271,16 @@ def on_pr_opened(
 
 
 def on_review_done(
-    state: RunState, outcome: models.CSRReviewOutcome, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None,
+    state: RunState, outcome: models.CSRReviewOutcome | None, repo_cfg: RepoConfig, *, evidence_paths: list[str] | None = None, needs_human_reason: str | None = None,
 ) -> RunState:
-    """Advance REVIEWING -> CI_WAITING (pass) or RESOLVING / ESCALATED (fail)."""
+    """Advance REVIEWING -> CI_WAITING (pass), WAITING_HUMAN, or RESOLVING / ESCALATED (fail)."""
     _require_state(state, State.REVIEWING, "on_review_done")
+    paths = list(evidence_paths or [])
+    if needs_human_reason is not None or outcome is None:
+        return _pause_for_human(state, needs_human_reason or "REVIEWING stage requested human decision", paths, _RESUME_NOTE_HINT)
     sha = outcome.head_sha.strip()
     if state.head_sha and sha != state.head_sha.strip():
         raise ValueError(f"CSR review head_sha mismatch: state={state.head_sha!r}, outcome={sha!r}")
-    paths = list(evidence_paths or [])
     if outcome.final_json_path and outcome.final_json_path not in paths:
         paths.append(outcome.final_json_path)
 

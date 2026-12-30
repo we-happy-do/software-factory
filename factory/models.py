@@ -128,7 +128,7 @@ class BudgetsConfig(SerializableModel):
     max_ci_fix_rounds: int = 2
     max_rebase_rounds: int = 2
     ci_poll_interval_sec: int = 20
-    ci_timeout_sec: int = 900
+    ci_timeout_sec: int = 1800
     brief_max_bytes: int = 12000
 
     def validate(self) -> None:

@@ -44,11 +44,11 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 
 | 阶段键 | 默认绑定技能（可在 `stage_skills` 覆盖） | 核心职责与无头覆盖约束 |
 | :--- | :--- | :--- |
-| `planning` | `writing-plans` | 读冻结 `design.md`、`AGENTS.md` 与 `docs/wiki/`，产出 `plan.md` / `plan.json` 与常规 `commit_message`；禁止询问执行方式 |
-| `implementing` | `subagent-driven-development`, `test-driven-development` | 顶层会话按计划自由派发子代理 TDD 实施并跑 `check`；禁 `git commit`/`git push`/`finishing-a-development-branch` |
-| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`，按设计、条款与差异提炼 `ui_scope`；禁擅改棘轮与提交 |
+| `planning` | `writing-plans` | 读冻结 `design.md`、`AGENTS.md` 与 `docs/wiki/`，按 `risk_tier` 产出精简 `plan.md` / `plan.json` 与常规 `commit_message`；禁止询问执行方式 |
+| `implementing` | `test-driven-development` | 顶层会话按计划遵循 TDD 与刚刚好原则完成代码、单测并跑 `check`；失败在 `dev_fix_rounds` 内自动返工；禁 `git commit`/`git push`/`finishing-a-development-branch` |
+| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、反过度设计检查（防粗心而非防内鬼）、按需沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message` 与 `ui_scope`；禁擅改棘轮与提交 |
 | `verifying_visual` | `verification-before-completion` | 初复验共用只读巡检，按仓库计划检查实际 PNG 的区域、状态与可读性，返回逐图事实与逐项覆盖，见[定向协议](./ui-evidence.md) |
-| `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path` |
+| `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path`；确需人工决策时可返回 `status: "needs_human"` 转入 `WAITING_HUMAN` |
 | `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
 
