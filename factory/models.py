@@ -21,9 +21,8 @@ VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
 )
 VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
-VALID_PASEO_NOTIFY_EVENTS: frozenset[str] = frozenset(
-    {"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED", "HEARTBEAT"}
-)
+DEFAULT_PASEO_NOTIFY_EVENTS = ("WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS")
+VALID_PASEO_NOTIFY_EVENTS: frozenset[str] = frozenset((*DEFAULT_PASEO_NOTIFY_EVENTS, "PR_OPENED", "HEARTBEAT"))
 
 
 @dataclass
@@ -247,7 +246,7 @@ class RepoConfig(SerializableModel):
     )
     desktop_notify: bool = True
     paseo_notify_events: list[str] = field(
-        default_factory=lambda: ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"]
+        default_factory=lambda: list(DEFAULT_PASEO_NOTIFY_EVENTS)
     )
     heartbeat_interval_sec: int = 300
 

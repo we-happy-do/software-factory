@@ -836,6 +836,28 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(len(captured_kwargs), 1)
             self.assertEqual(captured_kwargs[0].get("sync_skills_script"), default_script.resolve())
 
+    def test_progress_docs_contract(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        documents = (
+            "skills/factory-deliver/SKILL.md",
+            "README.md",
+            "docs/wiki/runner-and-superpowers.md",
+            "docs/wiki/state-machine-and-gates.md",
+        )
+        required = (
+            "PROGRESS", "| 环节 | 当前进展 |", "| 轮次额度 | 已用 / 有效上限 |",
+            "开发返工", "审查返工", "本地修复", "CI 修复", "变基",
+            "heartbeat_interval_sec", "设为 `0`", "HEARTBEAT",
+            "只读", "关键步骤", "WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED",
+        )
+        for document in documents:
+            text = (repo_root / document).read_text(encoding="utf-8")
+            for token in required:
+                with self.subTest(document=document, token=token):
+                    self.assertTrue(token in text, f"缺少进度通知契约：{token}")
+            with self.subTest(document=document):
+                self.assertTrue("长阶段只读心跳" not in text, "仍包含旧定时推送操作指引")
+
     def test_docs_and_skill_cli_contract_matches_build_parser(self) -> None:
         import argparse
         import re
@@ -1717,6 +1739,50 @@ class TestFactoryCLIE2E(unittest.TestCase):
             self.assertEqual(metrics["baseline_reverify_count"], 1)
             self.assertNotIn("counted_event_keys", metrics)
             self.assertNotIn("awaiting_baseline_rereview", metrics)
+
+    def test_status_progress_matches_callback(self) -> None:
+        from factory.concurrency_models import PhaseWaitState
+        from factory.repo_registry import load_repo_config
+        from factory.reporting import render_paseo_callback_message
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp) / "demo")
+            cfg = Path(tmp) / "repos.json"
+            cfg.write_text(json.dumps({"version": 1, "repos": {"demo": {
+                "root": str(repo), "budgets": {"max_review_rounds": 7}}}}), encoding="utf-8")
+            rc, init, _ = _invoke_cli(["init", "--repo", str(repo), "--title", "任务", "--config", str(cfg)])
+            self.assertEqual(rc, 0, init)
+            root = Path(str(init["run_dir"]))
+            store = RunStore(root)
+            st = store.load_state()
+            st.state = State.VERIFYING
+            st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT")
+            st.origin_agent_id, st.caller_agent_id = "origin", "caller"
+            st.extra_budgets.review_rounds = 1
+            store.save_state(st)
+            with mock.patch("factory.runner.paseo.PaseoRunner.send_message") as send:
+                rc, out, raw = _invoke_cli(["status", "--run", str(root), "--config", str(cfg)])
+                send.assert_not_called()
+            self.assertEqual(rc, 0, out)
+            self.assertLessEqual(len(raw.splitlines()), 30)
+            self.assertIn("progress", out)
+            self.assertEqual(out["title"], "任务")
+            self.assertEqual(out["origin_agent_id"], "origin")
+            self.assertEqual(out["caller_agent_id"], "caller")
+            self.assertEqual(out["review_budget"]["effective_limit"], 8)
+            self.assertEqual(out["budgets"]["review_rounds"], 0)
+            self.assertEqual(out["progress"]["limits_source"], "config")
+            self.assertIn("验证槽", out["progress"]["summary"])
+            self.assertIn("| 审查返工 | 0 / 8 |", out["progress"]["tables"])
+            msg = render_paseo_callback_message("PROGRESS", store.load_intake(), st, root,
+                                                repo_cfg=load_repo_config(repo, user_config_path=cfg))
+            self.assertIn(out["progress"]["tables"], msg)
+            legacy = RunStore(Path(tmp) / "old")
+            legacy.run_dir.mkdir()
+            legacy.save_state(RunState(run_id="old", repo_name="missing-legacy-demo"))
+            rc, old, _ = _invoke_cli(["status", "--run", str(legacy.run_dir), "--config", str(cfg)])
+            self.assertEqual(rc, 0, old)
+            self.assertEqual(old["progress"]["limits_source"], "defaults")
 
     def test_status_run_reports_review_budget_breakdown_custom_config_and_legacy_compat(self) -> None:
         from factory.models import PendingConflictReviewCompensation

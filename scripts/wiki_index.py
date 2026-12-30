@@ -51,7 +51,7 @@ EVERGREEN_DOCS: tuple[tuple[str, str, str], ...] = (
     (
         "多仓默认配置模板",
         "../../config/repos.example.json",
-        "Runner、技能绑定、四路预算、红线与四仓命令配置模板",
+        "Runner、技能绑定、五路预算、红线与四仓命令配置模板",
     ),
     (
         "前台交付对接 Skill（factory-deliver）",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import threading
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -25,7 +24,6 @@ from factory.models import (
     RepoConfig,
     RunState,
 )
-from factory.reporting import wait_for_agent_with_heartbeat
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_payloads import check_activity
@@ -145,8 +143,6 @@ class StageDispatcher:
     store: RunStore
     repo_cfg: RepoConfig
     runner: AgentRunner
-    clock_fn: Callable[[], float]
-    heartbeat_wait_fn: Callable[[threading.Event, float], bool] | None
 
     def _guard_dispatch(self, state: RunState) -> RunState | None:
         """Reject incompatible recovery before any stage side effects, including Git."""
@@ -163,23 +159,6 @@ class StageDispatcher:
         if not state.dispatch_matches(stage):
             return escalate(state, _uncertain(state).code, _RECOVERY, [])
         return None
-
-    def _wait_for_stage_agent(
-        self,
-        *,
-        agent_id: str,
-        timeout_sec: int,
-        intake: IntakeSpec,
-        state: RunState,
-        stage: State,
-        substep: VerifySubstep | None,
-        round_num: int,
-    ) -> AgentStatus:
-        return wait_for_agent_with_heartbeat(
-            agent_id=agent_id, timeout_sec=timeout_sec, store=self.store, repo_cfg=self.repo_cfg,
-            intake=intake, state=state, runner=self.runner, stage=stage, substep=substep,
-            round_num=round_num, clock_fn=self.clock_fn, wait_fn=self.heartbeat_wait_fn,
-        )
 
     def _save_state(self, state: RunState) -> None:
         state.updated_at = _utc_now_iso()
@@ -351,12 +330,6 @@ class StageDispatcher:
         result_path = self.store.results_dir / f"{stem}.json"
         provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key)
 
-        def _wait(aid: str) -> AgentStatus:
-            return self._wait_for_stage_agent(
-                agent_id=aid, timeout_sec=timeout_sec, intake=intake, state=state,
-                stage=stage, substep=substep, round_num=round_num,
-            )
-
         try:
             attached = self._attach(state, stage, substep, round_num)
             if not attached and isinstance(self.runner, PaseoRunner):
@@ -410,7 +383,10 @@ class StageDispatcher:
             state.paseo_workspace.error = state.paseo_workspace.recovery = None
         self._save_state(state)
         try:
-            wait_status = _wait(agent_id) if not inspected or inspected.status.lower() in _RUNNING_AGENT_STATUSES else inspected
+            wait_status = (
+                self.runner.wait(agent_id, timeout_sec)
+                if not inspected or inspected.status.lower() in _RUNNING_AGENT_STATUSES else inspected
+            )
         except RunnerError as exc:
             self._stop(state, agent_id)
             code = _uncertain(state).code if state.active_agent else exc.code

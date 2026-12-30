@@ -73,22 +73,92 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
   - `queue status` 的 `queued[].blocking_reason` 解释待派发的 `QUEUED`，已派发任务的 `phase_wait` 显示等待的组或验证槽、操作及持有者。
   - 升级或回退前先排空旧 worker，同一队列目录的所有入口统一切换版本和全局策略。显式上限 2 或 4 继续生效，删除旧上限或显式设为 6 才会放宽。回退 B+ 可合并 `{"defaults":{"queue":{"max_concurrent_runs":4,"group_policies":{"heavy-web":"run"}}}}`。
   - **规范仓库标识边界（Canonical Repo Identity）**：同仓并发配额与同仓串行 `MERGING` 锁按规范化 Git `--git-common-dir` 聚合识别，覆盖同一本地 clone 下的全部 worktree、符号链接与配置别名（别名间若有效 `max_concurrent_runs_per_repo`、`weight` 或 `concurrency_group` 冲突，调度器以 `REPO_CONFIG_CONFLICT` 拒绝；无法解析仓库标识时强制降级单并发且合入锁 fail-closed）。**同一远端仓库的不同独立本地 clone 或不同宿主机之间不共享同仓配额与合入锁**。
-- **异步回调事件配置与 `origin_agent_id` / `caller_agent_id` 捕获及保留**：
-  - `notifications.paseo_events` 经三层合并映射为 `RepoConfig.paseo_notify_events`，默认 `["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"]`，可选追加 `"PR_OPENED"`，设为 `[]` 可显式关闭全部回调；校验层强制要求列表元素属于合法大写事件集合（`VALID_PASEO_NOTIFY_EVENTS`），`null`、非列表、非字符串、小写或未知事件名均抛 `ConfigError`。由于三层合并对列表按整表覆盖，**已有显式 `paseo_events` 列表的用户配置或仓级 `.factory/repo.json` 会原样覆盖默认列表**（若列表中缺少 `"HEARTBEAT"` 则不会发送心跳）；旧配置如需启用心跳，需手工将 `"HEARTBEAT"` 追加至 `paseo_events`：
+### Paseo 关键步骤回调与配置迁移
+
+普通进度与 `PR_OPENED` 由每次运行独立的发送线程依序投递。阶段推进不等网络，单次发送仍有 15 秒超时。退出主循环时最多等待 1 秒排空队列。排空超时后丢弃未开始的消息，并终止该线程的本地 Paseo 发送进程组，包括包装脚本和同组子进程。单次发送超时也会终止整组。启动中的进程必须先登记再执行发送，取消无需等待启动完成。普通发送复用命令守卫监视 worker 独占的管道，worker 被强杀时管道关闭，守卫会终止本地发送进程组。包装脚本提前退出时也会清理同组子进程。随后按订阅单独尝试 `WAITING_HUMAN`、`ESCALATED` 或 `MERGED` 回调。已被远端接收的请求无法撤回，外部服务的送达顺序和自定义 Runner 的在途调用不受本地取消控制。
+
+`notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
+
+例如，以下用户配置在旧间隔为零时显式启用关键步骤进度，并保留默认的暂停、熔断与合入事件。
 
 ```json
 {
   "defaults": {
     "notifications": {
-      "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
-      "heartbeat_interval_sec": 300
+      "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
+      "heartbeat_interval_sec": 0
     }
   }
 }
 ```
 
-  - `notifications.heartbeat_interval_sec` 经三层合并映射为 `RepoConfig.heartbeat_interval_sec`，默认 `300` 秒，设为 `0` 可关闭长阶段心跳；校验层强制要求非负整数，拒绝负数、布尔值与非整数（含 `null`、浮点、字符串），违反时以 `ConfigError` 拦截。**该心跳仅表示后台内核仍在等待当前阶段完成，不推断 Agent 正在取得进展，仅供知悉、不可据此自动操作，且不承诺移动端保活。**
-  - `factory.cli init` 独立捕获去除首尾空白的环境变量 `PASEO_AGENT_ID` 写入 `RunState.origin_agent_id`（纯空白视作 `None`），并默认将 `RunState.caller_agent_id` 初始化为 `origin_agent_id`；`--notify-agent <id>`（空白串 fail-closed 报 `INVALID_ARGUMENTS`）与 `--no-notify-agent` 仅覆盖或禁用 `caller_agent_id`，绝不修改 `origin_agent_id`。`factory.cli resume` 默认**保留**既有 `caller_agent_id`（包含 `None` 禁用态），不再从当前恢复者的 `PASEO_AGENT_ID` 自动刷新；`--notify-agent` / `--no-notify-agent` 同样仅修改或清除 `caller_agent_id`，`origin_agent_id` 全程不可变。旧版缺失 `origin_agent_id` 或 `caller_agent_id` 的 `state.json` 兼容加载为 `None`（绝不从 `caller_agent_id` 推断填充 `origin_agent_id`）。
+默认模板见 [repos.example.json](../../config/repos.example.json)。事件名须属于 `VALID_PASEO_NOTIFY_EVENTS`；旧间隔须为非负整数，布尔值和其他类型均触发 `ConfigError`。
+
+关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
+
+- `factory.cli init` 独立捕获去除首尾空白的环境变量 `PASEO_AGENT_ID` 写入 `RunState.origin_agent_id`（纯空白视作 `None`），并默认将 `RunState.caller_agent_id` 初始化为 `origin_agent_id`；`--notify-agent <id>`（空白串 fail-closed 报 `INVALID_ARGUMENTS`）与 `--no-notify-agent` 仅覆盖或禁用 `caller_agent_id`，绝不修改 `origin_agent_id`。`factory.cli resume` 默认**保留**既有 `caller_agent_id`（包含 `None` 禁用态），不再从当前恢复者的 `PASEO_AGENT_ID` 自动刷新；`--notify-agent` / `--no-notify-agent` 同样仅修改或清除 `caller_agent_id`，`origin_agent_id` 全程不可变。旧版缺失 `origin_agent_id` 或 `caller_agent_id` 的 `state.json` 兼容加载为 `None`（绝不从 `caller_agent_id` 推断填充 `origin_agent_id`）。
+
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
+
+**开 PR 前**
+
+[factory-notify] PROGRESS · demo · Add toolbar filter presets · 规划 · 🔄 进行中
+
+| 环节 | 当前进展 |
+| --- | --- |
+| 准备工作区 | ✅ 已准备 |
+| 规划 | 🔄 进行中 |
+| 开发 | ⏳ 待完成 |
+| 初验 | ⏳ 待完成 |
+| 建 PR | ⏳ 待完成 |
+| 审查 | ⏳ 待完成 |
+| 远端 CI | ⏳ 待完成 |
+| 最终合入 | ⏳ 待完成 |
+
+| 轮次额度 | 已用 / 有效上限 |
+| --- | --- |
+| 开发返工 | 0 / 2 |
+| 审查返工 | 0 / 3 |
+| 本地修复 | 0 / 2 |
+| CI 修复 | 0 / 2 |
+| 变基 | 0 / 2 |
+
+**开 PR 后**
+
+[factory-notify] PROGRESS · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
+
+| 环节 | 当前进展 |
+| --- | --- |
+| 准备工作区 | ✅ 已准备 |
+| 规划 | ✅ 已完成 |
+| 开发 | ✅ 已完成 |
+| 初验 | ✅ 通过 |
+| 建 PR | ✅ 已创建 |
+| 第一轮审查 | ❌ 未通过，1 个阻塞项，进入整改 |
+| 审查整改 | ✅ 已修改 |
+| 全量复验 | ❌ 复验失败 |
+| 本地修复 | ✅ 已完成 |
+| 全量复验 | ✅ 通过 |
+| 第二轮审查 | ✅ 通过，评分 96（代码已修改，已失效） |
+| 远端 CI | ❌ 未通过 |
+| CI 修复 | ✅ 已完成 |
+| 全量复验 | 🔄 进行中 |
+| 重新审查 | ⏳ 待完成 |
+| 远端 CI | ⏳ 待完成 |
+| 最终合入 | ⏳ 待完成 |
+
+| 轮次额度 | 已用 / 有效上限 |
+| --- | --- |
+| 开发返工 | 0 / 2 |
+| 审查返工 | 1 / 3 |
+| 本地修复 | 1 / 2 |
+| CI 修复 | 1 / 2 |
+| 变基 | 0 / 2 |
+
+`WAITING_HUMAN` 和 `ESCALATED` 先只读核查报告及证据，再等待用户明确决策。`PROGRESS`、`PR_OPENED` 和 `MERGED` 汇报后无需拍板。未经用户确认，禁止执行 `factory.cli resume`、`factory.cli abort` 或改码。 进度仅发给 `caller_agent_id`，无绑定时不发。`origin_agent_id` 记录任务归属。进度渲染、发送和通知日志故障不改变交付结果，普通进度发送与阶段等待独立执行。可查 `<run_dir>/logs/notify.log`；日志追加失败时静默容错。已启用的宿主机 watchdog 每 5 分钟巡检继续运行。
+
+### 工作区引导与环境诊断
+
 - **安全引导、外部工作区边界与零污染**：
   - `WORKSPACE_READY` 默认在 `<target_repo>/.worktrees/factory-<run-id>` 建隔离 worktree，若本机存在 `sync-repo-skills.sh` 自动同步技能，并按序执行目标仓声明的 `workspace_setup`（如 `npm ci --prefer-offline`）；若 `init` 显式传 `--use-existing-worktree <path>`（干净非默认分支）则复用并在合入或中止后保留该外部目录，仅自动清理工厂自建临时 worktree。
   - `command_env_template_files` 仅允许加载非敏感模板（如 `.env.example`），内核严格拦截命中 `forbidden_path_globs` 或路径穿越的凭据文件。

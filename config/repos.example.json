@@ -71,7 +71,7 @@
     },
     "notifications": {
       "desktop_notify": true,
-      "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
+      "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
       "heartbeat_interval_sec": 300
     }
   },

@@ -40,6 +40,55 @@ def terminate_active_command_groups() -> None:
         _kill_process_group(pgid)
 
 
+class CancellableCommand:
+    """A single sender whose guard outlives worker crashes and reaps the CLI group."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._writer: BinaryIO | None = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            if self._writer is not None:
+                self._writer.close()
+
+    def run(
+        self, cmd: list[str], timeout: float | None, *, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        script = Path(__file__).resolve().with_name("command_guard.py")
+        limit = str(timeout) if timeout is not None else "inf"
+        read_fd, write_fd = os.pipe()
+        # Only this worker owns the writer. A crash closes it even without finally.
+        with (
+            os.fdopen(read_fd, "rb") as reader,
+            os.fdopen(write_fd, "wb", buffering=0) as writer,
+            subprocess.Popen(
+                [sys.executable, "-I", "-S", str(script), str(read_fd), "--gated", limit, *cmd],
+                env=env, pass_fds=(read_fd,), start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as guard,
+        ):
+            reader.close()
+            try:
+                # Popen stays outside the lock. A late guard sees EOF instead of permission.
+                with self._lock:
+                    if self._cancelled:
+                        raise InterruptedError("command cancelled before launch")
+                    self._writer = writer
+                    writer.write(b"1")
+                status, output = guard.communicate()
+                if status.strip() == "timeout":
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                rc = int(status) if status.strip() else guard.returncode
+                return subprocess.CompletedProcess(cmd, rc, "", output)
+            finally:
+                with self._lock:
+                    self._writer = None
+                    writer.close()
+
+
 @dataclass(frozen=True)
 class CommandResult:
     """Structured result for a logged subprocess command."""

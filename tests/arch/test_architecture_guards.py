@@ -48,6 +48,7 @@ MODULE_LAYERS: dict[str, str] = {
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
     "factory.review_budget": "L2",
+    "factory.progress": "L2",
     "factory.queue_policy": "L2",
     "factory.queue_scheduler": "L2",
     "factory.csr_bridge": "L2",
@@ -76,6 +77,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.engine_workspace": "L4",
     "factory.engine_dispatch": "L4",
     "factory.engine_cleanup": "L4",
+    "factory.progress_dispatch": "L4",
     "factory.reporting": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
@@ -786,16 +788,10 @@ class TestArchitectureGuards(unittest.TestCase):
         self.assertIsInstance(
             paseo_events, list, "[ARCH-008] defaults.notifications.paseo_events 必须为列表。"
         )
-        for required_event in ("WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"):
-            self.assertIn(
-                required_event,
-                paseo_events,
-                f"[ARCH-008] defaults.notifications.paseo_events 缺少 `{required_event}`。",
-            )
-        self.assertNotIn(
-            "PR_OPENED",
+        self.assertEqual(
             paseo_events,
-            "[ARCH-008] defaults.notifications.paseo_events 默认不得包含 `PR_OPENED`。",
+            ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
+            "[ARCH-008] defaults.notifications.paseo_events 必须匹配默认事件列表。",
         )
         hb_interval = defaults_notifications.get("heartbeat_interval_sec")
         self.assertFalse(

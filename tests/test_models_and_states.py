@@ -773,12 +773,12 @@ class TestModelsAndProtocols(unittest.TestCase):
     def test_paseo_notify_models_and_legacy_state_compat(self) -> None:
         self.assertEqual(
             VALID_PASEO_NOTIFY_EVENTS,
-            frozenset({"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED", "HEARTBEAT"}),
+            frozenset({"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED", "HEARTBEAT", "PROGRESS"}),
         )
         cfg = RepoConfig(name="demo", root="/tmp/demo")
         self.assertEqual(
             cfg.paseo_notify_events,
-            ["WAITING_HUMAN", "ESCALATED", "MERGED", "HEARTBEAT"],
+            ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
         )
         self.assertEqual(cfg.heartbeat_interval_sec, 300)
 

@@ -8,7 +8,7 @@
 
 ## 状态机与编排
 
-- [状态机、预算熔断与合入终检](./state-machine-and-gates.md)：16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+- [状态机、预算熔断与合入终检](./state-machine-and-gates.md)：16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、关键步骤通知与轮次、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 
 ## 集成与适配
 
@@ -24,5 +24,5 @@
 
 - [开发宪章与架构红线](../../AGENTS.md)：L0–L4 分层地图、风险分级验证、标准命令入口与不可编码红线
 - [项目总览与快速开始](../../README.md)：系统定位、安装配置、CLI 调用入口与常用维护命令
-- [多仓默认配置模板](../../config/repos.example.json)：Runner、技能绑定、四路预算、红线与四仓命令配置模板
+- [多仓默认配置模板](../../config/repos.example.json)：Runner、技能绑定、五路预算、红线与四仓命令配置模板
 - [前台交付对接 Skill（factory-deliver）](../../skills/factory-deliver/SKILL.md)：前台需求对齐、设计冻结与后台投递、状态巡检与暂停恢复操作规程
