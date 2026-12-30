@@ -255,7 +255,7 @@ class TestPrepareConflictWorktreeSafety(unittest.TestCase):
             _git(wt, "checkout", "-b", "factory/r8")
             (wt / "README.md").write_text("# Demo\nbranch-line\n", encoding="utf-8")
             (wt / "artifact.log").write_text("tracked-before-ignore\n", encoding="utf-8")
-            _git(wt, "add", "-A")
+            _git(wt, "add", "-f", "--", "README.md", "artifact.log")
             _git(wt, "commit", "-m", "feat(demo): add tracked log and edit readme")
 
             # Upstream main adds *.log to .gitignore and edits README.md
@@ -346,6 +346,100 @@ class TestGitHubEditRechecksSnapshotAfterBackoff(unittest.TestCase):
             [["pr", "list"], ["pr", "edit"], ["pr", "view"], ["pr", "view"]],
         )
         self.assertEqual(sleeps, [0.5])
+
+
+class TestPrepareConflictWorktreeRecovery(unittest.TestCase):
+    """Round-3 T-001 (F-014): Timeout/failure after reset must restore old_head and check restore return code."""
+
+    def test_prepare_conflict_worktree_restores_old_head_on_merge_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            origin, wt = _init_repo_with_origin(tmp)
+            _git(wt, "checkout", "-b", "factory/r3-t1-merge-timeout")
+            (wt / "README.md").write_text("# Demo\nbranch-line\n", encoding="utf-8")
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-m", "feat(demo): branch change")
+            old_head = git_ops.current_head_sha(wt)
+            _push_upstream_readme(tmp, origin, "# Demo\nupstream-line\n")
+
+            real_run = git_ops._run_git_bytes
+
+            def _fake_run(cwd: Path | None, args: list[str], *, check: bool = True, timeout_sec: int = 120):
+                if list(args[:2]) == ["merge", "--squash"]:
+                    raise git_ops.GitError("git merge --squash timed out after 120s")
+                return real_run(cwd, args, check=check, timeout_sec=timeout_sec)
+
+            with (
+                patch("factory.git_ops._run_git_bytes", side_effect=_fake_run),
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
+                git_ops.prepare_conflict_worktree(wt, "main")
+
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertEqual(git_ops.current_head_sha(wt), old_head)
+
+    def test_prepare_conflict_worktree_restores_old_head_on_diff_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            origin, wt = _init_repo_with_origin(tmp)
+            _git(wt, "checkout", "-b", "factory/r3-t1-diff-timeout")
+            (wt / "README.md").write_text("# Demo\nbranch-line\n", encoding="utf-8")
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-m", "feat(demo): branch change")
+            old_head = git_ops.current_head_sha(wt)
+            _push_upstream_readme(tmp, origin, "# Demo\nupstream-line\n")
+
+            real_run = git_ops._run_git_bytes
+
+            def _fake_run(cwd: Path | None, args: list[str], *, check: bool = True, timeout_sec: int = 120):
+                if list(args[:3]) == ["diff", "--name-only", "--diff-filter=U"]:
+                    raise git_ops.GitError("git diff timed out after 120s")
+                return real_run(cwd, args, check=check, timeout_sec=timeout_sec)
+
+            with (
+                patch("factory.git_ops._run_git_bytes", side_effect=_fake_run),
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
+                git_ops.prepare_conflict_worktree(wt, "main")
+
+            self.assertIn("git diff timed out", str(ctx.exception))
+            self.assertEqual(git_ops.current_head_sha(wt), old_head)
+
+    def test_prepare_conflict_worktree_reports_original_error_and_old_head_when_restore_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            origin, wt = _init_repo_with_origin(tmp)
+            _git(wt, "checkout", "-b", "factory/r3-t1-restore-fail")
+            (wt / "README.md").write_text("# Demo\nbranch-line\n", encoding="utf-8")
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-m", "feat(demo): branch change")
+            old_head = git_ops.current_head_sha(wt)
+            _push_upstream_readme(tmp, origin, "# Demo\nupstream-line\n")
+
+            real_run = git_ops._run_git_bytes
+
+            def _fake_run(cwd: Path | None, args: list[str], *, check: bool = True, timeout_sec: int = 120):
+                if list(args[:3]) == ["diff", "--name-only", "--diff-filter=U"]:
+                    raise git_ops.GitError("git diff timed out after 120s")
+                if list(args[:3]) == ["reset", "--hard", old_head]:
+                    if check:
+                        raise git_ops.GitError(f"git reset --hard {old_head} failed (rc=128): index.lock exists")
+                    return subprocess.CompletedProcess(
+                        args=["git", *args], returncode=128, stdout=b"", stderr=b"index.lock exists"
+                    )
+                return real_run(cwd, args, check=check, timeout_sec=timeout_sec)
+
+            with (
+                patch("factory.git_ops._run_git_bytes", side_effect=_fake_run),
+                self.assertRaises(git_ops.GitError) as ctx,
+            ):
+                git_ops.prepare_conflict_worktree(wt, "main")
+
+            msg = str(ctx.exception)
+            self.assertIn("git diff timed out after 120s", msg)
+            self.assertIn(old_head, msg)
+            self.assertIn("index.lock exists", msg)
+
 
 
 if __name__ == "__main__":

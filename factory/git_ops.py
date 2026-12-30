@@ -346,21 +346,27 @@ def prepare_conflict_worktree(worktree: Path, base_branch: str) -> tuple[str, li
     wt, old_head = Path(worktree), current_head_sha(Path(worktree))
     _, target_commit = _fetch_target_base(wt, base_branch)
     _run_git_bytes(wt, ["reset", "--hard", target_commit])
-    proc = _run_git_bytes(wt, ["merge", "--squash", old_head], check=False)
-    unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
-    conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-    if proc.returncode != 0 and not conflicted:
-        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        _run_git_bytes(wt, ["reset", "--hard", old_head], check=False)
-        raise GitError(f"git merge --squash {old_head} failed (rc={proc.returncode}): {detail}")
-    if raw_sq := _run_git_text(wt, ["rev-parse", "--git-path", "SQUASH_MSG"], check=False):
-        with contextlib.suppress(OSError):
-            (Path(raw_sq) if Path(raw_sq).is_absolute() else (wt / raw_sq).resolve()).unlink()
-    if conflicted:
-        _run_git_bytes(wt, ["reset", "-q", "HEAD", "--", *conflicted], check=False)
-        missing = [p for p in conflicted if (wt / p).exists() and not _run_git_text(wt, ["ls-files", "--", p], check=False)]
-        if missing:
-            _run_git_bytes(wt, ["add", "-N", "-f", "--", *missing], check=False)
+    try:
+        proc = _run_git_bytes(wt, ["merge", "--squash", old_head], check=False)
+        unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
+        conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if proc.returncode != 0 and not conflicted:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise GitError(f"git merge --squash {old_head} failed (rc={proc.returncode}): {detail}")
+        if raw_sq := _run_git_text(wt, ["rev-parse", "--git-path", "SQUASH_MSG"], check=False):
+            with contextlib.suppress(OSError):
+                (Path(raw_sq) if Path(raw_sq).is_absolute() else (wt / raw_sq).resolve()).unlink()
+        if conflicted:
+            _run_git_bytes(wt, ["reset", "-q", "HEAD", "--", *conflicted], check=False)
+            missing = [p for p in conflicted if (wt / p).exists() and not _run_git_text(wt, ["ls-files", "--", p], check=False)]
+            if missing:
+                _run_git_bytes(wt, ["add", "-N", "-f", "--", *missing], check=False)
+    except GitError as exc:
+        try:
+            _run_git_bytes(wt, ["reset", "--hard", old_head])
+        except GitError as restore_exc:
+            raise GitError(f"{exc}; failed to restore {old_head}: {restore_exc}") from exc
+        raise
     return target_commit, conflicted
 
 
@@ -409,11 +415,7 @@ def _compute_ratchet_fingerprint(worktree: Path, merge_base: str, ratchet_paths:
     return h.hexdigest()
 
 
-def scan_redlines(
-    worktree: Path, base_branch: str, *,
-    ratchet_paths: list[str], forbidden_globs: list[str],
-    allowed_ratchet_fingerprint: str | None = None,
-) -> list[RedlineViolation]:
+def scan_redlines(worktree: Path, base_branch: str, *, ratchet_paths: list[str], forbidden_globs: list[str], allowed_ratchet_fingerprint: str | None = None) -> list[RedlineViolation]:
     """Scan committed, staged, unstaged, renamed, and untracked files for redline violations."""
     wt, merge_base = Path(worktree).resolve(), _merge_base(Path(worktree).resolve(), base_branch)
     forbidden_hits: set[str] = set()
