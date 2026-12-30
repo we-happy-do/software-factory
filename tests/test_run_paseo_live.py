@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -102,6 +103,95 @@ class TestRunPaseoLiveScript(unittest.TestCase):
             cmd[sep + 1 :],
             ["/usr/bin/python3", "-W", "error", "-m", "unittest", "tests.test_paseo_workspace_integration.LiveTests", "-v"],
         )
+        self.assertEqual(env_pairs.get("FACTORY_PASEO_ACP_FIXTURE_CMD"), "/sandbox/bin/acp-fixture")
+
+    def test_build_bwrap_command_mounts_opt_paseo_root_and_omits_fixture_for_custom_provider(self) -> None:
+        import run_paseo_live
+
+        host_home = Path("/home/example-user")
+        repo_root = host_home / "code" / "software-factory"
+        with tempfile.TemporaryDirectory() as td:
+            sandbox_root = Path(td).resolve()
+            fake_opt = sandbox_root / "opt" / "Paseo" / "resources" / "bin"
+            fake_opt.mkdir(parents=True)
+            fake_paseo = fake_opt / "paseo"
+            fake_paseo.write_text("#!/bin/sh\n", encoding="utf-8")
+            with (
+                patch.object(run_paseo_live, "_resolve_paseo_ro_root", return_value=Path("/opt/Paseo")),
+                patch.object(Path, "exists", return_value=True),
+            ):
+                cmd = run_paseo_live.build_bwrap_command(
+                    repo_root=repo_root,
+                    sandbox_root=sandbox_root,
+                    provider="codex",
+                    bwrap_bin="/usr/bin/bwrap",
+                    python_bin="/usr/bin/python3",
+                    paseo_bin="/usr/bin/paseo",
+                    host_home=host_home,
+                )
+        ro_binds = [(cmd[i + 1], cmd[i + 2]) for i, tok in enumerate(cmd) if tok == "--ro-bind"]
+        env_pairs = {cmd[i + 1]: cmd[i + 2] for i, tok in enumerate(cmd) if tok == "--setenv"}
+        self.assertIn(("/opt/Paseo", "/opt/Paseo"), ro_binds)
+        self.assertNotIn("FACTORY_PASEO_ACP_FIXTURE_CMD", env_pairs)
+
+    def test_acp_fixture_accepts_factory_notify_without_executing_commands(self) -> None:
+        import run_paseo_live
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            layout = run_paseo_live.prepare_sandbox_dir(root)
+            fixture = layout["bin"] / "acp-fixture"
+            marker = root / "should-not-exist"
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(root)}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": "s-1",
+                        "prompt": [
+                            {
+                                "type": "text",
+                                "text": f"[factory-notify] PROGRESS\nRun exactly once in the initial directory: sh /tmp/x && touch {marker}",
+                            }
+                        ],
+                    },
+                },
+            ]
+            proc = subprocess.run(
+                [sys.executable, str(fixture)],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(replies), 3)
+            self.assertNotIn("error", replies[2])
+            self.assertEqual(replies[2]["result"]["stopReason"], "end_turn")
+            self.assertFalse(marker.exists())
+
+    def test_select_sandbox_python_skips_venv_in_home_and_verifies_version(self) -> None:
+        import run_paseo_live
+
+        host_home = Path("/home/example-user")
+        venv_py = str(host_home / ".venv" / "bin" / "python3")
+        with (
+            patch.object(Path, "is_file", side_effect=lambda self=None: True),
+            patch.object(
+                run_paseo_live.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["/usr/bin/python3"], 0, "", ""),
+            ) as mock_run,
+        ):
+            chosen = run_paseo_live.select_sandbox_python(
+                candidates=(venv_py, "/usr/bin/python3"),
+                host_home=host_home,
+            )
+        self.assertEqual(chosen, "/usr/bin/python3")
+        mock_run.assert_called_once()
 
     def test_validate_isolation_args_rejects_host_home_mount_or_missing_guards(self) -> None:
         import run_paseo_live
@@ -139,6 +229,8 @@ class TestRunPaseoLiveScript(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 42)
 
         with (
+            patch.object(run_paseo_live.Path, "home", return_value=Path("/nonexistent-example-home")),
+            patch.object(run_paseo_live, "select_sandbox_python", return_value="/usr/bin/python3"),
             patch.object(run_paseo_live.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch.object(run_paseo_live.subprocess, "run", side_effect=fake_run),
         ):

@@ -311,7 +311,9 @@ class TestLightweightUIE2E(unittest.TestCase):
             sys.executable,
             "-c",
             (
-                "from pathlib import Path; "
+                "import os; from pathlib import Path; "
+                "ui_out = Path(os.environ['FACTORY_UI_OUTPUT_DIR']); "
+                "assert list(ui_out.rglob('*.png')) == [], f'stale pngs remained: {list(ui_out.rglob(\"*.png\"))}'; "
                 f"Path({str(out_dir / 'shot-0.png')!r}).write_bytes({fresh_png!r})"
             ),
         ]
@@ -345,3 +347,54 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertEqual(out["images"], [f"{cp['ui_dir']}/shot-0.png"])
         self.assertFalse((ui_dir / "stale-old.png").exists())
         self.assertEqual((ui_dir / "shot-0.png").read_bytes(), fresh_png)
+
+    def test_check_ui_rejects_tampered_or_symlinked_ui_dir_without_deleting_outside_pngs(self) -> None:
+        from factory.engine_ui import _clear_ui_dir_pngs
+
+        origin_bare, target_repo, store, cfg = self._setup_env(with_command=True, embed=False)
+        outside = store.run_dir.parent / "outside-keep"
+        outside.mkdir(parents=True, exist_ok=True)
+        keep_png = outside / "keep.png"
+        keep_png.write_bytes(ui_fixtures.png(7))
+
+        intake = store.load_intake()
+        state = store.load_state()
+        state.state = State.VERIFYING
+        state.worktree_path = str(target_repo)
+        ctx = StageContext(
+            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
+            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
+            sync_skills_script=None, dispatch_agent=lambda *_, **__: None, save_state=store.save_state,
+        )
+        begin_cycle(ctx, state, "feat(demo): ui path guard", required=True)
+        expected_rel = state.ui_checkpoint["ui_dir"]
+
+        # Case 1: tampered ui_dir pointing outside run_dir
+        state.ui_checkpoint["ui_dir"] = "../outside-keep"
+        out1 = check_ui(ctx, state)
+        self.assertIsInstance(out1, RunState)
+        self.assertEqual(out1.state, State.ESCALATED)
+        self.assertEqual(out1.escalation.code, "INVALID_STAGE_OUTPUT")
+        self.assertTrue(keep_png.is_file())
+
+        # Case 2: symlinked ui ancestor pointing outside run_dir
+        state.state = State.VERIFYING
+        state.escalation = None
+        state.ui_checkpoint["ui_dir"] = expected_rel
+        ui_root = store.run_dir / "ui"
+        ui_root.symlink_to(outside, target_is_directory=True)
+        out2 = check_ui(ctx, state)
+        self.assertIsInstance(out2, RunState)
+        self.assertEqual(out2.state, State.ESCALATED)
+        self.assertEqual(out2.escalation.code, "INVALID_STAGE_OUTPUT")
+        self.assertTrue(keep_png.is_file())
+        ui_root.unlink()
+
+        # Case 3: nested symlinked subdirectory inside real ui_dir must not be traversed on cleanup
+        real_ui_dir = store.run_dir / expected_rel
+        real_ui_dir.mkdir(parents=True, exist_ok=True)
+        (real_ui_dir / "stale.png").write_bytes(ui_fixtures.png(1))
+        (real_ui_dir / "nested-link").symlink_to(outside, target_is_directory=True)
+        _clear_ui_dir_pngs(real_ui_dir, store.run_dir)
+        self.assertFalse((real_ui_dir / "stale.png").exists())
+        self.assertTrue(keep_png.is_file())

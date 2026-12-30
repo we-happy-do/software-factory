@@ -470,10 +470,12 @@ class TestConflictAndAutoHeal(unittest.TestCase):
             state_m = _merging_state(wt, "r7b", 77, head, tree)
             with (
                 patch("factory.engine_merge._run_gates_and_redlines", return_value=(True, "", [], None)),
-                patch("factory.git_ops.prepare_conflict_worktree", side_effect=git_ops.GitError("squash exploded")),
+                patch("factory.git_ops.prepare_conflict_worktree", side_effect=git_ops.GitError("squash exploded")) as prep_m,
             ):
                 esc_m = _execute_merging_under_lock(_make_ctx(store, cfg, state_m, scm=_StubSCM(pr)), wt, "main", state_m)
+            prep_m.assert_called_once()
             self.assertEqual((esc_m.state, esc_m.escalation.code), (State.ESCALATED, "MERGE_REBASE_FAILED"))
+            self.assertIn("squash exploded", esc_m.escalation.reason)
 
 
 class TestMergingCiAndLastRoundThinking(unittest.TestCase):

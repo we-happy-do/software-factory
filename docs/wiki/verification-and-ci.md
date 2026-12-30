@@ -69,7 +69,7 @@ Python 3.12 和 3.10 各自并行运行五个分片。两者都由 `scripts/ci_s
 
 运行 `python3 -W error -m unittest tests.test_worktree_ownership -v` 检查 Git 工作树归属。该离线套件使用真实临时 Git 仓库与模拟 provider，覆盖管理目录名复用、重试查询 Agent 清单时换树、`resume --reverify` 入口和旧版非 Paseo 恢复。它不启动真实 Paseo daemon，实机验收另按下列步骤执行。
 
-默认离线运行 `python3 -W error -m unittest tests.test_paseo_workspace_integration -v`，实机用例跳过。不得将跳过、模拟、帮助输出或离线门禁计为实机通过。需要单层 `bwrap` 隔离一键执行实机套件时，可直接运行 `python3 scripts/run_paseo_live.py`（只读挂载当前工作树、不挂宿主 `$HOME` 与生产配置、独立网络回环并自动清理临时目录）。升级前在一次性 Linux 系统中准备 Paseo CLI 与 daemon 0.23.0、Git 和专用测试 provider。仅使用可信测试 PATH，provider 须能在空 HOME 下无交互执行 shell 命令并写入临时 run 的结果目录。不得挂载生产目录或复制用户凭据。以下环境声明须与真实隔离条件一致：
+默认离线运行 `python3 -W error -m unittest tests.test_paseo_workspace_integration -v`，实机用例跳过。不得将跳过、模拟、帮助输出或离线门禁计为实机通过。需要单层 `bwrap` 隔离一键执行实机套件时，可直接运行 `python3 scripts/run_paseo_live.py`（将整棵当前工作树只读挂载至 `/workspace`——测试进程可读工作树内文件，请使用不含生产配置的独立干净检出——不挂宿主 `$HOME`、独立网络回环并自动清理临时目录）。升级前在一次性 Linux 系统中准备 Paseo CLI 与 daemon 0.23.0、Git 和专用测试 provider。仅使用可信测试 PATH，provider 须能在空 HOME 下无交互执行 shell 命令并写入临时 run 的结果目录。不得挂载生产目录或复制用户凭据。以下环境声明须与真实隔离条件一致：
 
 ```bash
 export FACTORY_PASEO_SANDBOX=disposable

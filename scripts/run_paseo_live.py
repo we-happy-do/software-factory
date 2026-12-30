@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shlex
 import shutil
 import stat
@@ -17,21 +16,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROVIDER = "acp-fixture"
 DEFAULT_TEST_TARGET = "tests.test_paseo_workspace_integration.LiveTests"
 _SYSTEM_RO_PATHS: tuple[str, ...] = (
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/etc/alternatives",
-    "/etc/ld.so.cache",
-    "/etc/ld.so.conf",
-    "/etc/ld.so.conf.d",
-    "/etc/ssl",
-    "/etc/ca-certificates",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/nsswitch.conf",
-    "/etc/hosts",
+    "/usr", "/bin", "/sbin", "/lib", "/lib64",
+    "/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+    "/etc/ssl", "/etc/ca-certificates", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/hosts",
 )
 
 _ACP_FIXTURE_SCRIPT = '''#!/usr/bin/env python3
@@ -57,6 +44,8 @@ def _reply(msg_id, result=None, error=None):
 
 
 def _handle_prompt(text: str, cwd: str) -> str:
+    if text.lstrip().startswith("[factory-notify]"):
+        return "ACK"
     if "Reply OK only" in text:
         return "OK"
     m_sh = _SH_RE.search(text)
@@ -122,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def prepare_sandbox_dir(sandbox_root: Path, *, provider: str = DEFAULT_PROVIDER) -> dict[str, Path]:
+    del provider
     layout = {
         "home": sandbox_root / "home",
         "paseo_home": sandbox_root / "paseo_home",
@@ -133,15 +123,45 @@ def prepare_sandbox_dir(sandbox_root: Path, *, provider: str = DEFAULT_PROVIDER)
     fixture = layout["bin"] / "acp-fixture"
     fixture.write_text(_ACP_FIXTURE_SCRIPT, encoding="utf-8")
     fixture.chmod(fixture.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    acp_cfg = {
-        "provider": provider,
-        "command": ["/sandbox/bin/acp-fixture"],
-        "restricted": True,
-    }
-    (layout["paseo_home"] / "acp-fixture.json").write_text(
-        json.dumps(acp_cfg, indent=2) + "\n", encoding="utf-8"
-    )
     return layout
+
+
+def _resolve_paseo_ro_root(paseo_bin: str | None, *, host_home: Path) -> Path | None:
+    if not paseo_bin:
+        return None
+    resolved = Path(paseo_bin).resolve()
+    home_resolved = host_home.resolve()
+    if resolved == home_resolved or resolved.is_relative_to(home_resolved):
+        return None
+    for prefix in ("/usr", "/bin", "/sbin"):
+        if resolved.is_relative_to(Path(prefix)):
+            return None
+    if resolved.is_relative_to(Path("/opt")) and len(resolved.parts) >= 3:
+        return Path("/opt") / resolved.parts[2]
+    return None
+
+
+def select_sandbox_python(
+    *,
+    candidates: tuple[str, ...] = ("/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"),
+    host_home: Path | None = None,
+) -> str:
+    home_resolved = (host_home or Path.home()).resolve()
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved == home_resolved or resolved.is_relative_to(home_resolved):
+            continue
+        probe = subprocess.run(
+            [candidate, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"],
+            capture_output=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return candidate
+    raise RuntimeError("No sandbox-visible system python3 (>= 3.10) found")
 
 
 def build_bwrap_command(
@@ -152,6 +172,7 @@ def build_bwrap_command(
     test_target: str = DEFAULT_TEST_TARGET,
     bwrap_bin: str = "bwrap",
     python_bin: str = "/usr/bin/python3",
+    paseo_bin: str | None = None,
     host_home: Path | None = None,
 ) -> list[str]:
     repo_resolved = repo_root.resolve()
@@ -162,20 +183,16 @@ def build_bwrap_command(
     for sys_path in _SYSTEM_RO_PATHS:
         if Path(sys_path).exists():
             cmd.extend(["--ro-bind", sys_path, sys_path])
+    paseo_root = _resolve_paseo_ro_root(paseo_bin, host_home=home_resolved)
+    if paseo_root is not None and paseo_root.exists():
+        cmd.extend(["--ro-bind", str(paseo_root), str(paseo_root)])
     cmd.extend([
-        "--proc", "/proc",
-        "--dev", "/dev",
-        "--tmpfs", Path("/", "tmp").as_posix(),
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", Path("/", "tmp").as_posix(),
         "--ro-bind", str(repo_resolved), "/workspace",
         "--bind", str(sandbox_resolved), "/sandbox",
         "--chdir", "/workspace",
-        "--unshare-net",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
+        "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+        "--die-with-parent", "--new-session", "--clearenv",
     ])
     env_vars = {
         "PATH": "/sandbox/bin:/usr/local/bin:/usr/bin:/bin",
@@ -191,6 +208,8 @@ def build_bwrap_command(
         "LC_ALL": "C",
         "LANG": "C",
     }
+    if provider == DEFAULT_PROVIDER:
+        env_vars["FACTORY_PASEO_ACP_FIXTURE_CMD"] = "/sandbox/bin/acp-fixture"
     for key, value in env_vars.items():
         cmd.extend(["--setenv", key, value])
     cmd.extend(["--", python_bin, "-W", "error", "-m", "unittest", test_target, "-v"])
@@ -240,10 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     if not bwrap_bin:
         print("ERROR: bubblewrap (bwrap) not found in PATH", file=sys.stderr)
         return 2
-    python_bin = shutil.which("python3") or sys.executable
+    python_bin = select_sandbox_python()
+    paseo_bin = shutil.which("paseo")
 
-    if args.keep_temp:
-        sandbox_root = Path(tempfile.mkdtemp(prefix="sf-paseo-live-")).resolve()
+    def _run_in(sandbox_root: Path) -> int:
         prepare_sandbox_dir(sandbox_root, provider=args.provider)
         cmd = build_bwrap_command(
             repo_root=REPO_ROOT,
@@ -252,30 +271,21 @@ def main(argv: list[str] | None = None) -> int:
             test_target=args.test,
             bwrap_bin=bwrap_bin,
             python_bin=python_bin,
-        )
-        if args.dry_run:
-            print(shlex.join(cmd))
-            print(f"# kept sandbox: {sandbox_root}")
-            return 0
-        rc = subprocess.run(cmd, check=False).returncode
-        print(f"# kept sandbox: {sandbox_root}", file=sys.stderr)
-        return rc
-
-    with tempfile.TemporaryDirectory(prefix="sf-paseo-live-") as td:
-        sandbox_root = Path(td).resolve()
-        prepare_sandbox_dir(sandbox_root, provider=args.provider)
-        cmd = build_bwrap_command(
-            repo_root=REPO_ROOT,
-            sandbox_root=sandbox_root,
-            provider=args.provider,
-            test_target=args.test,
-            bwrap_bin=bwrap_bin,
-            python_bin=python_bin,
+            paseo_bin=paseo_bin,
         )
         if args.dry_run:
             print(shlex.join(cmd))
             return 0
         return subprocess.run(cmd, check=False).returncode
+
+    if args.keep_temp:
+        sandbox_root = Path(tempfile.mkdtemp(prefix="sf-paseo-live-")).resolve()
+        rc = _run_in(sandbox_root)
+        print(f"# kept sandbox: {sandbox_root}", file=sys.stdout if args.dry_run else sys.stderr)
+        return rc
+
+    with tempfile.TemporaryDirectory(prefix="sf-paseo-live-") as td:
+        return _run_in(Path(td).resolve())
 
 
 if __name__ == "__main__":
