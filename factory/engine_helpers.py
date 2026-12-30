@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from factory import git_ops, machine, ui_store
+from factory import review_budget as rb
 from factory.cmd_runner import (
     CommandResult,
     clean_subprocess_env,
@@ -298,6 +299,9 @@ def commit_and_verify(
     rebase_before_verify: bool = False,
     rebase_log_name: str | None = None,
 ) -> tuple[bool, str, str, list[str], str | None]:
+    markers = git_ops.check_conflict_markers(wt)
+    if markers:
+        return False, "", f"Unresolved conflict markers remain in: {', '.join(markers)}", [], None
     redline_err = scan_redlines_err(wt, base, ctx.repo_cfg, state)
     if redline_err:
         return False, "", redline_err, [], "REDLINE_VIOLATION"
@@ -339,6 +343,10 @@ def commit_and_verify(
                     return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
                 if not rebased_ok:
                     record_conflict_escalation(state, key=f"pre_verify:{head_before}:{base}")
+                    if state.budgets.dev_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "dev_fix_rounds", "max_dev_fix_rounds"):
+                        target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+                        files_desc = ", ".join(conflicted) if conflicted else "conflicted files"
+                        detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
                     log_p = ctx.store.write_log(rlog, detail)
                     return False, commit_msg, detail, [str(log_p)], None
                 head_after = git_ops.current_head_sha(wt)
@@ -353,6 +361,19 @@ def commit_and_verify(
                     log_p = ctx.store.write_log(rlog, msg)
                     return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
         elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE:
+            try:
+                included, target_ref = git_ops.is_base_ancestor(wt, base)
+            except git_ops.GitError as exc:
+                log_p = ctx.store.write_log(rlog, str(exc))
+                return False, commit_msg, str(exc), [str(log_p)], "MERGE_REBASE_FAILED"
+            if not included:
+                msg = f"HEAD does not include target base {target_ref}; rebase onto {base} before reverifying"
+                log_p = ctx.store.write_log(rlog, msg)
+                return False, commit_msg, msg, [str(log_p)], "MERGE_REBASE_FAILED"
+            if not git_ops.changed_files_from_base(wt, base):
+                msg = f"Rebase onto {base!r} left no net changes relative to base branch"
+                log_p = ctx.store.write_log(rlog, msg)
+                return False, commit_msg, msg, [str(log_p)], "PRE_VERIFY_REBASE_NO_CHANGES"
             record_baseline_reverify(state, head_sha=git_ops.current_head_sha(wt))
         ok, err, log_p = run_cmd(ctx, wt, "verify", log_name, state=state, guard_fds=fds)
         return ok, commit_msg, err, ([log_p] if log_p else []), None

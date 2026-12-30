@@ -457,7 +457,8 @@ def apply_resume(
         elif extra_rounds > 0:
             granted_key, granted_rounds = rb.infer_budget_key(state, esc, target=target), extra_rounds
 
-    nxt = _transition(state, target, "resume", keep_pending_compensation=(target == State.REVERIFYING), extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
+    keep_comp = target == State.REVERIFYING or (target == State.LOCAL_FIXING and state.reverify_origin == ReverifyOrigin.MERGING_REBASE)
+    nxt = _transition(state, target, "resume", keep_pending_compensation=keep_comp, extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
     nxt.escalation = None
     if reverify and nxt.ui_checkpoint:
         nxt.ui_checkpoint["closed"] = True
@@ -479,7 +480,7 @@ def apply_resume(
             nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
     elif target == State.VERIFYING:
         nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.AUDIT_AND_WIKI)
-    if not (target == State.REVERIFYING and nxt.reverify_origin == ReverifyOrigin.MERGING_REBASE):
+    if not (target in {State.REVERIFYING, State.LOCAL_FIXING} and nxt.reverify_origin == ReverifyOrigin.MERGING_REBASE):
         rb.clear_pending_conflict_compensation(nxt)
     if granted_key is not None and granted_rounds > 0:
         setattr(nxt.extra_budgets, granted_key, getattr(nxt.extra_budgets, granted_key) + granted_rounds)

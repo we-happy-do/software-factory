@@ -196,10 +196,15 @@ class TestConflictAndPostRebaseAutoHeal(unittest.TestCase):
                     "factory.engine_helpers.git_ops.rebase_onto_base",
                     return_value=(False, "Rebase conflict on app.py: CONFLICT (content)"),
                 ),
+                patch(
+                    "factory.engine_helpers.git_ops.prepare_conflict_worktree",
+                    return_value=("b" * 40, ["app.py"]),
+                ) as mock_prep,
             ):
                 ok, _msg, err, logs, esc_code = commit_and_verify(
                     ctx, root, "main", state, "verify-r1.log", rebase_before_verify=True
                 )
+            mock_prep.assert_called_once_with(root, "main")
             self.assertFalse(ok)
             self.assertIsNone(esc_code)
             self.assertIn("app.py", err)

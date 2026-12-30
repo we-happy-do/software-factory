@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
+from factory import review_budget as rb
 from factory.engine_cleanup import finish_cleanup
 from factory.engine_concurrency import (
     hold_merge_lock,
@@ -28,7 +29,7 @@ from factory.states import State
 
 
 def _validate_pr_merge_snapshot(
-    pr: Any, *, local_head: str, expected_base: str, state: RunState
+    pr: Any, *, local_head: str, expected_base: str, state: RunState, check_conflict: bool = True
 ) -> RunState | None:
     if pr.head_sha != local_head:
         return machine.escalate(state, "MERGE_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
@@ -41,17 +42,18 @@ def _validate_pr_merge_snapshot(
             state, "MERGE_GATE_BASE_MISMATCH",
             f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [],
         )
-    mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
-    if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-        record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
-        return machine.escalate(
-            state,
-            "MERGE_CONFLICT",
-            f"PR #{pr.number} has merge conflicts",
-            [],
-            conflict_source="merging_pr_conflict",
-            conflict_head_sha=local_head,
-        )
+    if check_conflict:
+        mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
+        if mergeable == "CONFLICTING" or merge_st == "DIRTY":
+            record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
+            return machine.escalate(
+                state,
+                "MERGE_CONFLICT",
+                f"PR #{pr.number} has merge conflicts",
+                [],
+                conflict_source="merging_pr_conflict",
+                conflict_head_sha=local_head,
+            )
     return None
 
 
@@ -90,9 +92,9 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
     if not ok:
         return machine.escalate(state, esc_code or "MERGE_GATE_CHECKS_FAILED", err, logs)
 
-    # Gate 6: OPEN, non-draft, matching base_branch, non-conflicting, fresh base ancestry, CI SUCCESS
+    # Gate 6: OPEN, non-draft, matching base_branch, fresh base ancestry, non-conflicting, CI SUCCESS
     expected_base = base.strip().removeprefix("origin/")
-    if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
+    if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=False)) is not None:
         return err_st
     merge_st = pr.merge_state_status.strip().upper()
 
@@ -108,7 +110,7 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
                 pr = ctx.scm.get_pr_status(wt, state.pr_number)
             except SCMError as exc:
                 return machine.escalate(state, exc.code, str(exc), [])
-            if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state)) is not None:
+            if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=False)) is not None:
                 return err_st
             merge_st = pr.merge_state_status.strip().upper()
             try:
@@ -137,6 +139,10 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
             return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
         if not rebased_ok:
             record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
+            if state.budgets.local_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "local_fix_rounds", "max_local_fix_rounds"):
+                target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+                files_desc = ", ".join(conflicted) if conflicted else "conflicted files"
+                detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
             log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
             return machine.on_merge_behind_rebased(
                 state, repo_cfg=ctx.repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),
@@ -151,6 +157,9 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         if nxt.state == State.REVERIFYING:
             nxt.concurrency_metrics.awaiting_baseline_rereview = True
         return nxt
+
+    if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=True)) is not None:
+        return err_st
 
     try:
         ci = ctx.scm.get_ci_status(wt, state.pr_number, local_head)

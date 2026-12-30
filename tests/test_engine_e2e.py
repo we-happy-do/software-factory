@@ -3316,8 +3316,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 _git(upstream, "commit", "-m", "docs: conflicting main change")
                 _git(upstream, "push", "origin", "main")
 
+            local_fix_calls = 0
+
             def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
-                nonlocal review_calls, fail_review_once_after_comp
+                nonlocal review_calls, fail_review_once_after_comp, local_fix_calls
                 del agent_id
                 wt = Path(spec.cwd)
                 stage = spec.labels["factory_stage"]
@@ -3325,6 +3327,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     return {"status": "completed", "commit_message": "feat(demo): rebase retry test"}
                 if stage == "implementing":
                     (wt / "README.md").write_text("# Demo Repo\nfeature-branch-line\n", encoding="utf-8")
+                    return {"status": "completed", "modified_working_tree": True}
+                if stage == "local_fixing":
+                    local_fix_calls += 1
+                    (wt / "local_fix_attempt.txt").write_text(f"attempt-{local_fix_calls}\n", encoding="utf-8")
                     return {"status": "completed", "modified_working_tree": True}
                 if stage == "verifying_audit":
                     return {"status": "passed", "commit_message": "feat(demo): rebase retry test"}
@@ -3390,7 +3396,6 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             # 3) Resume with --reverify and park in QUEUED -> 0 granted, pending preserved
             resumed = apply_resume(paused, repo_cfg, reverify=True)
-            resumed.extra_budgets.local_fix_rounds = 0
             parked = park_resumed_in_queue(
                 paused, resumed, queued_at="2026-12-29T13:01:30Z", block_reason="REPO_BUSY"
             )
@@ -3401,10 +3406,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(parked.conflict_review_compensations, 0)
             self.assertEqual(parked.pending_conflict_review_compensation, paused.pending_conflict_review_compensation)
 
-            # 4) Activate from QUEUED -> REVERIFYING, inject verify failure -> BUDGET_EXHAUSTED (local_fix_rounds=0)
+            # 4) Activate from QUEUED -> REVERIFYING, inject verify failure -> runs 1 real LOCAL_FIXING -> REVERIFYING fails again -> BUDGET_EXHAUSTED
             (wt / ".fail-verify").write_text("inject verify failure\n", encoding="utf-8")
             paused_verify = engine.run_until_pause()
-            self.assertEqual(len(runner.sent_messages), before + 2)
+            self.assertEqual(local_fix_calls, 1)
             self.assertIn("| 变基后复验 | 🔄", runner.sent_messages[before][1])
             self.assertIn("| 审查返工 | 0 / 3 |", runner.sent_messages[before][1])
             self.assertEqual(paused_verify.state, State.ESCALATED)

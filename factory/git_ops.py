@@ -87,17 +87,12 @@ def _normalize_rel_path(path: str) -> str:
 
 def _is_safe_env_template(basename: str) -> bool:
     low = basename.lower()
-    return (low.startswith(".env.") and low.endswith(_SAFE_ENV_SUFFIXES)) or any(
-        low.endswith(f".env{sfx}") for sfx in _SAFE_ENV_SUFFIXES
-    )
+    return (low.startswith(".env.") and low.endswith(_SAFE_ENV_SUFFIXES)) or any(low.endswith(f".env{sfx}") for sfx in _SAFE_ENV_SUFFIXES)
 
 
 def _is_secret_path(rel_path: str) -> bool:
     parts = [p for p in _normalize_rel_path(rel_path).split("/") if p]
-    return any(
-        _SECRET_SEG_RE.match(seg) and not (idx == len(parts) - 1 and _is_safe_env_template(seg))
-        for idx, seg in enumerate(parts)
-    )
+    return any(_SECRET_SEG_RE.match(seg) and not (idx == len(parts) - 1 and _is_safe_env_template(seg)) for idx, seg in enumerate(parts))
 
 
 def _fnmatch_ci(value: str, pattern: str) -> bool:
@@ -154,9 +149,7 @@ def _list_untracked_files(worktree: Path) -> list[str]:
     return sorted(f for f in files if f)
 
 
-def _run_setup_command(
-    cmd: list[str], worktree: Path, log_dir: Path | None, name: str, *, guard_fds: tuple[int, ...] = (),
-) -> None:
+def _run_setup_command(cmd: list[str], worktree: Path, log_dir: Path | None, name: str, *, guard_fds: tuple[int, ...] = ()) -> None:
     logs = contextlib.nullcontext(log_dir) if log_dir is not None else tempfile.TemporaryDirectory(prefix="factory-setup-log-")
     with logs as directory:
         res = run_logged_command(cmd, worktree, Path(directory) / name, guard_fds=guard_fds)
@@ -165,23 +158,16 @@ def _run_setup_command(
 
 
 def prepare_worktree(
-    repo_root: Path, run_id: str, slug: str, base_branch: str,
-    *,
-    existing_worktree: Path | None = None,
-    sync_skills_script: Path | None = None,
-    workspace_setup: Sequence[Sequence[str]] = (),
-    log_dir: Path | None = None,
-    on_worktree: Callable[[WorkspaceResult], None] | None = None,
+    repo_root: Path, run_id: str, slug: str, base_branch: str, *, existing_worktree: Path | None = None,
+    sync_skills_script: Path | None = None, workspace_setup: Sequence[Sequence[str]] = (),
+    log_dir: Path | None = None, on_worktree: Callable[[WorkspaceResult], None] | None = None,
     setup_guard: Callable[[Path], contextlib.AbstractContextManager[tuple[int, ...]]] | None = None,
 ) -> WorkspaceResult:
     """Create or attach to a target repository worktree and run setup hooks."""
-    resolved_root = Path(repo_root).expanduser().resolve()
-    clean_slug = slug.strip().strip("/")
+    resolved_root, clean_slug = Path(repo_root).expanduser().resolve(), slug.strip().strip("/")
     if not clean_slug:
         raise GitError("slug must be non-empty")
-    branch_name = clean_slug if clean_slug.startswith("factory/") else f"factory/{clean_slug}"
-
-    owner = None
+    branch_name, owner = (clean_slug if clean_slug.startswith("factory/") else f"factory/{clean_slug}"), None
     if existing_worktree is not None:
         wt = Path(existing_worktree).expanduser().resolve()
         branch, created_by_factory = repo_identity.external_branch(wt, base_branch), False
@@ -198,12 +184,10 @@ def prepare_worktree(
                 _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch, str(wt), start_ref])
                 owner.record_creation()
             owner.verify(wt)
-
     workspace = WorkspaceResult(worktree_path=wt, branch=branch, created_by_factory=created_by_factory)
     if on_worktree is not None:
         on_worktree(workspace)
     ensure_factory_excluded(wt)
-
     if sync_skills_script is not None:
         script = Path(sync_skills_script).expanduser().resolve()
         if not script.is_file():
@@ -212,21 +196,18 @@ def prepare_worktree(
         if owner:
             owner.verify(wt)
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
-
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
         with setup_guard(wt) if setup_guard and raw_cmd else contextlib.nullcontext(()) as fds:
             if owner:
                 owner.verify(wt)
             _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
-
     if owner:
         owner.verify(wt)
     return workspace
 
 
 def cleanup_worktree(
-    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected: tuple[str, str] | None = None,
-    owner: WorktreeOwner | None = None,
+    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected: tuple[str, str] | None = None, owner: WorktreeOwner | None = None,
 ) -> None:
     """Retain bound checkouts intact because writers need not take our admin lock."""
     if not created_by_factory:
@@ -249,9 +230,7 @@ def cleanup_worktree(
             _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
 
 
-def delete_merged_branch(
-    repo_root: Path, branch: str, *, expected_head: str | None = None, preserve_remote: bool = False
-) -> None:
+def delete_merged_branch(repo_root: Path, branch: str, *, expected_head: str | None = None, preserve_remote: bool = False) -> None:
     """Only remove matching merged refs. A bound run cannot prove remote ref continuity."""
     root, ref = Path(repo_root).expanduser().resolve(), f"refs/heads/{branch.strip()}"
     if not branch.strip():
@@ -297,10 +276,8 @@ def working_tree_fingerprint(worktree: Path) -> str:
     _hash_chunk(h, b"HEAD_TREE", current_head_tree(wt).encode("ascii"))
     _hash_chunk(h, b"STAGED", _run_git_bytes(wt, ["diff", "--cached", "--binary", "--no-ext-diff"]).stdout)
     _hash_chunk(h, b"UNSTAGED", _run_git_bytes(wt, ["diff", "--binary", "--no-ext-diff"]).stdout)
-
     for rel in _list_untracked_files(wt):
-        full = wt / rel
-        rel_bytes = rel.encode("utf-8", errors="surrogateescape")
+        full, rel_bytes = wt / rel, rel.encode("utf-8", errors="surrogateescape")
         if full.is_symlink():
             _hash_chunk(h, b"UNTRACKED_LINK", rel_bytes + b"\0" + os.readlink(full).encode("utf-8", errors="surrogateescape"))
         elif full.is_file():
@@ -334,18 +311,22 @@ def push_branch(worktree: Path, branch: str, *, force_with_lease: bool = False) 
     _run_git_bytes(Path(worktree), args)
 
 
-def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
-    """Fetch `origin/<base_branch>` if available and rebase onto it; auto-abort on conflict."""
-    wt, norm_base = Path(worktree), base_branch.strip().removeprefix("origin/")
+def _fetch_target_base(wt: Path, base_branch: str) -> tuple[str, str]:
+    norm_base = base_branch.strip().removeprefix("origin/")
     if _run_git_bytes(wt, ["remote", "get-url", "origin"], check=False).returncode == 0:
         full_remote_ref = f"refs/remotes/origin/{norm_base}"
         with repo_git_admin_lock(wt):
             _run_git_bytes(wt, ["fetch", "origin", f"+refs/heads/{norm_base}:{full_remote_ref}"])
             target_commit = _run_git_text(wt, ["rev-parse", f"{full_remote_ref}^{{commit}}"])
-        target_ref = f"origin/{norm_base}"
-    else:
-        target_ref = _resolve_base_ref(wt, norm_base)
-        target_commit = _run_git_text(wt, ["rev-parse", f"{target_ref}^{{commit}}"])
+        return f"origin/{norm_base}", target_commit
+    target_ref = _resolve_base_ref(wt, norm_base)
+    return target_ref, _run_git_text(wt, ["rev-parse", f"{target_ref}^{{commit}}"])
+
+
+def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
+    """Fetch `origin/<base_branch>` if available and rebase onto it; auto-abort on conflict."""
+    wt = Path(worktree)
+    target_ref, target_commit = _fetch_target_base(wt, base_branch)
     anc = _run_git_bytes(wt, ["merge-base", "--is-ancestor", target_commit, "HEAD"], check=False)
     if anc.returncode == 0:
         return True, f"Already up to date with {target_ref}"
@@ -353,13 +334,10 @@ def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
         detail = (anc.stderr or anc.stdout).decode("utf-8", errors="replace").strip()
         raise GitError(f"git merge-base --is-ancestor {target_ref} HEAD failed (rc={anc.returncode}): {detail}")
     if _run_git_text(wt, ["rev-list", "--merges", f"{target_commit}..HEAD"]):
-        raise GitError(
-            f"Cannot safely rebase onto {target_ref}: branch contains merge commits; resolve manually and resume"
-        )
+        raise GitError(f"Cannot safely rebase onto {target_ref}: branch contains merge commits; resolve manually and resume")
     proc = _run_git_bytes(wt, ["rebase", target_commit], check=False)
     if proc.returncode == 0:
-        out = (proc.stdout or proc.stderr).decode("utf-8", errors="replace").strip()
-        return True, out or f"Rebased cleanly onto {target_ref}"
+        return True, (proc.stdout or proc.stderr).decode("utf-8", errors="replace").strip() or f"Rebased cleanly onto {target_ref}"
     unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
     conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
     detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
@@ -367,6 +345,41 @@ def rebase_onto_base(worktree: Path, base_branch: str) -> tuple[bool, str]:
     if conflicted:
         return False, f"Rebase conflict on {', '.join(conflicted)}: {detail}"
     raise GitError(f"Rebase failed against {target_ref}: {detail}")
+
+
+def prepare_conflict_worktree(worktree: Path, base_branch: str) -> tuple[str, list[str]]:
+    """Move branch HEAD to latest base commit and apply net branch diff with conflict markers."""
+    wt = Path(worktree)
+    old_head = current_head_sha(wt)
+    _, target_commit = _fetch_target_base(wt, base_branch)
+    _run_git_bytes(wt, ["reset", "--hard", target_commit])
+    _run_git_bytes(wt, ["merge", "--squash", old_head], check=False)
+    unmerged = _run_git_bytes(wt, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout
+    conflicted = [ln.strip() for ln in unmerged.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    raw_sq = _run_git_text(wt, ["rev-parse", "--git-path", "SQUASH_MSG"], check=False)
+    if raw_sq:
+        sq = Path(raw_sq) if Path(raw_sq).is_absolute() else (wt / raw_sq).resolve()
+        with contextlib.suppress(OSError):
+            sq.unlink()
+    _run_git_bytes(wt, ["reset", "--mixed", "HEAD"])
+    return target_commit, conflicted
+
+
+def is_base_ancestor(worktree: Path, base_branch: str) -> tuple[bool, str]:
+    """Check without mutating history whether local base ref is an ancestor of HEAD."""
+    wt = Path(worktree)
+    target_ref = _resolve_base_ref(wt, base_branch.strip().removeprefix("origin/"))
+    return _run_git_bytes(wt, ["merge-base", "--is-ancestor", f"{target_ref}^{{commit}}", "HEAD"], check=False).returncode == 0, target_ref
+
+
+def check_conflict_markers(worktree: Path) -> list[str]:
+    """Return sorted relative paths with leftover Git conflict markers in working tree or index."""
+    wt, hits = Path(worktree), set()
+    for args in (["diff", "--check"], ["diff", "--cached", "--check"]):
+        for ln in _run_git_bytes(wt, args, check=False).stdout.decode("utf-8", errors="replace").splitlines():
+            if "leftover conflict marker" in ln and (path := ln.split(":", 1)[0].strip()):
+                hits.add(path)
+    return sorted(hits)
 
 
 def changed_files_from_base(worktree: Path, base_branch: str) -> list[str]:
@@ -403,40 +416,30 @@ def scan_redlines(
     allowed_ratchet_fingerprint: str | None = None,
 ) -> list[RedlineViolation]:
     """Scan committed, staged, unstaged, renamed, and untracked files for redline violations."""
-    wt = Path(worktree).resolve()
-    merge_base = _merge_base(wt, base_branch)
+    wt, merge_base = Path(worktree).resolve(), _merge_base(Path(worktree).resolve(), base_branch)
     forbidden_hits: set[str] = set()
     ratchet_hits: set[str] = set()
-
     for status, path1, path2 in _collect_diff_entries(wt, merge_base):
         candidates = [p for p in (path1, path2) if p]
         if any(_matches_ratchet_path(p, ratchet_paths) for p in candidates):
             ratchet_hits.update(candidates)
         if status != "D":
             forbidden_hits.update(p for p in candidates if _is_forbidden_path(p, forbidden_globs))
-
     for rel in _list_untracked_files(wt):
         if _matches_ratchet_path(rel, ratchet_paths):
             ratchet_hits.add(rel)
         if _is_forbidden_path(rel, forbidden_globs):
             forbidden_hits.add(rel)
-
-    hist_out = _run_git_bytes(
-        wt, ["log", "--format=", "--name-only", "--diff-filter=d", "-z", "-m", f"{merge_base}..HEAD"]
-    ).stdout
+    hist_out = _run_git_bytes(wt, ["log", "--format=", "--name-only", "--diff-filter=d", "-z", "-m", f"{merge_base}..HEAD"]).stdout
     for tok in hist_out.split(b"\0"):
         rel = _normalize_rel_path(tok.decode("utf-8", errors="surrogateescape").lstrip("\n"))
         if rel and _is_forbidden_path(rel, forbidden_globs):
             forbidden_hits.add(rel)
-
     violations: list[RedlineViolation] = []
     if forbidden_hits:
         sorted_forbidden = sorted(forbidden_hits)
-        fp = hashlib.sha256(
-            ("forbidden_path\0" + "\0".join(sorted_forbidden)).encode("utf-8", errors="surrogateescape")
-        ).hexdigest()
+        fp = hashlib.sha256(("forbidden_path\0" + "\0".join(sorted_forbidden)).encode("utf-8", errors="surrogateescape")).hexdigest()
         violations.append(RedlineViolation(kind="forbidden_path", paths=sorted_forbidden, fingerprint=fp))
-
     if ratchet_hits:
         sorted_ratchet = sorted(ratchet_hits)
         fp_ratchet = _compute_ratchet_fingerprint(wt, merge_base, sorted_ratchet)
@@ -456,11 +459,8 @@ def check_verify_stamp(worktree: Path, *, required: bool = True) -> tuple[bool, 
         return True, "No optional verify stamp"
     if not stamp_path.is_file():
         return False, f"Verify stamp missing: {stamp_path}"
-    stamped = stamp_path.read_text(encoding="utf-8", errors="replace").strip()
-    head_tree = current_head_tree(wt)
-    if stamped != head_tree:
-        return False, f"Verify stamp mismatch (stamped={stamped!r}, head_tree={head_tree!r})"
-    return True, f"Verify stamp matches HEAD^{{tree}} ({head_tree})"
+    stamped, head_tree = stamp_path.read_text(encoding="utf-8", errors="replace").strip(), current_head_tree(wt)
+    return (True, f"Verify stamp matches HEAD^{{tree}} ({head_tree})") if stamped == head_tree else (False, f"Verify stamp mismatch (stamped={stamped!r}, head_tree={head_tree!r})")
 
 
 def push_files_to_gist_repo(gist_clone_url: str, files: list[Path], commit_message: str) -> str:
@@ -487,8 +487,7 @@ def push_files_to_gist_repo(gist_clone_url: str, files: list[Path], commit_messa
         for src in resolved_files:
             shutil.copy2(src, repo_dir / src.name)
         _run_git_bytes(repo_dir, ["add", "--", *[src.name for src in resolved_files]])
-        has_head = _ref_exists(repo_dir, "HEAD")
-        if _run_git_bytes(repo_dir, ["diff", "--cached", "--quiet"], check=False).returncode != 0 or not has_head:
+        if _run_git_bytes(repo_dir, ["diff", "--cached", "--quiet"], check=False).returncode != 0 or not _ref_exists(repo_dir, "HEAD"):
             _run_git_bytes(repo_dir, ["commit", "-m", msg])
             _run_git_bytes(repo_dir, ["push", "-u", "origin", "HEAD"])
         sha = current_head_sha(repo_dir)
