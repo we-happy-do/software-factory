@@ -136,3 +136,27 @@ jobs:
           LC_ALL: C
           LANG: C
         run: python3 -W error -m scripts.ci_shard ${{ matrix.shard }}
+
+  core-tests-required:
+    name: Full Verify & Evidence Artifact (Python 3.12)
+    needs: core-tests
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require successful completion of all shards
+        env:
+          SHARD_RESULT: ${{ needs.core-tests.result }}
+        run: test "$SHARD_RESULT" = success
+
+  python-310-compat-required:
+    name: Python 3.10 Compatibility
+    needs: python-310-compat
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require successful completion of all shards
+        env:
+          SHARD_RESULT: ${{ needs.python-310-compat.result }}
+        run: test "$SHARD_RESULT" = success

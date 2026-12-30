@@ -59,7 +59,7 @@ Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内
 `factory/scm/base.py`（L0）定义 `SCMAdapter` Protocol；全库仅 `factory/scm/github.py`（L3）允许调用 `gh` CLI（`ARCH-004`）：
 
 - **幂等 PR 打开与更新**：`create_or_update_pr` 先经 `find_open_pr(head_branch)` 查询已有打开 PR，存在则 `gh pr edit` 更新标题与正文，否则 `gh pr create`，彻底消除崩溃重试时的重复创建错误。
-- **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，汇总 `statusCheckRollup`，对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
+- **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，汇总 `statusCheckRollup`。即使已上报检查全部成功，`mergeStateStatus` 为 `BLOCKED` 或 `UNKNOWN` 时仍等待。遇到 `BLOCKED` 时按目标分支生效的规则集列出尚未上报的必需检查名称。规则不可读、审批未完成或同名检查的来源不匹配时，仍以 GitHub 的阻塞状态为准。对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
 - **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。仅发布批准清单中的快照。私有仓默认关闭发布。自定义 SCM 适配器需支持首次发布时的 `create_only` 及重试与复验时的 `expected_pr` 关键字参数。
 
 ## 4. 外循环输入契约、三层配置合并与工作区引导

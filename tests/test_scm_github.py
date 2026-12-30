@@ -241,6 +241,44 @@ class TestGitHubAdapter(unittest.TestCase):
             adapter.merge_pr(repo_root, 7, "fast-forward", delete_branch=True)
         self.assertEqual(ctx_bad.exception.code, "INVALID_MERGE_METHOD")
 
+    def test_blocked_green_rollup_reports_missing_required_names(self):
+        head = "a" * 40
+        data = {
+            "headRefOid": head, "baseRefName": "release/v2", "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [
+                {"name": "tests / engine", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"context": "lint", "state": "SUCCESS"},
+            ],
+        }
+        with patch("factory.scm.github.subprocess.run", side_effect=[
+            _completed(stdout=json.dumps(data)), _completed(stdout=json.dumps(["lint", "tests", "tests"])),
+        ]) as run:
+            ci = GitHubAdapter().get_ci_status(Path("/tmp"), 24, head)
+        self.assertEqual(ci.state, "PENDING")
+        self.assertEqual(ci.pending_checks, ["tests"])
+        self.assertEqual((ci.passed_checks, ci.total_checks), (2, 3))
+        self.assertIn("tests", ci.summary)
+        self.assertIn("BLOCKED", ci.summary)
+        self.assertIn("repos/{owner}/{repo}/rules/branches/release%2Fv2", run.call_args.args[0])
+
+    def test_merge_policy_cannot_pass_on_green_checks_alone(self):
+        for merge_state, response in (
+            ("BLOCKED", _completed(stdout='["tests"]')),
+            ("BLOCKED", _completed(returncode=1, stderr="403")),
+            ("BLOCKED", _completed(stdout="invalid")),
+            ("UNKNOWN", None),
+        ):
+            data = {"headRefOid": "abc", "baseRefName": "main", "mergeStateStatus": merge_state,
+                    "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+            outputs = [_completed(stdout=json.dumps(data))] + ([response] if response else [])
+            with self.subTest(state=merge_state, response=response), patch(
+                "factory.scm.github.subprocess.run", side_effect=outputs,
+            ):
+                ci = GitHubAdapter().get_ci_status(Path("/tmp"), 24, "abc")
+                self.assertEqual(ci.state, "PENDING")
+                self.assertIn(merge_state, ci.summary)
+                self.assertEqual(ci.pending_checks, [])
+
     def test_github_get_ci_status_success_pending_and_failure_log_tail(self) -> None:
         adapter = GitHubAdapter(log_tail_lines=3)
         repo_root = Path("/tmp/fake-repo")
@@ -311,7 +349,7 @@ class TestGitHubAdapter(unittest.TestCase):
                 self.assertIn(merge_state, ci.summary)
                 self.assertEqual(
                     mock_run.call_args.args[0],
-                    ["gh", "pr", "view", "12", "--json", "statusCheckRollup,headRefOid,mergeStateStatus"],
+                    ["gh", "pr", "view", "12", "--json", "statusCheckRollup,headRefOid,mergeStateStatus,baseRefName"],
                 )
 
         # Empty rollup with CLEAN or omitted mergeStateStatus -> SUCCESS

@@ -21,6 +21,23 @@ class CIShardTests(unittest.TestCase):
         self.assertIn("-m scripts.ci_shard ${{ matrix.shard }}", workflow)
         self.assertIn("name: verify-summary-${{ matrix.shard }}", workflow)
 
+    def test_required_checks_aggregate_each_matrix(self):
+        workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = re.split(r"^  [a-z0-9-]+:$", workflow, flags=re.M)
+        for matrix, name in (
+            ("core-tests", "Full Verify & Evidence Artifact (Python 3.12)"),
+            ("python-310-compat", "Python 3.10 Compatibility"),
+        ):
+            with self.subTest(matrix=matrix):
+                matches = [job for job in jobs if f"    name: {name}" in job.splitlines()]
+                self.assertEqual(len(matches), 1, name)
+                job = matches[0]
+                self.assertIn(f"    needs: {matrix}", job.splitlines())
+                self.assertIn("    if: ${{ always() }}", job.splitlines())
+                self.assertIn("SHARD_RESULT: ${{ needs." + matrix + ".result }}", job)
+                self.assertIn('run: test "$SHARD_RESULT" = success', job)
+                self.assertNotIn("continue-on-error", workflow)
+
     def test_partition_preserves_cases_and_future_modules(self):
         from scripts.ci_shard import partition
 

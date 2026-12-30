@@ -38,7 +38,9 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双�
 
 Python 3.12 和 3.10 各自并行运行五个分片。两者都由 `scripts/ci_shard.py` 发现完整测试集，按模块分配到 origin、cleanup、engine、queue，其余模块自动进入 other。发现错误或空分片均失败。3.12 按分片上传 `verify-summary-<shard>`，检查时须核对全部分片。单个分片不签发全量印章，本地仍执行 `python3 scripts/verify.py`。
 
-- **CI 约束（`.github/workflows/ci.yml` + `.github/workflows/pr-title.yml`）**：`ci.yml` 的 4 个 Job 定义（`architecture-and-skill-guards`、`docs-and-wiki`、`core-tests`、`python-310-compat`）与独立的 `pr-title.yml`（监听 `pull_request` 含 `edited`，避免编辑 PR 标题/正文取消在途 CI）全部锁定 `runs-on: ubuntu-24.04` 与 `timeout-minutes: 3`。
+分支保护依赖两个固定名称 `Full Verify & Evidence Artifact (Python 3.12)` 和 `Python 3.10 Compatibility`。各自的汇总作业通过 `needs` 等待对应矩阵结束，使用 `always()` 在上游失败时也执行，只有矩阵结果为 `success` 才放行。调整分片时保留这两个名称和依赖关系。
+
+- **CI 约束（`.github/workflows/ci.yml` + `.github/workflows/pr-title.yml`）**：`ci.yml` 的 6 个 Job 定义（`architecture-and-skill-guards`、`docs-and-wiki`、`core-tests`、`python-310-compat`、`core-tests-required`、`python-310-compat-required`）与独立的 `pr-title.yml`（监听 `pull_request` 含 `edited`，避免编辑 PR 标题/正文取消在途 CI）全部锁定 `runs-on: ubuntu-24.04` 与 `timeout-minutes: 3`。
 - **扁平 LLM Wiki 纪律**：`docs/wiki/` 保持扁平单层、无 `log.md`、无集中式 `## 变更日志` / `## Changelog` 小节、仅允许 `title`/`category`/`summary` 三键 frontmatter；`docs/wiki/index.md` 唯一由 `python3 scripts/wiki_index.py --write` 生成并通过 `--check` 校验。
 
 ## 4. 宿主机定期死进程巡检（可选 `watchdog` 集成）
