@@ -9,7 +9,7 @@ from factory import git_ops, machine, ui_store
 from factory.engine import FactoryEngine
 from factory.engine_helpers import StageContext
 from factory.engine_stages import handle_reverifying, handle_verifying
-from factory.models import PendingConflictReviewCompensation, UIEvidenceConfig
+from factory.models import PendingConflictReviewCompensation, PendingDispatch, UIEvidenceConfig
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from tests import ui_fixtures as fixture
 from tests.test_audit_regressions import _init_repo, _make_repo_cfg
@@ -46,6 +46,54 @@ class TestUIFlow(unittest.TestCase):
         self.state.pr_number = 1
         self.state.head_sha = "old"
         self.state.verify_substep = None
+
+    def test_inflight_ui_verification_skips_recapture(self):
+        self.runner.wait_hooks["stub-agent-1"] = lambda: sys.exit(1)
+        with self.assertRaises(SystemExit):
+            handle_verifying(self.ctx, self.state)
+        state = self.store.load_state()
+        ref = state.active_agent
+        state.history.append({"from": "VERIFYING", "to": "ESCALATED"})
+        seen = []
+
+        def interrupt(current, stage, sub, number, **kw):
+            seen.append((stage, sub, number))
+            return machine.escalate(current, "PASEO_DISPATCH_UNCERTAIN", "test", [])
+
+        ctx = replace(self.ctx, dispatch_agent=interrupt)
+        with patch("factory.engine_ui_flow.capture", side_effect=AssertionError("duplicate capture")):
+            paused = handle_verifying(ctx, state)
+            self.assertEqual(paused.ui_checkpoint["phase"], "reviewing")
+            self.assertEqual(paused.active_agent, ref)
+            state = machine.apply_resume(paused, self.cfg)
+            state.active_agent = None
+            state.pending_dispatch = PendingDispatch(
+                "token", ref.state, ref.substep, ref.round_num, "codex", ref.result_path,
+            )
+            paused = handle_verifying(ctx, state)
+            self.assertEqual(paused.ui_checkpoint["phase"], "reviewing")
+            state = machine.apply_resume(paused, self.cfg)
+            state.pending_dispatch.result_path = "wrong.json"
+            blocked = handle_verifying(ctx, state)
+        self.assertEqual(seen, [(State.VERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI, 1)] * 2)
+        self.assertEqual(blocked.escalation.code, "INVALID_STAGE_OUTPUT")
+        self.assertEqual(blocked.pending_dispatch.token, "token")
+
+    def test_reverify_resume_matches_inflight_ui_checkpoint(self):
+        self.reverify(ReverifyOrigin.MERGING_REBASE)
+        for phase, substep in (("scope_audit", VerifySubstep.AUDIT_AND_WIKI),
+                               ("reviewing", VerifySubstep.CAPTURE_AND_CHECK_UI)):
+            with self.subTest(phase=phase):
+                self.state.ui_checkpoint = {"stage": "REVERIFYING", "phase": phase}
+                self.state.pending_dispatch = PendingDispatch(
+                    "token", State.REVERIFYING, substep, 1, "codex", "result.json",
+                )
+                paused = machine.escalate(self.state, "PASEO_DISPATCH_UNCERTAIN", "test", [])
+                resumed = machine.apply_resume(paused, self.cfg)
+                self.assertEqual(resumed.pending_dispatch, self.state.pending_dispatch)
+                paused.ui_checkpoint["closed"] = True
+                with self.assertRaisesRegex(ValueError, "unfinished dispatch"):
+                    machine.apply_resume(paused, self.cfg)
 
     def test_resume_retake(self):
         self.runner.wait_hooks["stub-agent-2"] = lambda: sys.exit(1)

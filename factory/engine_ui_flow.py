@@ -125,9 +125,9 @@ def _review(ctx: StageContext, state: RunState, cp: Doc, folder: str, request: D
         return _read(root, review_ref, cp["review_sha256"])
     if cp["phase"] != "reviewing":
         raise ValueError("巡检检查点无效")
-    active = state.active_agent
+    active = state.active_agent or state.pending_dispatch
     expected = ctx.store.results_dir / f"verifying_visual-r{seq}.json"
-    if active and (active.substep != _VISUAL or active.state != state.state
+    if active and (active.substep != _VISUAL or not state.dispatch_matches(state.state)
                    or active.round_num != seq or active.result_path != str(expected)):
         raise ValueError("视觉会话与验收检查点不符")
 
@@ -143,7 +143,7 @@ def _review(ctx: StageContext, state: RunState, cp: Doc, folder: str, request: D
     outcome = ctx.dispatch_agent(state, state.state, _VISUAL, seq, validator=persist,
                                  human_decision=state.pending_human_decision, ui_review_ref=str(root / ref))
     if isinstance(outcome, RunState):
-        if outcome.ui_checkpoint:
+        if outcome.ui_checkpoint and not (outcome.active_agent or outcome.pending_dispatch):
             outcome.ui_checkpoint["phase"] = "ready"
         return outcome
     return outcome[0]
@@ -155,7 +155,7 @@ def check_cycle_identity(state: RunState, cp: Doc) -> None:
     if (cp["schema_version"] != 1 or cp["stage"] != state.state.value or cp["origin"] != origin
             or cp["run_id"] != state.run_id or cp["tree_sha"] != git_ops.current_head_tree(wt)
             or cp.get("closed") or type(cp["required"]) is not bool or cp["attempt"] not in (0, 1)
-            or (not cp["required"] and (state.active_agent or cp["phase"] != "verified"))):
+            or (not cp["required"] and (state.active_agent or state.pending_dispatch or cp["phase"] != "verified"))):
         raise ValueError("验收周期与当前运行不符")
     if state.state == State.VERIFYING and (
         cp["head_sha"] != state.last_verified_head_sha or cp["tree_sha"] != state.last_verified_tree_sha
@@ -169,14 +169,14 @@ def _repair_scope(ctx: StageContext, state: RunState, cp: Doc) -> RunState | Non
         raise ValueError("补拍期间不得重建清单，请 --reverify")
     wt, branch = wt_path(state), base_branch_for(state, ctx.repo_cfg)
     base_sha, _ = git_ops.change_scope(wt, branch)
-    active = state.active_agent
+    active = state.active_agent or state.pending_dispatch
     audit = VerifySubstep.AUDIT_AND_WIKI
     if not active:
         cp.update(scope_base=base_sha, scope_sequence=cp.get("scope_sequence", 0) + 1)
     seq = cp["scope_sequence"]
     expected = ctx.store.results_dir / f"verifying_audit-scope-r{seq}.json"
     if cp["scope_base"] != base_sha or (active and (
-        active.state != state.state or active.substep != audit or active.round_num != seq
+        not state.dispatch_matches(state.state) or active.substep != audit or active.round_num != seq
         or active.result_path != str(expected)
     )):
         raise ValueError("清单补审基点或会话已变化，请 --reverify")
@@ -208,7 +208,7 @@ def _run(ctx: StageContext, state: RunState, cp: Doc, base: str) -> Doc | RunSta
     check_cycle_identity(state, cp)
     if not cp["required"]:
         raise ValueError("视觉验收与触发记录不符")
-    if state.active_agent and cp["phase"] not in ("reviewing", "scope_audit"):
+    if (state.active_agent or state.pending_dispatch) and cp["phase"] not in ("reviewing", "scope_audit"):
         raise ValueError("存在未匹配的视觉会话")
     if error := ui_capability_error(ctx.repo_cfg):
         return machine.escalate(state, "UI_CAPABILITY_MISSING", error, [base])

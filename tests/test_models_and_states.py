@@ -237,6 +237,24 @@ class TestStatesAndTransitions(unittest.TestCase):
 
 
 class TestModelsAndProtocols(unittest.TestCase):
+    def test_legacy_and_pending_roundtrip(self) -> None:
+        state = RunState.from_dict({"run_id": "r", "repo_name": "x"})
+        self.assertIsNone(state.paseo_workspace)
+        self.assertIsNone(state.pending_dispatch)
+        from factory.models import PaseoWorkspace, PendingDispatch
+
+        state.paseo_workspace = PaseoWorkspace(
+            "r", "key", "/main", "/wt", "🏭 Test", project_id="P", workspace_id="W",
+            receipt_id="W", agent_ids=["A"],
+        )
+        state.pending_dispatch = PendingDispatch(
+            "token", State.VERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI, 2, "codex", "/result"
+        )
+        state.active_agent = ActiveAgentRef("A", State.PLANNING)
+        restored = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+        self.assertEqual(restored, state)
+        self.assertIs(restored.pending_dispatch.stage, State.VERIFYING)
+
     def _sample_intake(self) -> IntakeSpec:
         return IntakeSpec(
             schema_version=1,

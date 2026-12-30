@@ -23,7 +23,7 @@ summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
 
 1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
 2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
-3. **`CAPTURE_AND_CHECK_UI`** 在显式要求或变更命中路径规则时执行。缺少定向能力则阻断。业务仓依验收范围先选后拍，工厂逐图核验，缺口在同一周期内最多补拍一次，恢复保留次数。可见缺陷回退 `IMPLEMENTING`，人工判断进入 `WAITING_HUMAN`。详见[定向 UI 协议](./ui-evidence.md)。
+3. **`CAPTURE_AND_CHECK_UI`** 在显式要求或变更命中路径规则时执行。缺少定向能力则阻断。业务仓依验收范围先选后拍，工厂逐图核验，缺口在同一周期内最多补拍一次，恢复保留次数。可见缺陷回退 `IMPLEMENTING`，人工判断进入 `WAITING_HUMAN`。若 Paseo 的视觉审查或清单补审仍有未确认的派发，初验和复验都保留对应检查点，核对原阶段、轮次和结果路径后再续接。详见[定向 UI 协议](./ui-evidence.md)。
 4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
 进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按当前 HEAD 重算触发并共用初验的采集、补拍与逐图审查 → 门禁与红线 → 按批准清单按需复用 Gist 上传 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 按需更新或清理原 PR 的证据段 → 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
@@ -123,3 +123,15 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 - **大需求拆分实战与 `--after` 纪律**：共享模板已默认将 `implementing.timeout_sec` 设为 `5400`（其余阶段默认 `1800`）。超大规模需求应按**可独立验收的结果**拆分为多个有界 run：存在明确前置产物/代码/契约依赖时通过 `--after <upstream_run_id>` 串联（仅上游进入 `MERGED` 时解锁下游）；同仓无真实依赖的独立任务可直接并发投递，由 Plan B+ 同仓双并发与阶段锁自动协调，无需用 `--after` 人为错峰。
 
 相关参考：[架构分层与机器守卫](./architecture-and-guards.md)、[Runner、SCM 适配与 Superpowers / CSR 嵌入](./runner-and-superpowers.md)、[AGENTS.md](../../AGENTS.md)。
+
+## Paseo 暂停、恢复与终态清理
+
+- 自建树创建凭证独立于首次清理基线。恢复、队列唤醒、续接和每次实际启动前均核对原树，覆盖 `--reverify` 和 provider 等待后的重试。首次采集清理基线、首次及重试归档前、Git 管理锁内删除前再次检查。凭证不匹配时保留现场，不从当前目录补造历史记录。
+
+- `status --run` 返回独立的 `paseo_workspace`，例如 `{"phase":"bound","archive_status":"pending","pending_dispatch":{"stage":"PLANNING","round_num":1,"substep":null}}`。完整 run ID、工作区 ID、不可变发起会话 `origin_agent_id` 和可选回调目标 `caller_agent_id` 分开核查。暂停与熔断均保留工作区。重启和队列恢复优先续接原轮次和结果文件，未决派发禁止 `--reverify`。
+- `PASEO_BINDING_INVALID`、`PASEO_BINDING_UNCERTAIN` 或 `PASEO_DISPATCH_UNCERTAIN` 时检查原 daemon、主仓项目、创建回执、worktree、Agent 清单与标签。仅在证据恢复且获准后 `resume`。若无法确认，先人工核查活动，再决定是否 `abort`，保留不明对象。不得按名称、路径或远端补认旧对象。
+- `engine_cleanup.py` 在 worker 锁内先落盘 `MERGED` 或 `ABORTED`。普通中止和监督进程中止均须核实所属 Agent 后才能停止。仅对归属明确、成员完整、无其他活动的专属工作区执行非强制归档。保留项目和历史。收到明确回执并确认清单后才清理工厂自建 worktree，外部 worktree 保留。阶段级 `archive_agent_on_done` 独立生效。
+- Paseo 0.23.0 工作区显示 `attention` 时必须有已核实的成员。对该状态或省略 `backgroundWork` 的成员，逐个交叉核对清单和 inspect，要求 `PendingPermissions=[]`。未归档成员必须是 `idle`、`waitingOn=0`、`Archived=false` 且无归档时间。先行归档的阶段成员须为 `closed`、缺省等待计数、`Archived=true` 且两处归档时间一致。工作区归档后仅接受后一种省略计数的形态。有后台活动、等待、身份或状态冲突时保留现场。
+- `archive_status` 从 `pending` 经 `archiving`、`archived` 到 `done`。失败看 `error`、`recovery` 和 `logs/paseo-cleanup.log`。出现陌生成员、归档响应丢失或目录变更时保留现场，终态不回滚。人工核实后执行 `python3 -m factory.cli retry-cleanup --run <run_dir>`，仅适用于终态。若 `uncertain` 且清单已不可见，不能仅凭消失确认成功。若为 `archived`，跳过已确认归档，再检查 Git。首次收尾确认自建目录与分支后，在停止 Agent 或远端绑定核验前持久化 HEAD 和指纹（索引对象、所有文件及目录的元数据，含忽略项，不读取文件内容或跟随软链）。首次清理和重试均在 Git 管理锁内复核已绑定工作树的基线，并在非强制删除前用 `git ls-files --others -z` 枚举未跟踪路径。任何未跟踪文件都会阻止删除，包括基线中已有的忽略文件和缓存目录里的文件。基线缺失或发生变化也会保留现场。请先核对、备份用户改动并人工处理，重试不会补录或重置基线。即使进程在写入终态后中断、归档仍为 `pending`，重试也只能在安全核验后执行停止与归档，缺少历史基线时不会自动删除目录。
+- 绑定工作树首次清理与重试均在同一 Git 管理锁内运行 `git ls-files -v -z`，只检查每条记录的首字节。小写标记（`assume-unchanged`）或 `S`（`skip-worktree`）可能隐藏已跟踪文件的改动，即使基线一致也保留目录和标记，不读取文件内容。此时 `archive_status` 保持 `archived` 并记录 `PASEO_GIT_FAILED`。
+- 新绑定启用 `delete_branch_on_merge` 时，首次清理和重试均保留尚存的远端分支，因为查询后再删除无法原子验证远端提交。此时状态保持 `archived`，人工核实远端分支已移除后重试，才按预期合入 SHA 删除未被检出的本地分支。关闭该开关则跳过分支清理。

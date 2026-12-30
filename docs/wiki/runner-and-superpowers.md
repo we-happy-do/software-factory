@@ -1,7 +1,7 @@
 ---
 title: Runner、SCM 适配与 Superpowers / CSR 嵌入
 category: 集成与适配
-summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
+summary: Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
 ---
 
 # Runner、SCM 适配与 Superpowers / CSR 嵌入
@@ -12,18 +12,28 @@ summary: PaseoRunner 双步防重派、GitHubAdapter 与 gist_git 证据上传�
 
 此外，`PaseoRunner` 提供异步消息发送能力 `send_message(agent_id, message, *, behavior="queue")`（底层调用 `paseo send <agent_id> --behavior <behavior> --no-wait --prompt <message>`，超时 15 秒；为保持既有 `@runtime_checkable` fake 兼容，不扩展 L0 `AgentRunner` Protocol，由调用点通过 `callable(getattr(runner, "send_message", None))` 防护），用于后台引擎向前台发起会话推送 `[factory-notify]` 进度回调。
 
-后台引擎（`factory/engine.py`）对每个需要 LLM 的阶段执行**双步防重派协议**：
+### 主仓项目与工作区
 
-1. **崩溃续接检查**：若 `state.active_agent` 已登记同一 `(stage, substep, round_num)` 的 `agent_id`，先调 `paseo inspect <agent_id> --json`——仍在运行则衔接 `paseo wait`，已结束则直接校验 `result_path`，绝不重复派单，也不会重新调用 `PaseoRunner.launch()`。
-2. **先持久化再等待**：新阶段由 `FactoryEngine._dispatch_stage_agent` 将 `RunState.origin_agent_id` 通过 `AgentLaunchSpec.origin_agent_id` 传入 `PaseoRunner.launch()`，调用 `paseo run --no-wait --provider <p> [--model <m>] [--mode <mode>] --cwd <worktree> --title "[factory:<repo>] <stage> r<N>" --label factory_run=<run_id> --label factory_stage=<stage> --label factory_round=<N> --json -- <prompt>`，立刻将返回的 `agent_id` 与 `result_path` 原子落盘至 `state.json`，再执行 `paseo wait <agent_id> --timeout <effective_timeout_sec> --json`（其中 `<effective_timeout_sec>` 优先取阶段级 `stage_overrides.<stage>.timeout_sec`，未设置或显式置 `null` 时回退全局 `stage_timeout_sec`）。
+`engine_workspace.py` 核验主仓规范路径、Git 共同目录、worktree 与特性分支。新 Paseo run 首派在 worker 锁内按 daemon 和主仓跨进程加登记锁，不同 provider 和同一主仓的路径别名共用登记锁。登记锁与未决标记共用解析软链接后的 daemon home，取锁后再次核对，独立 home 和不同 host 分开。持久化绑定仍使用原选择器的键，恢复时须沿用原入口并复核项目、工作区与工作树凭证。不能凭路径别名接管旧绑定。升级前若存在旧别名下的未决登记，请先用原入口核查项目清单与请求结果，避免重复登记。只按主仓路径匹配项目，保留自定义名，独立 clone 各自注册。项目创建前写未决标记，失败后先查清单。以明确项目 ID、local 隔离、worktree 路径与可见模式创建专属工作区。Paseo 0.23.0 接受 `--isolation local` 后可将 Git worktree 标为 `worktree`，主仓仍为 `local`。只对已核实的独立执行目录接受这两种回传值。短标题折叠空白后取前 32 个字符，加「🏭 」前缀，冲突时追加从 6 位起的短标识。
+
+Git 工作树和 Paseo 工作区分别证明归属。工厂在仓库管理锁内成功执行 `git worktree add` 后，先在该树专属 Git 管理目录创建随机标记，再将 run、分支、规范路径、管理目录、两处设备号和 inode 以及标记标识原子写入 `<run_dir>/worktree-owner.json`。同步技能和 setup 都在落盘后执行。每条 setup 命令都在取得操作锁后再次核验自建工作树，防止等待期间目录被替换。setup 失败可在原树重试。预先存在的同分支工作树、在原路径重建的树以及回执缺失时都禁止接管。即使 Git 复用管理目录名，随机标记仍须匹配。新自建树在 setup 完成后记录 `worktree_receipt_required`，丢失凭证后禁止继续。旧版无凭证的 Paseo 自建树仅允许无绑定的原 Agent 续接，不能新派。无绑定、无未决派发的旧版非 Paseo 任务可恢复运行。所有无凭证自建树都保留，不能自动删除。显式外部树沿用独立的路径和分支检查。
+
+先持久化创建意图，再保存回执，复查清单后才绑定。0.23.0 工作区清单只显示项目名称时，须有明确的创建项目 ID、工作区回执与主仓项目证据，且显示名唯一一致。名称不能单独证明归属。无回执、已有同路径对象或 daemon 变化时停止，不自动重建。阶段、队列接力和重启沿用绑定。每个 Runner 实例只复用同一 CLI 和 daemon 目标的成功能力探测，失败不缓存，项目、工作区与成员清单仍实时查询。旧状态无绑定时只续接原 Agent，不归档旧会话或推断工作区，下一次新派发仍须完成绑定。非 Paseo runner 沿用原协议。
+
+### 派发与恢复
+
+后台引擎（`factory/engine_dispatch.py`）对每个需要 LLM 的阶段执行**双步防重派协议**：
+
+1. **崩溃续接检查**：已绑定的 run 先核对 Git 路径、分支、daemon、项目和工作区回执，再从全局清单按派发 token 唯一匹配会话。转存 `active_agent` 时保留原 token，续接时还须核对完整 Agent ID。若旧版已绑定记录缺少 token，先按完整 ID 找到原会话，确认当前标签全局唯一且其余证据一致后补存。核对阶段、轮次、标签、工作区、cwd 和 inspect 后，运行中则继续等待，已结束则读取原结果。缺少唯一证据时保留现场。旧 run 无绑定但有活跃会话时只检查原 Agent，不补派。
+2. **先持久化再等待**：新阶段由 `FactoryEngine._dispatch_stage_agent` 将 `RunState.origin_agent_id` 通过 `AgentLaunchSpec.origin_agent_id` 传入 `PaseoRunner.launch()`，调用 `paseo run --no-wait --provider <p> [--model <m>] [--mode <mode>] --workspace <workspace_id> --title "[factory:<repo>] <stage> r<N>" --label factory_run=<run_id> --label factory_stage=<stage> --label factory_round=<N> --label factory_dispatch=<token> --json -- <prompt>`，调用前先写入带唯一 token、阶段、轮次与结果路径的 `pending_dispatch`，收到启动回执后核对全局清单与 inspect，唯一匹配才转存 `active_agent` 至 `state.json`，再执行 `paseo wait <agent_id> --timeout <effective_timeout_sec> --json`（其中 `<effective_timeout_sec>` 优先取阶段级 `stage_overrides.<stage>.timeout_sec`，未设置或显式置 `null` 时回退全局 `stage_timeout_sec`）。
 3. **超时、缺产出与故障兜底**：
-   - 超时自动 `paseo stop <agent_id>` 并抓取 `paseo logs --tail 40` 落盘，熔断至 `ESCALATED (STAGE_TIMEOUT)`；
+   - 超时先核验归属，再尝试停止并确认状态。确认停止后记录日志并报 `STAGE_TIMEOUT`。无法确认停止时保留活跃引用并报 `PASEO_DISPATCH_UNCERTAIN`。
    - 会话结束但未写出合法 `result.json`（或未通过阶段 Schema 校验）时抓尾段日志并转 `ESCALATED (INVALID_STAGE_OUTPUT)`；
-   - Paseo Daemon 不可达或返回畸形 JSON 时抛出 `RunnerError` 转 `ESCALATED (RUNNER_UNAVAILABLE)`。
+   - 启动结果不明时按 token、完整 Agent ID、工作区、标签与 cwd 续接，证据不足以 `PASEO_DISPATCH_UNCERTAIN` 熔断，保留现场。
 
 **Provider 冷启动叶子锁与有限瞬态重试（`PaseoRunner.launch()`）**：
 
-- **按目标三元组隔离的严格叶子锁**：`PaseoRunner.launch()` 在校验 `AgentLaunchSpec` 通过后（非法 spec 直接短路上报 `INVALID_LAUNCH_SPEC`，不建锁目录与锁文件），通过 `_provider_launch_lock` 对每次 `paseo run --no-wait` 按 `(host/PASEO_HOST, home/PASEO_HOME, provider)` 串行加排他 `fcntl.flock(LOCK_EX)`（由 `provider_launch_lock_filename` 生成经大小写/空白/尾部斜杠归一化的 SHA-256 锁文件名；锁目录优先级为 `launch_lock_dir` > 环境变量 `FACTORY_PASEO_LOCK_DIR` > `~/.config/software-factory/locks`，可通过 `launch_lock_enabled=False` 关闭）。该锁遵循严格偏序 `worker.lock` -> `provider-launch.lock`，**仅在单次 `subprocess.run(cmd, timeout=60)` 期间持有**，并在 `finally` 中立即解锁并关闭文件描述符——绝不在退避 `sleep_fn`、JSON 解析或 `wait()` 期间持锁，也不在锁内再获取其他锁；建目录或加锁遇 `OSError` 时以 `RunnerError(code="RUNNER_UNAVAILABLE")` 零重试快速失败。
+- **按目标三元组隔离的严格叶子锁**：`PaseoRunner.launch()` 在校验 `AgentLaunchSpec` 通过后（非法 spec 直接短路上报 `INVALID_LAUNCH_SPEC`，不建锁目录与锁文件），通过 `_provider_launch_lock` 对每次 `paseo run --no-wait` 按 `(host/PASEO_HOST, home/PASEO_HOME, provider)` 串行加排他 `fcntl.flock(LOCK_EX)`（由 `provider_launch_lock_filename` 生成经大小写/空白/尾部斜杠归一化的 SHA-256 锁文件名；锁目录优先级为 `launch_lock_dir` > 环境变量 `FACTORY_PASEO_LOCK_DIR` > `~/.config/software-factory/locks`，可通过 `launch_lock_enabled=False` 关闭）。该锁遵循严格偏序 `worker.lock` -> `provider-launch.lock`，每次取得 provider 锁后先只读复核绑定；重试时再查派发 token，唯一命中则退出启动路径并核验该 Agent，多条命中或清单不可读则暂停。允许启动时在同一把锁内执行单次 `paseo run`。释放锁后处理启动回执、退避与等待。锁内不获取登记锁或其他工厂锁；建目录或加锁遇 `OSError` 时以 `RunnerError(code="RUNNER_UNAVAILABLE")` 零重试快速失败。
 - **独立子进程启动环境与发起会话归属隔离（`build_paseo_launch_env`）**：`PaseoRunner.launch()` 在进入重试循环前调用 `factory/runner/paseo_helpers.py` 的 `build_paseo_launch_env(base_env, origin_agent_id)`（传入 `os.environ` 与 `spec.origin_agent_id`），在不修改全局 `os.environ` 的前提下构造每次启动独立的子进程 `env` 副本：始终剥离 `PASEO_WORKSPACE_ID`（防止回退绑定到派发进程工作区）；当 `origin_agent_id` 去除首尾空白后非空时设置 `PASEO_AGENT_ID` 为该规范化值，当其为未绑定（`None` 或纯空白）时显式移除 `PASEO_AGENT_ID`，确保绝不继承派发进程自身的环境变量；同时保留 `PASEO_HOST`、`PASEO_HOME` 等连接配置。有限重试直接复用同一份隔离 `launch_env`；若 Paseo Daemon 无法解析 `origin_agent_id` 而返回非零失败，最终按 `RunnerError(code="RUNNER_UNAVAILABLE")` 干净失败，绝不回退至派发进程环境；既有 `active_agent` 续接仅走 `inspect`/`wait`，不会重新启动。
 - **有限短退避重试**：默认 `launch_max_retries=2`（`DEFAULT_LAUNCH_MAX_RETRIES`）、`launch_retry_delays=(2.0, 5.0)`（`DEFAULT_LAUNCH_RETRY_DELAYS`，由 `factory/runner/paseo_helpers.py` 的 `normalize_launch_retry_params` 校验）。仅当非零退出码返回可确定的 `AGENT_CREATE_FAILED` 错误码（由 `extract_paseo_error_info` 从 `stderr`/`stdout` 抽取并经 `is_retryable_launch_failure` 判定）且不含永久性配置、认证、路径或连接错误标记时，才在释放锁后按短退避重试。
 - **严禁重试的不变量（Fail-Fast）**：以下场景一律不重试并立即抛 `RunnerError(code="RUNNER_UNAVAILABLE")`：`subprocess.TimeoutExpired`（服务端是否已创建会话状态未知，重试会制造孤儿 Agent）、`OSError`、Daemon 不可达（如 `ECONNREFUSED` / `ENOENT` / `not running` / `cannot connect`）、含永久性标记的 `AGENT_CREATE_FAILED`（未知或非法 provider/model/mode/thinking、鉴权失败、`cwd` 不存在等），以及 `rc == 0` 但 stdout 为空、JSON 畸形或缺少 `agent_id`。

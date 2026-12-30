@@ -20,7 +20,7 @@ from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.repo_registry import ConfigError, list_registered_repo_names, load_repo_config
 from factory.reporting import finalize_run_reports_and_notify
 from factory.runner import AgentRunner, RunnerError, create_runner
-from factory.states import ACTIVE_STATES, State
+from factory.states import ACTIVE_STATES, TERMINAL_STATES, State
 from factory.store import RunLockError, RunStore, StoreCorruptionError, parse_pid_text, probe_lock
 
 SUPERVISOR_PID_FILE = "supervisor.pid"
@@ -191,11 +191,18 @@ def terminate_run_processes(store: RunStore, timeout_sec: float = 2.0) -> int | 
     """Terminate supervisor (preferred) or worker process for a run; return signaled PID."""
     sup_pid = live_factory_pid_from_file(store.run_dir / SUPERVISOR_PID_FILE, run_dir=store.run_dir)
     if sup_pid is not None:
-        signaled = _signal_and_wait(sup_pid, timeout_sec=timeout_sec)
-        locked, lock_pid = probe_lock(store.lock_path)
-        if locked and lock_pid is not None:
-            _signal_and_wait(lock_pid, timeout_sec=min(timeout_sec, 1.0))
-        return signaled if signaled is not None else lock_pid
+        # Keep the supervisor responsible for its child and cleanup even when
+        # archive/stop takes longer than the short worker termination timeout.
+        signaled = _signal_and_wait(sup_pid, timeout_sec=0)
+        deadline = time.monotonic() + max(0, timeout_sec)
+        while live_factory_pid_from_file(store.run_dir / SUPERVISOR_PID_FILE, run_dir=store.run_dir) == sup_pid:
+            if signaled is None:
+                raise OSError("无法通知监督进程，中止请求已保留。请检查进程权限和任务状态。")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("等待监督进程收尾超时，中止请求已保留。请用 status 核对进度。")
+            time.sleep(0.05)
+        if signaled is not None and store.load_state().state in TERMINAL_STATES:
+            return signaled
 
     locked, lock_pid = probe_lock(store.lock_path)
     worker_pid = (
@@ -203,7 +210,7 @@ def terminate_run_processes(store: RunStore, timeout_sec: float = 2.0) -> int | 
         if (locked and lock_pid is not None)
         else live_factory_pid_from_file(store.run_dir / WORKER_PID_FILE, run_dir=store.run_dir)
     )
-    return _signal_and_wait(worker_pid, timeout_sec=timeout_sec) if worker_pid is not None else None
+    return _signal_and_wait(worker_pid, timeout_sec=min(2.0, timeout_sec)) if worker_pid is not None else None
 
 
 def escalate_dead_worker(
@@ -256,6 +263,7 @@ def run_supervised_worker(
     *,
     config_path: Path | None = None,
     worker_cmd: list[str] | None = None,
+    on_abort: Callable[[RunStore], dict[str, Any]] | None = None,
     runner_factory: Callable[[RepoConfig], AgentRunner] | None = None,
 ) -> dict[str, Any]:
     """Supervise a child worker process and escalate immediately if it crashes while active."""
@@ -292,6 +300,8 @@ def run_supervised_worker(
                 worker_proc.terminate()
 
         returncode = worker_proc.wait()
+        if abort_requested and on_abort is not None:
+            on_abort(store)
         signal.signal(signal.SIGTERM, prev_sigterm)
         sigterm_restored = True
         escalated_state: RunState | None = None

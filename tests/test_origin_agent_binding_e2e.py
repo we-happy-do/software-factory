@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import signal
 import stat
 import subprocess
@@ -104,8 +105,6 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
         import json
         import os
         import re
-        import signal
-        import subprocess
         import sys
         import time
         from pathlib import Path
@@ -164,7 +163,8 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
 
 
         def _handle_run(args: list[str]) -> int:
-            cwd = ""
+            workspace = args[args.index("--workspace")+1] if "--workspace" in args else None
+            cwd = json.loads((STATE_DIR / (workspace + ".json")).read_text())["cwd"] if workspace else ""
             title = ""
             labels: dict[str, str] = {{}}
             prompt = ""
@@ -205,6 +205,8 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     "stage": stage,
                     "round": round_num,
                     "attempt": attempt,
+                    "workspace_id": workspace,
+                    "dispatch": labels.get("factory_dispatch"),
                     "cwd": cwd,
                     "title": title,
                     "has_paseo_agent_id": "PASEO_AGENT_ID" in os.environ,
@@ -249,12 +251,30 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 "round": round_num,
                 "cwd": cwd,
                 "result_path": result_path,
+                "workspaceId": workspace,
+                "labels": labels,
                 "status": "running",
             }}
             (AGENTS_DIR / f"{{agent_id}}.json").write_text(
                 json.dumps(meta, ensure_ascii=False), encoding="utf-8"
             )
-            sys.stdout.write(json.dumps({{"id": agent_id}}) + "\\n")
+            sys.stderr.write("Using workspace " + str(workspace))
+            if behavior.get("transient_after_create") == stage:
+                sys.stderr.write(json.dumps(dict(error=dict(code="AGENT_CREATE_FAILED", message="busy"))))
+                return 1
+            if behavior.get("duplicate") == stage:
+                duplicate = dict(meta, agent_id=agent_id+"-other")
+                (AGENTS_DIR / (duplicate["agent_id"]+".json")).write_text(json.dumps(duplicate))
+                Path(result_path).write_bytes(b"unchanged")
+                return 1
+            if behavior.get("lost_response") == stage:
+                return 1
+            receipt = dict(agentId=agent_id, cwd=cwd)
+            if behavior.get("wrong_id") == stage:
+                receipt["agentId"] = "another-agent-id"
+            if behavior.get("wrong_cwd") == stage:
+                receipt["cwd"] = "/unrelated"
+            sys.stdout.write(json.dumps(receipt) + "\\n")
             return 0
 
 
@@ -322,6 +342,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                     encoding="utf-8",
                 )
             elif stage == "reviewing":
+                import subprocess
                 head_sha = subprocess.check_output(
                     ["git", "-C", str(cwd), "rev-parse", "HEAD"], text=True
                 ).strip()
@@ -403,6 +424,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
             # Optional abnormal worker crash simulation (SIGKILL parent worker)
             crash_stages = set(behavior.get("crash_worker_on_wait") or [])
             if stage_key in crash_stages:
+                import signal
                 os.kill(os.getppid(), signal.SIGKILL)
                 time.sleep(0.5)
                 return 1
@@ -413,7 +435,7 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 time.sleep(float(delays[stage_key]))
 
             _complete_stage_work(meta, behavior)
-            meta["status"] = "completed"
+            meta["status"] = "idle"
             meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
             sys.stdout.write(json.dumps({{"id": agent_id, "status": "completed", "exitCode": 0}}) + "\\n")
             return 0
@@ -434,8 +456,13 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 sys.stderr.write(f"Unknown agent {{agent_id}}\\n")
                 return 1
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if _load_behavior().get("join_during_inspect"):
+                other = dict(meta, agent_id="late-user", labels={{}})
+                (AGENTS_DIR / "late-user.json").write_text(json.dumps(other))
+            if _load_behavior().get("warn_inspect"):
+                sys.stderr.write("incomplete inspection")
             status = meta.get("status", "completed")
-            sys.stdout.write(json.dumps({{"id": agent_id, "status": status, "exitCode": 0}}) + "\\n")
+            sys.stdout.write(json.dumps({{"Id": agent_id, "Status": status, "Cwd": meta["cwd"]}}) + "\\n")
             return 0
 
 
@@ -476,6 +503,54 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
             if not args:
                 return 1
             cmd = args[0]
+            if cmd in ("project", "workspace", "ls"):
+                def option(flag):
+                    return args[args.index(flag)+1]
+                if cmd == "ls":
+                    rows = []
+                    for file in AGENTS_DIR.glob("*.json"):
+                        m = json.loads(file.read_text())
+                        aid = m["agent_id"]
+                        rows.append(dict(id=aid, shortId=aid[:7], background=False,
+                                         workspaceId=m.get("workspaceId"), labels=m.get("labels", {{}}),
+                                         cwd=m["cwd"], status=m["status"], waitingOn=0,
+                                         backgroundWork=dict(count=0), archivedAt=m.get("archivedAt")))
+                    print(json.dumps(rows))
+                elif args[1] == "create":
+                    key = cmd + "-" + str(_bump_counter(cmd))
+                    if cmd == "project":
+                        item = dict(projectId=key, name=Path(args[2]).name, path=args[2])
+                    else:
+                        project = json.loads((STATE_DIR / (option("--project") + ".json")).read_text())
+                        item = dict(workspaceId=key, project=project["name"], cwd=option("--path"),
+                                    name=option("--title"), background=False, isolation=option("--isolation"), status="done")
+                    tmp = STATE_DIR / (key+".tmp")
+                    tmp.write_text(json.dumps(item))
+                    tmp.replace(STATE_DIR / (key+".json"))
+                    print(json.dumps(item))
+                elif args[1] == "archive" and "--force" not in args:
+                    if spy := _load_behavior().get("observe_state"):
+                        state = json.loads(Path(spy).read_text())
+                        _append_jsonl(STATE_DIR / "archive.jsonl", dict(
+                            workspace=args[2], delivery=state["state"], exists=Path(state["worktree_path"]).exists(),
+                            archive=state["paseo_workspace"]["archive_status"]))
+                    if _load_behavior().get("fail_archive"):
+                        return 1
+                    (STATE_DIR / (args[2]+".json")).rename(STATE_DIR / (args[2]+".archived"))
+                    if _load_behavior().get("replace_workspace"):
+                        ws = json.loads((STATE_DIR / (args[2]+".archived")).read_text())
+                        ws["workspaceId"] = "workspace-user"
+                        (STATE_DIR / "workspace-user.json").write_text(json.dumps(ws))
+                    if _load_behavior().get("join_after_archive"):
+                        meta = json.loads(next(AGENTS_DIR.glob("*.json")).read_text())
+                        meta.update(agent_id="after-archive", status="running", labels={{}})
+                        (AGENTS_DIR / "after-archive.json").write_text(json.dumps(meta))
+                    if _load_behavior().get("lose_archive_ack"):
+                        return 1
+                    print(json.dumps(dict(workspaceId=args[2], status="archived", archivedAt="2026-12-29T00:00:00Z")))
+                else:
+                    return 1
+                return 0
             if cmd == "run":
                 return _handle_run(args[1:])
             if cmd == "wait":
@@ -488,6 +563,15 @@ def _build_fake_paseo_script(state_dir: Path) -> str:
                 sys.stdout.write("[]\\n")
                 return 0
             if cmd in {{"stop", "archive"}}:
+                path = AGENTS_DIR / (args[1]+".json")
+                item = json.loads(path.read_text())
+                if cmd == "stop":
+                    if _load_behavior().get("fail_stop"):
+                        return 1
+                    item["status"] = "closed"
+                else:
+                    item["archivedAt"] = "2026-12-29T00:00:00Z"
+                path.write_text(json.dumps(item))
                 return 0
             if cmd == "status":
                 sys.stdout.write(json.dumps({{"localDaemon": "running", "connectedDaemon": "reachable", "providers": []}}) + "\\n")
@@ -720,7 +804,30 @@ class _E2EHarness:
 
     def _install_fake_binaries(self) -> None:
         paseo_bin = self.bin_dir / "paseo"
-        paseo_bin.write_text(_build_fake_paseo_script(self.state_dir), encoding="utf-8")
+        script = self.bin_dir / "paseo.py"
+        script.write_text(_build_fake_paseo_script(self.state_dir), encoding="utf-8")
+        # Help and one-line JSON inventories need no Python interpreter.
+        paseo_bin.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$2" = --help ] || [ "$3" = --help ]; then
+                echo '--json --workspace --label --no-wait --global --all --background --no-background --isolation --project --path --title'
+                exit 0
+            fi
+            case "$1 $2" in
+              "project ls"|"workspace ls")
+                printf '['
+                sep=''
+                for file in {shlex.quote(str(self.state_dir))}/"$1"-*.json; do
+                    [ -f "$file" ] || continue
+                    IFS= read -r row < "$file" || [ -n "$row" ] || exit 1
+                    printf '%s%s' "$sep" "$row"
+                    sep=','
+                done
+                echo ']'
+                exit 0 ;;
+            esac
+            exec {shlex.quote(sys.executable)} -S {shlex.quote(str(script))} "$@"
+            """), encoding="utf-8")
         paseo_bin.chmod(paseo_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         gh_bin = self.bin_dir / "gh"
@@ -812,6 +919,8 @@ class _E2EHarness:
     ) -> dict[str, str]:
         env = os.environ.copy()
         env.pop("FACTORY_TEST_STUB_MODE", None)
+        env.pop("PASEO_HOST", None)
+        env.pop("PASEO_HOME", None)
         env.pop("PASEO_AGENT_ID", None)
         env.pop("PASEO_WORKSPACE_ID", None)
         env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -1066,6 +1175,11 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         min_stages: set[str] | None = None,
     ) -> None:
         self.assertTrue(events, "Expected at least one paseo run invocation")
+        self.assertEqual(len({e["workspace_id"] for e in events}), 1)
+        for event in events:
+            self.assertTrue(event["workspace_id"])
+            self.assertTrue(event["dispatch"])
+            self.assertEqual(Path(event["cwd"]).name, "factory-" + event["run_id"])
         if min_stages is not None:
             seen_stages = {str(ev["stage"]) for ev in events}
             self.assertTrue(
@@ -1094,6 +1208,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                 )
 
     def test_01_foreground_direct_run_from_another_dialogue(self) -> None:
+        host, home = "http://daemon.test:9999", "/tmp/paseo-home-test"
+        for selectors in ({"PASEO_HOST": host}, {"PASEO_HOME": home}, {"PASEO_HOST": host, "PASEO_HOME": home}):
+            with self.subTest(selectors=selectors):
+                self._foreground(selectors)
+
+    def _foreground(self, selectors):
         orig_env_snapshot = dict(os.environ)
         tmp_path, harness = self._make_harness("sf-e2e-fg-")
         repo_a, _ = _init_git_repo_with_remote(tmp_path, "repo-a")
@@ -1113,12 +1233,13 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             ["run", "--run", str(dir_a), "--config", str(cfg_path)],
             paseo_agent_id="dialogue-beta",
             paseo_workspace_id="ws-beta",
-            extra_env={
-                "PASEO_HOST": "http://daemon.test:9999",
-                "PASEO_HOME": "/tmp/paseo-home-test",
-            },
+            extra_env=selectors,
         )
         self.assertEqual(rc, 0, run_out)
+        if len(selectors) == 2:
+            self.assertEqual(run_out["state"], State.ESCALATED.value)
+            self.assertFalse(harness.read_run_events(run_a))
+            return
         self.assertEqual(run_out["state"], State.MERGED.value)
 
         events = harness.read_run_events(run_a)
@@ -1128,8 +1249,16 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
         )
         for ev in events:
-            self.assertEqual(ev["env_paseo_host"], "http://daemon.test:9999")
-            self.assertEqual(ev["env_paseo_home"], "/tmp/paseo-home-test")
+            self.assertEqual(ev["env_paseo_host"], selectors.get("PASEO_HOST"))
+            self.assertEqual(ev["env_paseo_home"], selectors.get("PASEO_HOME"))
+        binding = RunStore(dir_a).load_state().paseo_workspace
+        self.assertEqual({e["workspace_id"] for e in events}, {binding.workspace_id})
+        self.assertEqual({e["cwd"] for e in events}, {str(repo_a / ".worktrees" / f"factory-{run_a}")})
+        self.assertEqual(len(set(binding.agent_ids)), len(events))
+        self.assertEqual(binding.archive_status, "archived")
+        self.assertIn("远端", binding.recovery)
+        self.assertFalse(Path(binding.path).exists())
+        self.assertTrue((harness.state_dir / (binding.workspace_id + ".archived")).exists())
         self.assertEqual(dict(os.environ), orig_env_snapshot)
 
     def test_02_immediate_detached_run_from_another_dialogue(self) -> None:
@@ -1167,8 +1296,8 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         repo_b, _ = _init_git_repo_with_remote(tmp_path, "repo-b")
         cfg_path = harness.write_config(
             {
-                "repo-a": {"root": str(repo_a), "base_branch": "main"},
-                "repo-b": {"root": str(repo_b), "base_branch": "main"},
+                "repo-a": {"root": str(repo_a), "base_branch": "main", "delete_branch_on_merge": False},
+                "repo-b": {"root": str(repo_b), "base_branch": "main", "delete_branch_on_merge": False},
             },
             max_concurrent_runs=2,
         )
@@ -1209,6 +1338,10 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
 
         events_a = harness.read_run_events(run_a)
         events_b = harness.read_run_events(run_b)
+        bindings = [RunStore(d).load_state().paseo_workspace for d in (dir_a, dir_b)]
+        self.assertEqual(len({b.workspace_id for b in bindings}), 2)
+        for binding in bindings:
+            self.assertEqual(binding.archive_status, "done")
         self._assert_all_stages_bound(
             events_a,
             expected_origin="dialogue-alpha",
@@ -1600,8 +1733,25 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         release_b.write_text("crash-now\n", encoding="utf-8")
 
         b_final = harness.wait_for_run_settled(dir_b, {State.ESCALATED})
+        self.assertIsNotNone(b_final["active_agent"])
+        ref = b_final["active_agent"]
+        self.assertEqual(ref["round_num"], 1)
+        self.assertEqual(ref["result_path"], str(dir_b / "results/planning-r1.json"))
         self.assertEqual((b_final.get("escalation") or {}).get("code"), "WORKER_CRASHED")
         harness.wait_for_run_settled(dir_a, {State.MERGED})
+        harness.set_behavior({"needs_human_once": [f"{run_b}:planning"]})
+        store = RunStore(dir_b)
+        paused = store.load_state()
+        from factory.machine import apply_resume
+        from factory.models import RepoConfig
+        from factory.queue_scheduler import park_resumed_in_queue
+        resumed = apply_resume(paused, RepoConfig("repo-b", str(repo_b)))
+        store.save_state(park_resumed_in_queue(paused, resumed, queued_at="2026-12-29T00:00:00Z"))
+        _, restored = harness.invoke_cli(["run", "--run", str(dir_b), "--config", str(cfg_path)])
+        self.assertEqual(restored["state"], "WAITING_HUMAN")
+        self.assertEqual(len(harness.read_run_events(run_b)), 1)
+        self.assertEqual(store.load_state().paseo_workspace.agent_ids, [ref["agent_id"]])
+        self.assertTrue(Path(ref["result_path"]).is_file())
 
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
@@ -1719,6 +1869,9 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
 
         events = harness.read_run_events(run_a)
         planning_events = [ev for ev in events if ev["stage"] == "planning"]
+        self.assertEqual(len({e["dispatch"] for e in planning_events}), 1)
+        self.assertIsNotNone(RunStore(dir_a).load_state().paseo_workspace)
+        self.assertEqual(len(RunStore(dir_a).load_state().paseo_workspace.agent_ids), len(events)-2)
         self.assertEqual(len(planning_events), 3, f"Expected 3 planning attempts (2 retries), got {planning_events}")
         self._assert_all_stages_bound(
             events,
@@ -1727,6 +1880,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         )
 
     def test_10e_existing_active_agent_continuation_skips_paseo_run(self) -> None:
+        self._continue_active(proven=True)
+
+    def test_10f_unproven_legacy_checkout_only_continues_active_agent(self) -> None:
+        self._continue_active(proven=False)
+
+    def _continue_active(self, *, proven: bool) -> None:
         tmp_path, harness = self._make_harness("sf-e2e-active-")
         repo_a, _ = _init_git_repo_with_remote(tmp_path, "repo-a")
         cfg_path = harness.write_config({"repo-a": {"root": str(repo_a), "base_branch": "main"}})
@@ -1738,7 +1897,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         wt_dir = repo_a / ".worktrees" / f"factory-{run_a}"
         wt_dir.parent.mkdir(parents=True, exist_ok=True)
         branch = f"factory/{run_a}"
-        _run_git(repo_a, "worktree", "add", "-b", branch, str(wt_dir), "main")
+        if proven:
+            from factory.git_ops import prepare_worktree
+
+            prepare_worktree(repo_a, run_a, branch, "main")
+        else:
+            _run_git(repo_a, "worktree", "add", "-b", branch, str(wt_dir), "main")
 
         pre_agent_id = f"ag-preexisting-{run_a}"
         result_path = dir_a / "results" / "planning-r1.json"
@@ -1794,7 +1958,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             paseo_workspace_id="ws-beta",
         )
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out["state"], State.MERGED.value)
+        self.assertEqual(out["state"], State.MERGED.value if proven else State.ESCALATED.value)
 
         inspect_events = harness.read_inspect_events()
         self.assertTrue(
@@ -1806,6 +1970,11 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             any(ev["stage"] == "planning" for ev in run_events),
             f"Expected NO paseo run for reused planning stage, got {run_events}",
         )
+        if not proven:
+            self.assertEqual(run_events, [])
+            harness.invoke_cli(["abort", "--run", str(dir_a), "--config", str(cfg_path)])
+            self.assertTrue(wt_dir.is_dir())
+            return
         self._assert_all_stages_bound(
             run_events,
             expected_origin="dialogue-alpha",

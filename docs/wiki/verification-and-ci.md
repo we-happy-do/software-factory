@@ -1,7 +1,7 @@
 ---
 title: 本地验证、双钩子与 CI 门禁
 category: 工程与门禁
-summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子与 3 分钟 CI 预算
+summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收、工作树创建凭证与恢复检查
 ---
 
 # 本地验证、双钩子与 CI 门禁
@@ -50,3 +50,31 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双�
 # cron 示例（每 5 分钟巡检全部已注册仓库）
 */5 * * * * PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all >/dev/null 2>&1
 ```
+
+## Paseo 工作区隔离验收
+
+先运行 `python3 -W error -m unittest tests.test_paseo_dispatch tests.test_paseo_cleanup -v`。在 provider 锁等待期间撤销工作区时，应确认实际启动次数为零。若首次启动后原 token 在重试取锁前出现，启动总次数应为一次，只有证据唯一且一致时才续接。中止前在临时工作树放入被 Git 忽略的草稿，首次清理及重试都应保留草稿，分别核对工作区已归档和 Git 目录仍存在。仅检查终态或异常码无法发现重复派单与误删。
+
+用临时 Git 工作树分别为已跟踪文件设置 `assume-unchanged` 和 `skip-worktree`，再写入草稿。分别测试直接中止和先锁定工作树中止、解锁后重试。核对草稿内容与索引标记未变，状态为 `ABORTED`、`archived`，且 `PASEO_GIT_FAILED` 附有索引检查提示。
+
+另在临时仓库检查 Git 工作树归属。冻结后、首次运行前，手动在预期路径创建同分支工作树。再用独立用例在暂停期间移走工厂工作树，将原工作树切到分离 HEAD，在原路径以原分支创建另一棵干净工作树。记录替换前后的 `git rev-parse --absolute-git-dir`。路径、分支与 HEAD 一致仍不足以证明归属。验收时应确认未向未获授权的工作树派单，中止及清理重试均保留该目录。若目录消失，即使返回 `done` 也判为失败。
+
+归属回归要分开检查每个操作的副作用。恢复时执行 `resume` 后继续执行 `run`，比较派发事件增量。清理时分别在首次中止前、归档失败后重试前以及进入 Git 管理锁时替换目录，独立核对归档记录、原树和替换树。归档前已发生替换时应阻止归档，不能只检查 Git 删除是否被拦截。另在 setup 失败后分别保留原树和换入同分支新树，检查只有创建证据仍匹配的原树能继续执行 setup。
+
+核查创建凭证时，在临时仓库分别移走运行目录中的 `worktree-owner.json` 和 Git 管理目录中的对应随机标记。每次仅移走其中一项，保留原件，核实恢复和清理都不会自动补录证据。对照组保持两项完整，在原树重试 setup 并核对凭证未变化。对旧任务单独核验原 Agent 的续接，不能用新版任务删除凭证来模拟旧状态。
+
+运行 `python3 -W error -m unittest tests.test_worktree_ownership -v` 检查 Git 工作树归属。该离线套件使用真实临时 Git 仓库与模拟 provider，覆盖管理目录名复用、重试查询 Agent 清单时换树、`resume --reverify` 入口和旧版非 Paseo 恢复。它不启动真实 Paseo daemon，实机验收另按下列步骤执行。
+
+默认离线运行 `python3 -W error -m unittest tests.test_paseo_workspace_integration -v`，实机用例跳过。不得将跳过、模拟、帮助输出或离线门禁计为实机通过。升级前在一次性 Linux 系统中准备 Paseo CLI 与 daemon 0.23.0、Git 和专用测试 provider。仅使用可信测试 PATH，provider 须能在空 HOME 下无交互执行 shell 命令并写入临时 run 的结果目录。不得挂载生产目录或复制用户凭据。以下环境声明须与真实隔离条件一致：
+
+```bash
+export FACTORY_PASEO_SANDBOX=disposable
+export FACTORY_PASEO_TEST_PROVIDER='<隔离环境中可用的 provider ID>'
+FACTORY_PASEO_INTEGRATION=1 python3 -W error -m unittest tests.test_paseo_workspace_integration -v
+```
+
+另测同一测试 daemon 的 home 规范路径和指向该目录的软链接。先通过两个入口核对同一测试项目 ID，预热两侧 CLI 能力探测，再并发绑定两个同名 run。既要核对两个工作区 ID，也要检查显示标题不同。空项目清单下还应独立统计主仓注册请求次数，最终项目数为一不能证明只请求了一次。
+
+每组新建临时 HOME、PASEO_HOME、回环端点、队列和锁，清除继承的连接和会话变量。适配器启动专用实例，核对 home、PID、监听地址、版本、空清单与 provider 后才创建测试项目。指定 provider 初始处于 `loading` 时每秒再查询一次，最多共查 10 次。仅 `available` 放行，缺失或其他状态立即失败。只关闭本次确认启动的实例。条件不符即失败，实例身份不明时销毁一次性系统，不操作生产 daemon。
+
+在空目标清单和已有自定义项目两组中，核对主仓项目增量分别为 1 和 0。保留对照工作区，两个同名 run 具有不同标题和 ID。逐阶段比对 Agent 的 `pwd -P`、本轮标识、inspect、清单及状态。记录暂停、熔断、排队、恢复时的可见集合，再确认 A 合入仅余 B，B 监督中止后增量为空。阶段提示、暂停事件、SCM 合入与监督子进程负载由夹具提供，真实适配器及监督中止回调参与验收。将脱敏结果存入运行目录的 `paseo-integration.md` 和 `logs/`，注明版本、基线、各阶段 ID、目录、回调对象及未验证项。新版本需重新核对参数、回执和清单字段再更新验收版本，无法确认兼容时停止派发。

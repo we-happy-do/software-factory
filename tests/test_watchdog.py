@@ -321,6 +321,9 @@ class TestWatchdog(unittest.TestCase):
                 write_worker_pid=True,
                 write_supervisor_pid=True,
             )
+            running = store_dead.load_state()
+            running.active_agent = models.ActiveAgentRef("running-agent", State.IMPLEMENTING)
+            store_dead.save_state(running)
             store_frozen_dead = _make_run(
                 repo_dir,
                 "run-frozen-dead",
@@ -349,6 +352,7 @@ class TestWatchdog(unittest.TestCase):
                 self.assertEqual(dead_state.state, State.ESCALATED)
                 assert dead_state.escalation is not None
                 self.assertEqual(dead_state.escalation.code, "WORKER_DEAD")
+                self.assertEqual(dead_state.active_agent, running.active_agent)
                 self.assertTrue((store_dead.run_dir / "escalation-report.md").is_file())
                 self.assertFalse((store_dead.run_dir / WORKER_PID_FILE).exists())
                 self.assertFalse((store_dead.run_dir / SUPERVISOR_PID_FILE).exists())

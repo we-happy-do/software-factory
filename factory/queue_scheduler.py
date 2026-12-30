@@ -135,7 +135,7 @@ def enqueue_run(
     if state.state != State.QUEUED:
         assert_transition(state.state, State.QUEUED)
     nxt = copy.deepcopy(state)
-    nxt.state, nxt.active_agent, nxt.phase_wait = State.QUEUED, None, None
+    nxt.state, nxt.phase_wait = State.QUEUED, None
     if depends_on is not None:
         nxt.depends_on = merge_depends_on(state.depends_on, depends_on)
     nxt.queued_at = state.queued_at if (state.state == State.QUEUED and state.queued_at) else ts
@@ -179,7 +179,7 @@ def park_resumed_in_queue(
     nxt = copy.deepcopy(resumed_state)
     nxt.state = State.QUEUED
     nxt.resume_target_state = target_state
-    nxt.queued_at, nxt.queue_block_reason, nxt.active_agent, nxt.phase_wait, nxt.updated_at = ts, block_reason, None, None, ts
+    nxt.queued_at, nxt.queue_block_reason, nxt.phase_wait, nxt.updated_at = ts, block_reason, None, ts
     entry: dict[str, Any] = {
         "from": paused_state.state.value,
         "to": State.QUEUED.value,
@@ -210,7 +210,7 @@ def activate_queued_resume(state: RunState) -> RunState:
     assert_transition(State.QUEUED, target)
     nxt = copy.deepcopy(state)
     nxt.state = target
-    nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = nxt.active_agent = nxt.phase_wait = None
+    nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = nxt.phase_wait = None
     nxt.history.append(
         {"from": State.QUEUED.value, "to": target.value, "event": "activate_queued_resume"}
     )

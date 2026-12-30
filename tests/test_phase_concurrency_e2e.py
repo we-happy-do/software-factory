@@ -1352,7 +1352,7 @@ class TestPhaseConcurrencyE2E(unittest.TestCase):
                 store, repo_cfg, _StubRunner(lambda *_: {}), _GitBackedSCM(origin_bare, tmp),
                 queue_dir=queue_dir, phase_locks=phase_locks,
             )
-            with mock.patch("factory.engine._utc_now_iso", return_value="2026-12-29T10:00:03Z"):
+            with mock.patch("factory.engine_cleanup._utc_now_iso", return_value="2026-12-29T10:00:03Z"):
                 aborted = eng.abort("user requested abort")
             self.assertEqual(aborted.concurrency_metrics.group_lock_wait_sec, 3)
             self.assertEqual(aborted.state, State.ABORTED)

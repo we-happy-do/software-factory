@@ -35,6 +35,7 @@ from factory.machine import (
     validate_commit_message,
 )
 from factory.models import (
+    ActiveAgentRef,
     BudgetsConfig,
     CIStatus,
     CSRResolveOutcome,
@@ -680,6 +681,21 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(merged.state, State.MERGED)
         with self.assertRaises(InvalidTransitionError):
             on_aborted(merged)
+
+    def test_resume_cannot_skip_an_inflight_verify_agent(self):
+        state = RunState("run", "repo", State.VERIFYING, worktree_path="/wt", branch="branch",
+                         verify_substep=VerifySubstep.AUDIT_AND_WIKI)
+        state.active_agent = ActiveAgentRef("A", state.state, state.verify_substep)
+        paused = escalate(state, "WORKER_CRASHED", "crash", [])
+        with self.assertRaises(ValueError):
+            apply_resume(paused, RepoConfig("repo", "/repo"), reverify=True)
+
+    def test_resume_rejects_changed_inflight_substep(self):
+        state = RunState("run", "repo", State.VERIFYING, verify_substep=VerifySubstep.GATES)
+        state.active_agent = ActiveAgentRef("A", state.state, VerifySubstep.AUDIT_AND_WIKI)
+        paused = escalate(state, "WORKER_DEAD", "dead", [])
+        with self.assertRaises(ValueError):
+            apply_resume(paused, RepoConfig("repo", "/repo"))
 
     def test_resume_semantics_waiting_human_and_escalated(self) -> None:
         cfg = _make_repo_cfg(max_review_rounds=3)

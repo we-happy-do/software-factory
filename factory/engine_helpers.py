@@ -29,7 +29,7 @@ from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter, SCMError
-from factory.states import ReverifyOrigin, State
+from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
 
 _SLUG_RE = re.compile(r"[^a-z0-9._/-]+")
@@ -68,9 +68,19 @@ def write_scope_input(store: RunStore, state: RunState, stem: str, repairing: bo
     return str((store.prompts_dir / name).absolute())
 
 
+def dispatch_round(state: RunState, stage: State, substep: VerifySubstep | None, fallback: int) -> int:
+    active, pending = state.active_agent, state.pending_dispatch
+    if active and (active.state, active.substep) == (stage, substep) and 0 < active.round_num <= fallback:
+        return active.round_num
+    if pending and (pending.stage, pending.substep) == (stage, substep):
+        return pending.round_num
+    return fallback
+
+
 def stage_attempt_num(state: RunState, stage: State) -> int:
     """Deterministic 1-based attempt count for `stage` (stable across crash recovery)."""
-    return sum(1 for entry in state.history if entry.get("from") == stage.value) + 1
+    fallback = sum(1 for entry in state.history if entry.get("from") == stage.value) + 1
+    return dispatch_round(state, stage, None, fallback)
 
 
 def wt_path(state: RunState) -> Path:
