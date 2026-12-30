@@ -477,6 +477,7 @@ def _seed_frozen_run(
             frozen_by="human",
             frozen_at="2026-12-28T10:05:00Z",
         ),
+        risk_tier="tier_b",
         ui_touched=ui_touched,
         acceptance_criteria=["Toolbar renders presets cleanly at 1280x800 and 1920x1080"],
     )
@@ -772,21 +773,21 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             messages = [msg for _, msg, _ in runner.sent_messages]
             self.assertEqual([msg.split()[1] for msg in messages],
-                             ["PROGRESS"] * 5 + ["WAITING_HUMAN"] + ["PROGRESS"] * 11 + ["MERGED"])
-            self.assertIn("所需决定", messages[5])
-            self.assertIn("主体：人工", messages[5])
+                             ["PROGRESS"] * 4 + ["WAITING_HUMAN"] + ["PROGRESS"] * 11 + ["MERGED"])
+            self.assertIn("所需决定", messages[4])
+            self.assertIn("主体：人工", messages[4])
             self.assertIn("主体：已结束", messages[-1])
             self.assertNotIn("等待复验", messages[-1])
             self.assertIn("| 审查整改 | ✅ 已修改 |", messages[-1])
-            self.assertIn("| 全量复验 | 🔄 进行中 |", messages[7])
-            labels = ["规划", "开发", "初验", "第一轮审查", "审查整改", "审查整改", "审查整改",
+            self.assertIn("| 全量复验 | 🔄 进行中 |", messages[6])
+            labels = ["开发", "初验", "第一轮审查", "审查整改", "审查整改", "审查整改",
                       "全量复验", "本地修复", "全量复验", "第二轮审查", "远端 CI", "CI 修复",
                       "全量复验", "第三轮审查", "远端 CI", "合入终检", "最终合入"]
             for i, (msg, label) in enumerate(zip(messages, labels, strict=True)):
-                status = "⏸" if i == 5 else "✅ 已合入" if i == 17 else "🔄"
+                status = "⏸" if i == 4 else "✅ 已合入" if i == 16 else "🔄"
                 self.assertIn(f"| {label} | {status}", msg)
-                self.assertIn(label if i < 17 else "已合入", msg.splitlines()[0])
-                used = [0, int(i >= 4), int(i >= 8), int(i >= 12), 0]
+                self.assertIn(label if i < 16 else "已合入", msg.splitlines()[0])
+                used = [0, int(i >= 3), int(i >= 7), int(i >= 11), 0]
                 for name, count, limit in zip(("开发返工", "审查返工", "本地修复", "CI 修复", "变基"),
                                               used, (2, 3, 2, 2, 2), strict=True):
                     self.assertIn(f"| {name} | {count} / {limit} |", msg)
@@ -859,7 +860,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(escalated.state, State.ESCALATED)
             self.assertIsNotNone(escalated.escalation)
             self.assertEqual(escalated.escalation.code, "INVALID_STAGE_OUTPUT")
-            self.assertEqual(escalated.escalation.paused_from_state, State.PLANNING)
+            self.assertEqual(escalated.escalation.paused_from_state, State.IMPLEMENTING)
             self.assertIsNone(escalated.active_agent)
             self.assertTrue(escalated.escalation.evidence_paths)
             log_file = Path(escalated.escalation.evidence_paths[0])
@@ -1395,7 +1396,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             final_state = engine.run_until_pause()
             self.assertEqual(final_state.state, State.MERGED)
-            self.assertEqual(len(runner.sent_messages), 7)
+            self.assertEqual(len(runner.sent_messages), 6)
             caller_id, msg, behavior = runner.sent_messages[-1]
             self.assertEqual(caller_id, "agt-caller-1")
             self.assertEqual(behavior, "queue")
@@ -1421,8 +1422,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             final_state = engine.run_until_pause()
             self.assertEqual(final_state.state, State.MERGED)
-            self.assertEqual(len(runner.sent_messages), 7)
-            pr_caller, pr_msg, pr_beh = runner.sent_messages[3]
+            self.assertEqual(len(runner.sent_messages), 6)
+            pr_caller, pr_msg, pr_beh = runner.sent_messages[2]
             merge_caller, merge_msg, merge_beh = runner.sent_messages[-1]
             self.assertEqual((pr_caller, pr_beh), ("agt-caller-2", "queue"))
             self.assertEqual((merge_caller, merge_beh), ("agt-caller-2", "queue"))
@@ -1546,7 +1547,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             self.assertEqual(final_state.state, State.MERGED)
             self.assertTrue((store.run_dir / "delivery-report.md").is_file())
-            self.assertEqual(len(runner.sent_messages), 7)
+            self.assertEqual(len(runner.sent_messages), 6)
             notify_log = store.logs_dir / "notify.log"
             self.assertTrue(notify_log.is_file())
             log_text = notify_log.read_text(encoding="utf-8")
@@ -1992,7 +1993,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             final_state = engine.run_until_pause()
             self.assertEqual(final_state.state, State.MERGED)
-            self.assertEqual(runner.launch_count_for_stage("verifying_audit"), 1)
+            self.assertEqual(runner.launch_count_for_stage("verifying_audit"), 0)
 
     def test_pre_verify_rebase_no_net_changes_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-preverify-nochange-") as td:
@@ -3074,7 +3075,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             send_threads[0].join(2)
             self.assertFalse(send_threads[0].is_alive())
             self.assertEqual(len(runner_a.sent_messages), 2)
-            self.assertIn("dropped=1", (store.logs_dir / "notify.log").read_text(encoding="utf8"))
+            self.assertIn("dropped=0", (store.logs_dir / "notify.log").read_text(encoding="utf8"))
 
         # Subcase B: runner.wait raises RunnerError after a failed progress send -> stop(), ESCALATED, cancel future
         with tempfile.TemporaryDirectory(prefix="factory-e2e-hb-rerr-") as td:
@@ -3141,7 +3142,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIn("paseo progress unavailable", log_text)
 
             self.assertEqual([msg.split()[1] for _, msg, _ in runner_b.sent_messages],
-                             ["PROGRESS", "PROGRESS", "ESCALATED"])
+                             ["PROGRESS", "ESCALATED"])
 
     def test_e2e_remote_merge_conflict_compensates_and_merges_with_report(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-conflict-comp-") as td:
@@ -3786,7 +3787,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
                 self.assertEqual(final_state.state, State.MERGED)
                 stages_seen = [spec.labels["factory_stage"] for _, spec in runner.launches]
-                self.assertEqual(stages_seen, ["planning", "implementing", "verifying_audit", "reviewing"])
+                self.assertEqual(stages_seen, ["implementing", "reviewing"])
                 for _, spec in runner.launches:
                     self.assertEqual(spec.origin_agent_id, origin_id, f"stage={spec.labels['factory_stage']} ({label})")
 

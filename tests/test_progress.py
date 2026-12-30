@@ -114,13 +114,13 @@ class ProgressTests(unittest.TestCase):
 
     def test_resume_event_skips_unfinished_dispatch(self):
         cfg = self.cfg
-        planning = machine.start_planning(RunState(run_id="run", repo_name="test", state=State.WORKSPACE_READY))
+        impl = machine.start_planning(RunState(run_id="run", repo_name="test", state=State.WORKSPACE_READY))
         for active, pending in (
-            (ActiveAgentRef("A", State.PLANNING), None),
-            (None, PendingDispatch("t", State.PLANNING, None, 1, "test", "original.json", receipt_agent_id="A")),
+            (ActiveAgentRef("A", State.IMPLEMENTING), None),
+            (None, PendingDispatch("t", State.IMPLEMENTING, None, 1, "test", "original.json", receipt_agent_id="A")),
             (None, None),
         ):
-            state = replace(planning, active_agent=active, pending_dispatch=pending)
+            state = replace(impl, active_agent=active, pending_dispatch=pending)
             paused = machine.escalate(state, "WORKER_CRASHED", "crash", [])
             self.assertEqual(select_event(paused, cfg), "ESCALATED")
             resumed = machine.apply_resume(paused, cfg)

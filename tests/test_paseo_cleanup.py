@@ -45,7 +45,7 @@ class CleanupTests(unittest.TestCase):
         return out
 
     def pause(self):
-        self.h.set_behavior({"needs_human_once": [self.rid + ":planning"]})
+        self.h.set_behavior({"needs_human_once": [self.rid + ":implementing"]})
         self.assertEqual(self.cli("run")["state"], "WAITING_HUMAN")
         state = self.store.load_state()
         self.assertEqual(state.paseo_workspace.archive_status, "pending")
@@ -113,7 +113,7 @@ class CleanupTests(unittest.TestCase):
         aid, = state.paseo_workspace.agent_ids
         path = self.h.state_dir / "agents" / (aid + ".json")
         path.write_text(json.dumps(dict(json.loads(path.read_text()), status="running")))
-        state.active_agent = ActiveAgentRef(aid, State.PLANNING)
+        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
         self.store.save_state(state)
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         runner = PaseoRunner(binary=str(self.h.bin_dir / "paseo"))
@@ -137,7 +137,7 @@ class CleanupTests(unittest.TestCase):
         aid, = state.paseo_workspace.agent_ids
         path = self.h.state_dir / "agents" / (aid + ".json")
         path.write_text(json.dumps(dict(json.loads(path.read_text()), status="running")))
-        state.active_agent = ActiveAgentRef(aid, State.PLANNING)
+        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
         self.store.save_state(state)
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         with self.store.acquire_lock(), patch.dict(os.environ, self.h.make_env(), clear=True), patch.object(
@@ -197,7 +197,7 @@ class CleanupTests(unittest.TestCase):
     def start_supervised(self):
         ready = self.base / "ready"
         gate = dict(ready_file=str(ready), release_file=str(self.base / "release"))
-        self.h.set_behavior({"wait_gates": {self.rid + ":planning": gate}})
+        self.h.set_behavior({"wait_gates": {self.rid + ":implementing": gate}})
         self.cli("run", "--detach")
         self.h.wait_for_file(ready)
         return int((self.directory / "supervisor.pid").read_text())
@@ -619,7 +619,7 @@ class CleanupTests(unittest.TestCase):
         if running:
             meta["status"] = "running"
             path.write_text(json.dumps(meta))
-            state.active_agent = ActiveAgentRef(aid, State.PLANNING)
+            state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
             self.store.save_state(state)
         command = runner._workspace_command
 
@@ -672,7 +672,7 @@ class CleanupTests(unittest.TestCase):
         state = self.pause()
         aid = state.paseo_workspace.agent_ids[0]
         state.paseo_workspace = None
-        state.active_agent = ActiveAgentRef(aid, State.PLANNING)
+        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
         self.store.save_state(state)
         self.cli("abort")
         self.assertTrue(Path(state.worktree_path).exists())

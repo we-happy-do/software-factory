@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import re
 import secrets
@@ -19,7 +20,6 @@ from factory import (
     cli_parser,
     cmd_runner,
     context_pack,
-    delivery_cli,
     doctor,
     git_ops,
     machine,
@@ -57,7 +57,7 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
-    sys.stdout.write(delivery_cli.format_json(payload))
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
@@ -451,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code and emitting compact JSON stdout."""
     try:
         args = build_parser().parse_args(argv)
-        direct = {"overview": overview.run_overview, "doctor": _cmd_doctor, "delivery-freeze": delivery_cli.run_delivery, "delivery-preview": delivery_cli.run_delivery}
+        direct = {"overview": overview.run_overview, "doctor": _cmd_doctor}
         if args.command in direct:
             rc, payload = direct[args.command](args)
             _emit_json(payload)

@@ -1284,7 +1284,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             events,
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
         for ev in events:
             self.assertEqual(ev["env_paseo_host"], selectors.get("PASEO_HOST"))
@@ -1325,7 +1325,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             events,
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_03_batch_dispatch_and_concurrent_multi_task_isolation(self) -> None:
@@ -1353,8 +1353,8 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         harness.set_behavior(
             {
                 "wait_gates": {
-                    f"{run_a}:planning": {"ready_file": str(ready_a), "release_file": str(release_all)},
-                    f"{run_b}:planning": {"ready_file": str(ready_b), "release_file": str(release_all)},
+                    f"{run_a}:implementing": {"ready_file": str(ready_a), "release_file": str(release_all)},
+                    f"{run_b}:implementing": {"ready_file": str(ready_b), "release_file": str(release_all)},
                 }
             }
         )
@@ -1383,12 +1383,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             events_a,
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
         self._assert_all_stages_bound(
             events_b,
             expected_origin="dialogue-beta",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
         for ev in harness.read_run_events():
             self.assertNotEqual(ev["env_paseo_agent_id"], "dialogue-gamma")
@@ -1417,7 +1417,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         harness.set_behavior(
             {
                 "wait_gates": {
-                    f"{run_b}:planning": {"ready_file": str(ready_b), "release_file": str(release_b)},
+                    f"{run_b}:implementing": {"ready_file": str(ready_b), "release_file": str(release_b)},
                 }
             }
         )
@@ -1447,12 +1447,12 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_b),
             expected_origin="dialogue-beta",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_05_dependency_blocked_auto_relay_on_upstream_merged(self) -> None:
@@ -1501,7 +1501,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_06_manual_queue_dispatch_from_another_dialogue(self) -> None:
@@ -1556,7 +1556,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_07_cross_dialogue_resume_notifications_and_progress(self) -> None:
@@ -1582,7 +1582,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                     paseo_agent_id="dialogue-alpha",
                     paseo_workspace_id="ws-alpha",
                 )
-                harness.set_behavior({"needs_human_once": [f"{run_a}:planning"]})
+                harness.set_behavior({"needs_human_once": [f"{run_a}:implementing"]})
 
                 rc_pause, out_pause = harness.invoke_cli(
                     ["run", "--run", str(dir_a), "--config", str(cfg_path)],
@@ -1629,7 +1629,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                 self._assert_all_stages_bound(
                     post_resume_runs,
                     expected_origin="dialogue-alpha",
-                    min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+                    min_stages={"implementing", "reviewing"},
                 )
 
                 post_resume_sends = harness.read_send_events(run_a)[pre_resume_send_count:]
@@ -1667,9 +1667,9 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         release_b = tmp_path / "release-b"
         harness.set_behavior(
             {
-                "needs_human_once": [f"{run_a}:planning"],
+                "needs_human_once": [f"{run_a}:implementing"],
                 "wait_gates": {
-                    f"{run_b}:planning": {"ready_file": str(ready_b), "release_file": str(release_b)},
+                    f"{run_b}:implementing": {"ready_file": str(ready_b), "release_file": str(release_b)},
                 },
             }
         )
@@ -1708,7 +1708,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertTrue(out_res.get("queued"), out_res)
         self.assertEqual(out_res["state"], State.QUEUED.value)
         queued_state = RunStore(dir_a).load_state()
-        self.assertEqual(queued_state.resume_target_state, State.PLANNING)
+        self.assertEqual(queued_state.resume_target_state, State.IMPLEMENTING)
         self.assertEqual(queued_state.management_mode, "project")
         self.assertIs(queued_state.archive_agent_on_done, False)
 
@@ -1724,7 +1724,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             resumed_events,
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_09_abnormal_supervisor_crash_relay(self) -> None:
@@ -1751,9 +1751,9 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         harness.set_behavior(
             {
                 "wait_gates": {
-                    f"{run_b}:planning": {"ready_file": str(ready_b), "release_file": str(release_b)},
+                    f"{run_b}:implementing": {"ready_file": str(ready_b), "release_file": str(release_b)},
                 },
-                "crash_worker_on_wait": [f"{run_b}:planning"],
+                "crash_worker_on_wait": [f"{run_b}:implementing"],
             }
         )
 
@@ -1780,10 +1780,10 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertIsNotNone(b_final["active_agent"])
         ref = b_final["active_agent"]
         self.assertEqual(ref["round_num"], 1)
-        self.assertEqual(ref["result_path"], str(dir_b / "results/planning-r1.json"))
+        self.assertEqual(ref["result_path"], str(dir_b / "results/implementing-r1.json"))
         self.assertEqual((b_final.get("escalation") or {}).get("code"), "WORKER_CRASHED")
         harness.wait_for_run_settled(dir_a, {State.MERGED})
-        harness.set_behavior({"needs_human_once": [f"{run_b}:planning"]})
+        harness.set_behavior({"needs_human_once": [f"{run_b}:implementing"]})
         store = RunStore(dir_b)
         paused = store.load_state()
         from factory.machine import apply_resume
@@ -1800,7 +1800,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_10a_unbound_or_blank_origin_with_notify_agent_never_infers_origin(self) -> None:
@@ -1830,7 +1830,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin=None,
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
         sends = harness.read_send_events(run_a)
         self.assertTrue(any(ev["event"] == "MERGED" and ev["target_agent_id"] == "notify-x" for ev in sends), sends)
@@ -1861,7 +1861,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             harness.read_run_events(run_a),
             expected_origin=None,
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_10c_unresolvable_origin_agent_id_escalates_without_fallback(self) -> None:
@@ -1901,7 +1901,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         run_a, dir_a, _ = harness.init_and_freeze(
             "repo-a", "Transient retry task", cfg_path, paseo_agent_id="dialogue-alpha"
         )
-        harness.set_behavior({"transient_fail_counts": {f"{run_a}:planning": 2}})
+        harness.set_behavior({"transient_fail_counts": {f"{run_a}:implementing": 2}})
 
         rc, out = harness.invoke_cli(
             ["run", "--run", str(dir_a), "--config", str(cfg_path)],
@@ -1912,7 +1912,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertEqual(out["state"], State.MERGED.value)
 
         events = harness.read_run_events(run_a)
-        planning_events = [ev for ev in events if ev["stage"] == "planning"]
+        planning_events = [ev for ev in events if ev["stage"] == "implementing"]
         self.assertEqual(len({e["dispatch"] for e in planning_events}), 1)
         self.assertIsNotNone(RunStore(dir_a).load_state().paseo_workspace)
         self.assertEqual(len(RunStore(dir_a).load_state().paseo_workspace.agent_ids), len(events)-2)
@@ -1921,7 +1921,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             events,
             expected_origin="dialogue-alpha",
-            min_stages={"planning", "implementing", "verifying_audit", "reviewing"},
+            min_stages={"implementing", "reviewing"},
         )
 
     def test_10e_existing_active_agent_continuation_skips_paseo_run(self) -> None:
@@ -1948,9 +1948,10 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             prepare_worktree(repo_a, run_a, branch, "main")
         else:
             _run_git(repo_a, "worktree", "add", "-b", branch, str(wt_dir), "main")
+        (wt_dir / "feature.txt").write_text("preexisting change\n", encoding="utf-8")
 
         pre_agent_id = f"ag-preexisting-{run_a}"
-        result_path = dir_a / "results" / "planning-r1.json"
+        result_path = dir_a / "results" / "implementing-r1.json"
         result_path.parent.mkdir(parents=True, exist_ok=True)
         result_path.write_text(
             json.dumps(
@@ -1970,7 +1971,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
                 {
                     "agent_id": pre_agent_id,
                     "run_id": run_a,
-                    "stage": "planning",
+                    "stage": "implementing",
                     "round": "1",
                     "cwd": str(wt_dir),
                     "result_path": str(result_path),
@@ -1982,13 +1983,13 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
 
         store = RunStore(dir_a)
         st = store.load_state()
-        st.state = State.PLANNING
+        st.state = State.IMPLEMENTING
         st.worktree_path = str(wt_dir)
         st.branch = branch
         st.created_worktree_by_factory = True
         st.active_agent = ActiveAgentRef(
             agent_id=pre_agent_id,
-            state=State.PLANNING,
+            state=State.IMPLEMENTING,
             substep=None,
             round_num=1,
             provider="better-paseo-antigravity",
@@ -2012,7 +2013,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         )
         run_events = harness.read_run_events(run_a)
         self.assertFalse(
-            any(ev["stage"] == "planning" for ev in run_events),
+            any(ev["stage"] == "implementing" for ev in run_events),
             f"Expected NO paseo run for reused planning stage, got {run_events}",
         )
         if not proven:
@@ -2023,7 +2024,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self._assert_all_stages_bound(
             run_events,
             expected_origin="dialogue-alpha",
-            min_stages={"implementing", "verifying_audit", "reviewing"},
+            min_stages={"reviewing"},
         )
 
 

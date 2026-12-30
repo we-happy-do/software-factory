@@ -260,10 +260,10 @@ class TestGroupConcurrency(unittest.TestCase):
         stages = self._sync(2)
         workers = [self._start(rid, stages=stages, setup=True, ui=True) for rid in ("CodeLens", "TraceBoard")]
         self._joined(*workers)
-        events = [stages[1].get(timeout=_TIMEOUT) for _ in range(8)]
+        events = [stages[1].get(timeout=_TIMEOUT) for _ in range(6)]
         self.assertCountEqual(events, [
             (rid, state) for rid in ("CodeLens", "TraceBoard")
-            for state in ("PLANNING", "IMPLEMENTING", "REVIEWING", "CI_WAITING")
+            for state in ("IMPLEMENTING", "REVIEWING", "CI_WAITING")
         ])
         self._assert_free()
 

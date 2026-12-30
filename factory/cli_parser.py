@@ -3,7 +3,7 @@
 import argparse
 from typing import Any
 
-from factory import delivery_cli, models
+from factory import models
 
 
 def register_commands(parser: argparse.ArgumentParser) -> None:
@@ -59,4 +59,3 @@ def register_commands(parser: argparse.ArgumentParser) -> None:
         qp = qsub.add_parser(qname, help=qhelp)
         for flag, kw in qargs:
             qp.add_argument(flag, **kw)
-    delivery_cli.register_delivery(sub)

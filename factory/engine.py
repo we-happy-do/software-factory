@@ -126,6 +126,7 @@ class FactoryEngine(StageDispatcher):
             state, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
             status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary,
             evidence_paths=[str(res_path)], repo_cfg=self.repo_cfg, failure_summary=parsed.summary,
+            ui_touched=intake.ui_touched,
         )
 
     def _handle_reviewing(self, intake: IntakeSpec, state: RunState) -> RunState:

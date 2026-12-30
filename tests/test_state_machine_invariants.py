@@ -206,10 +206,11 @@ class TestStateMachineInvariants(unittest.TestCase):
             intake=_make_intake(frozen=True),
         )
         self.assertEqual(ready.state, State.WORKSPACE_READY)
-        planning = start_planning(ready)
-        self.assertEqual(planning.state, State.PLANNING)
+        impl_direct = start_planning(ready)
+        self.assertEqual(impl_direct.state, State.IMPLEMENTING)
+        legacy_planning = RunState(run_id=ready.run_id, repo_name=ready.repo_name, state=State.PLANNING)
         impl = on_planning_done(
-            planning,
+            legacy_planning,
             commit_message="feat(table): add filter preset toolbar",
             tree_fp="tree0",
         )
@@ -225,8 +226,8 @@ class TestStateMachineInvariants(unittest.TestCase):
             last_stage_tree_fp="tree0",
         )
 
-        # First implementing succeeds -> VERIFYING(AUDIT_AND_WIKI)
-        v1 = on_implementing_done(state, tree_fp="tree1")
+        # First implementing with UI succeeds -> VERIFYING(AUDIT_AND_WIKI)
+        v1 = on_implementing_done(state, tree_fp="tree1", ui_touched=True)
         self.assertEqual(v1.state, State.VERIFYING)
         self.assertEqual(v1.verify_substep, VerifySubstep.AUDIT_AND_WIKI)
 
@@ -249,7 +250,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(stagnant.escalation.code, "NO_PROGRESS")
 
         # Retry with new tree_fp succeeds -> fail again (round 2)
-        v2 = on_implementing_done(retry1, tree_fp="tree2")
+        v2 = on_implementing_done(retry1, tree_fp="tree2", ui_touched=True)
         retry2 = on_verifying_step_done(
             v2,
             substep=VerifySubstep.AUDIT_AND_WIKI,
@@ -261,7 +262,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(retry2.budgets.dev_fix_rounds, 2)
 
         # Third failure exceeds max_dev_fix_rounds -> BUDGET_EXHAUSTED
-        v3 = on_implementing_done(retry2, tree_fp="tree3")
+        v3 = on_implementing_done(retry2, tree_fp="tree3", ui_touched=True)
         exhausted = on_verifying_step_done(
             v3,
             substep=VerifySubstep.AUDIT_AND_WIKI,
@@ -1524,139 +1525,24 @@ class TestStateMachineInvariants(unittest.TestCase):
         validate_design_doc(_VALID_DESIGN_MD)
         validate_design_doc(chinese_and_compact_slash)
 
-    def test_validate_design_doc_rejects_missing_sections(self) -> None:
-        incomplete = """# Incomplete Design
-
-## Intent
-Some intent.
-
-## Goals / Non-Goals
-Some goals.
-
-## What's Left to the Builder
-Builder details.
-"""
-        with self.assertRaises(ValueError) as ctx:
-            validate_design_doc(incomplete)
-        msg = str(ctx.exception)
-        self.assertIn("Constraints", msg)
-        self.assertIn("Approaches", msg)
-
+    def test_validate_design_doc_rejects_empty_or_comment_only_design(self) -> None:
         with self.assertRaises(ValueError):
             validate_design_doc("   \n\t  ")
         bad_text: Any = None
         with self.assertRaises(ValueError):
             validate_design_doc(bad_text)
+        comment_only = "<!--\n## Intent\nPlaceholder intent.\n-->\n   "
+        with self.assertRaises(ValueError):
+            validate_design_doc(comment_only)
 
-        # freeze_design also enforces validate_design_doc
         designing = begin_design(RunState(run_id="r1", repo_name="traceboard", state=State.INTAKE))
-        with self.assertRaises(ValueError) as freeze_ctx:
+        with self.assertRaises(ValueError):
             freeze_design(
                 designing,
-                _make_intake(frozen=False),
+                _make_intake(frozen=False, risk_tier="tier_b"),
                 frozen_at="2026-12-28T10:05:00+08:00",
-                design_text=incomplete,
+                design_text=comment_only,
             )
-        self.assertIn("Approaches", str(freeze_ctx.exception))
-
-    def test_validate_design_doc_rejects_empty_or_comment_only_section(self) -> None:
-        comment_only = """# Design With Empty Constraints
-
-## Intent
-Real intent.
-
-## Goals / Non-Goals
-Real goals.
-
-## Constraints
-
-<!-- todo: fill in later -->
-   <!-- multi-line
-        comment -->
-
-## Approaches
-Approach A vs B.
-
-## What's Left to the Builder
-Builder owns helper names.
-"""
-        with self.assertRaises(ValueError) as ctx:
-            validate_design_doc(comment_only)
-        self.assertIn("Constraints", str(ctx.exception))
-
-    def test_validate_design_doc_ignores_headings_inside_fenced_code_blocks(self) -> None:
-        fenced_fake_heading = """# Design With Fenced Heading
-
-## Intent
-Real intent.
-
-## Goals / Non-Goals
-Real goals.
-
-## Constraints
-Real constraints.
-
-```markdown
-## Approaches
-This heading is inside a fenced code block and must not count.
-```
-
-~~~text
-## What's Left to the Builder
-Also inside a tilde fenced block.
-~~~
-"""
-        with self.assertRaises(ValueError) as ctx:
-            validate_design_doc(fenced_fake_heading)
-        msg = str(ctx.exception)
-        self.assertIn("Approaches", msg)
-        self.assertIn("What's Left to the Builder", msg)
-
-    def test_validate_design_doc_does_not_treat_inline_triple_backticks_as_fence(self) -> None:
-        inline_triple = """# Design With Inline Triple Backticks
-
-## Intent
-```code``` appears at the start of a line as inline code.
-
-## Goals / Non-Goals
-Goals here.
-
-## Constraints
-Constraints here.
-
-## Approaches
-Approach A vs B.
-
-## What's Left to the Builder
-Builder details.
-"""
-        validate_design_doc(inline_triple)
-
-    def test_validate_design_doc_ignores_headings_inside_multiline_html_comment(self) -> None:
-        commented_template = """# Template Wrapped In HTML Comment
-
-<!--
-## Intent
-Placeholder intent.
-
-## Goals / Non-Goals
-Placeholder goals.
-
-## Constraints
-Placeholder constraints.
-
-## Approaches
-Placeholder approaches.
-
-## What's Left to the Builder
-Placeholder builder notes.
--->
-"""
-        with self.assertRaises(ValueError) as ctx:
-            validate_design_doc(commented_template)
-        msg = str(ctx.exception)
-        for sec in REQUIRED_DESIGN_SECTIONS:
-            self.assertIn(sec, msg)
 
     def test_resolving_stage_brief_autonomous_and_semi_auto_modes(self) -> None:
         result_path = "/tmp/run/results/resolving-r1.json"

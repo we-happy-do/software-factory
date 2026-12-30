@@ -207,7 +207,7 @@ class DispatchTests(unittest.TestCase):
         rid, directory, _ = harness.init_and_freeze(
             "target", "Lost response", cfg, paseo_agent_id=None
         )
-        harness.set_behavior({behavior: "planning", "needs_human_once": [rid + ":planning"]})
+        harness.set_behavior({behavior: "implementing", "needs_human_once": [rid + ":implementing"]})
         _, out = harness.invoke_cli(
             ["run", "--run", str(directory), "--config", str(cfg)],
             paseo_agent_id="other",
@@ -236,7 +236,7 @@ class DispatchTests(unittest.TestCase):
         args = ["--run", str(directory), "--config", str(cfg)]
         rc, resumed = harness.invoke_cli(["resume", *args])
         self.assertEqual(rc, 0)
-        self.assertEqual(resumed["state"], "PLANNING")
+        self.assertEqual(resumed["state"], "IMPLEMENTING")
         rc, after = harness.invoke_cli(["run", *args])
         self.assertEqual(rc, 0)
         self.assertEqual(after["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
@@ -245,7 +245,7 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(status["paseo_workspace"]["pending_dispatch"])
         self.assertTrue(status["paseo_workspace"]["recovery"])
         self.assertEqual(len(harness.read_run_events(rid)), 1)
-        self.assertEqual((directory / "results/planning-r1.json").read_bytes(), b"unchanged")
+        self.assertEqual((directory / "results/implementing-r1.json").read_bytes(), b"unchanged")
 
     def test_invalid_binding_blocks_resume(self):
         harness, rid, directory, cfg, out = self._run("normal")

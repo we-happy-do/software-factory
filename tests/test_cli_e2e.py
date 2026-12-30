@@ -1082,55 +1082,44 @@ child.wait()
                 encoding="utf-8",
             )
 
-            # 1. freeze rejects missing sections
+            # 1. freeze rejects empty / comment-only design
             rc_init, out_init, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Incomplete design test"]
+                ["init", "--repo", str(repo_dir), "--title", "Incomplete design test", "--risk-tier", "tier_b"]
             )
             self.assertEqual(rc_init, 0, out_init)
             run_dir = Path(str(out_init["run_dir"]))
 
+            comment_only = tmp_path / "comment-only.md"
+            comment_only.write_text("<!-- placeholder only -->\n   \n", encoding="utf-8")
             rc_f1, out_f1, _ = _invoke_cli(
-                ["freeze", "--run", str(run_dir), "--design-file", str(incomplete_design)]
+                ["freeze", "--run", str(run_dir), "--design-file", str(comment_only)]
             )
             self.assertNotEqual(rc_f1, 0)
             self.assertFalse(out_f1["ok"])
-            self.assertIn("Approaches", str(out_f1.get("message", "")))
 
-            # 2. freeze rejects empty / comment-only section
-            rc_f2, out_f2, _ = _invoke_cli(
-                ["freeze", "--run", str(run_dir), "--design-file", str(empty_section_design)]
+            # 2. pre-frozen intake rejects comment-only design without creating run dir
+            intake_file = tmp_path / "prefrozen-empty.json"
+            intake_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "run_id": "prefrozen-empty",
+                        "target_repo": {"name": "guard-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "title": "Pre-frozen empty",
+                        "risk_tier": "tier_b",
+                        "design": {
+                            "spec_path": str(comment_only),
+                            "frozen": True,
+                            "frozen_by": "policy",
+                        },
+                    }
+                ),
+                encoding="utf-8",
             )
-            self.assertNotEqual(rc_f2, 0)
-            self.assertFalse(out_f2["ok"])
-            self.assertIn("Constraints", str(out_f2.get("message", "")))
-
-            # 3. pre-frozen intake rejects incomplete design without creating run dir
-            for label, dpath, expected_sec in (
-                ("missing", incomplete_design, "Approaches"),
-                ("empty", empty_section_design, "Constraints"),
-            ):
-                intake_file = tmp_path / f"prefrozen-{label}.json"
-                intake_file.write_text(
-                    json.dumps(
-                        {
-                            "schema_version": 1,
-                            "run_id": f"prefrozen-{label}",
-                            "target_repo": {"name": "guard-repo", "root": str(repo_dir), "base_branch": "main"},
-                            "title": f"Pre-frozen {label}",
-                            "design": {
-                                "spec_path": str(dpath),
-                                "frozen": True,
-                                "frozen_by": "policy",
-                            },
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                rc_pf, out_pf, _ = _invoke_cli(["init", "--intake", str(intake_file)])
-                self.assertNotEqual(rc_pf, 0)
-                self.assertFalse(out_pf["ok"])
-                self.assertIn(expected_sec, str(out_pf.get("message", "")))
-                self.assertFalse((repo_dir / ".factory" / "runs" / f"prefrozen-{label}").exists())
+            rc_pf, out_pf, _ = _invoke_cli(["init", "--intake", str(intake_file)])
+            self.assertNotEqual(rc_pf, 0)
+            self.assertFalse(out_pf["ok"])
+            self.assertFalse((repo_dir / ".factory" / "runs" / "prefrozen-empty").exists())
 
     def test_cli_freeze_invalid_design_file_preserves_existing_design(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-cli-freeze-preserve-") as tmp:
@@ -1147,6 +1136,8 @@ child.wait()
                     str(repo_dir),
                     "--title",
                     "Preserve design on failed freeze",
+                    "--risk-tier",
+                    "tier_b",
                     "--design-file",
                     str(valid_design),
                 ]
@@ -1157,7 +1148,7 @@ child.wait()
             self.assertEqual(dest_design.read_text(encoding="utf-8"), valid_content)
 
             bad_design = tmp_path / "bad.md"
-            bad_design.write_text("# Broken\n\n## Intent\nOnly one section.\n", encoding="utf-8")
+            bad_design.write_text("<!-- empty placeholder -->\n   \n", encoding="utf-8")
             rc_f, out_f, _ = _invoke_cli(
                 ["freeze", "--run", str(run_dir), "--design-file", str(bad_design)]
             )

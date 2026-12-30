@@ -67,63 +67,15 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
 
 
 def validate_design_doc(text: str) -> None:
-    """Validate that a design document contains all 5 required H2 sections with non-empty bodies."""
+    """Validate that a design document has non-empty substantive content (excluding HTML comments)."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Design document content must be non-empty before freezing")
-
-    sections: dict[str, list[str]] = {}
-    current_section: str | None = None
-    fence_char: str | None = None
-    fence_len = 0
-    in_html_comment = False
-
+    in_c = False
     for line in text.splitlines():
-        if fence_char is not None:
-            if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
-                fence_char = None
-                fence_len = 0
-            if current_section is not None:
-                sections[current_section].append(line)
-            continue
-
-        if not in_html_comment:
-            fence_match = _FENCE_OPEN_RE.match(line)
-            if fence_match is not None:
-                token = fence_match.group(1)
-                if not (token[0] == "`" and "`" in line[fence_match.end() :]):
-                    fence_char = token[0]
-                    fence_len = len(token)
-                    if current_section is not None:
-                        sections[current_section].append(line)
-                    continue
-
-        visible, in_html_comment = _strip_html_comments_line(line, in_html_comment)
-        heading_match = _H2_HEADING_RE.match(visible)
-        if heading_match is not None:
-            current_section = _normalize_design_heading(heading_match.group(1))
-            sections.setdefault(current_section, [])
-            continue
-
-        if current_section is not None and visible:
-            sections[current_section].append(visible)
-
-    missing: list[str] = []
-    empty: list[str] = []
-    for required in REQUIRED_DESIGN_SECTIONS:
-        if required not in sections:
-            missing.append(required)
-            continue
-        substantive = "\n".join(sections[required]).strip()
-        if not substantive:
-            empty.append(required)
-
-    if missing or empty:
-        details: list[str] = []
-        if missing:
-            details.append(f"missing required sections: {', '.join(missing)}")
-        if empty:
-            details.append(f"empty required sections: {', '.join(empty)}")
-        raise ValueError(f"Invalid design document ({'; '.join(details)})")
+        vis, in_c = _strip_html_comments_line(line, in_c)
+        if vis.strip():
+            return
+    raise ValueError("Design document content must be non-empty before freezing")
 
 
 def stage_config_key(stage: State, substep: VerifySubstep | None = None) -> str:
@@ -178,8 +130,8 @@ def _stage_specific_contract(
         ]
     if stage == State.IMPLEMENTING:
         return [
-            "- 按 `plan.json` 遵循 `test-driven-development`（红灯先行、最小实现）与刚刚好原则完成代码与单测，不为假想需求新增抽象层、跨仓框架或零信任防内鬼协议。",
-            "- 仅修改工作区并执行目标仓快检命令（`check`）；严禁执行 `git commit`、`git push` 或调用 `finishing-a-development-branch`。",
+            "- 依据冻结设计文档与验收标准，自主决定是否按需调用 `writing-plans` 等技能梳理步骤；遵循 `test-driven-development`（红灯先行、最小实现）与刚刚好原则完成代码与单测，不为假想需求新增抽象层、跨仓框架或零信任防内鬼协议。",
+            "- 若改动影响对外行为、配置或命令，顺手按需更新 `docs/wiki/` 与 `wiki:index`；仅修改工作区并执行目标仓快检命令（`check`），严禁执行 `git commit`、`git push` 或调用 `finishing-a-development-branch`。",
             "- 若遇到真正无法自洽的需求歧义，写 `status: \"needs_human\"` 与 `needs_human_reason` 后退出。",
         ]
     if stage_config_key(stage, substep) == "verifying_visual":
@@ -409,15 +361,7 @@ def render_stage_brief(
         }
     contract_block = "\n".join(contract_lines)
     schema_json = json.dumps(schema, ensure_ascii=False, indent=2)
-    output_block = "\n".join(
-        [
-            "## Required JSON Output",
-            f"结束前必须将合法 UTF-8 JSON 写入 `{result_path}`，结构如下：",
-            "```json",
-            schema_json,
-            "```",
-        ]
-    )
+    output_block = f"## Required JSON Output\n结束前必须将合法 UTF-8 JSON 写入 `{result_path}`，结构如下：\n```json\n{schema_json}\n```"
 
     if stage_config_key(stage, substep) == "verifying_visual":
         if not ui_review_ref or not ui_review_ref.strip():
@@ -431,16 +375,7 @@ def render_stage_brief(
         return brief
 
     criteria_lines = [f"- {c}" for c in intake.acceptance_criteria] or ["- （以冻结设计文档为准）"]
-    task_body = "\n".join(
-        [
-            f"**Title**: {intake.title}",
-            f"**Summary**: {intake.summary}",
-            "**Acceptance Criteria**:",
-            *criteria_lines,
-            "**Repo Commands**:",
-            _format_commands_block(repo_cfg),
-        ]
-    )
+    task_body = "\n".join([f"**Title**: {intake.title}", f"**Summary**: {intake.summary}", "**Acceptance Criteria**:", *criteria_lines, "**Repo Commands**:", _format_commands_block(repo_cfg)])
     # Variable sections ordered by priority when trimming to brief_max_bytes:
     # human_decision (highest) -> task context -> failure_summary (truncated first if huge).
     variable_sections: list[tuple[str, str]] = []

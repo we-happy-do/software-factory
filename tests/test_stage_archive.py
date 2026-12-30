@@ -38,7 +38,7 @@ class ArchiveTests(unittest.TestCase):
     setUp = cleanup.CleanupTests.setUp
     cli = cleanup.CleanupTests.cli
 
-    def enable(self, pause="planning", **kwargs):
+    def enable(self, pause="implementing", **kwargs):
         cfg = Path(self.args[-1])
         data = json.loads(cfg.read_text())
         data["defaults"]["runner"]["archive_agent_on_done"] = True
@@ -62,10 +62,10 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(Path(row.result_path).is_file())
 
     def test_retry_is_idempotent(self):
-        self.enable("implementing")
+        self.enable("reviewing")
         self.assertEqual(self.cli("run")["state"], "WAITING_HUMAN")
         call, = self.calls()
-        self.assertEqual(call["state"]["state"], "IMPLEMENTING")
+        self.assertEqual(call["state"]["state"], "VERIFYING")
         self.assertIsNone(call["state"]["active_agent"])
         self.assertEqual(call["state"]["stage_archives"][0]["paseo"], "archiving")
         row = self.store.load_state().stage_archives[0]
@@ -77,7 +77,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(self.h.read_run_events()), 2)
 
     def test_lost_receipt_does_not_repeat(self):
-        self.enable("implementing", lose_stage_ack=True)
+        self.enable("reviewing", lose_stage_ack=True)
         self.cli("run")
         self.assertEqual(self.store.load_state().stage_archives[0].paseo, "uncertain")
         self.cli("abort")
@@ -85,12 +85,12 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
 
     def test_failed_save_preserves_agent(self):
-        self.enable("implementing")
+        self.enable("reviewing")
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         save = self.store.save_state
 
         def fail(st):
-            if st.state == State.IMPLEMENTING:
+            if st.state == State.VERIFYING:
                 raise OSError("storage failed")
             save(st)
 
@@ -111,7 +111,7 @@ class ArchiveTests(unittest.TestCase):
         paused.caller_agent_id = "former-caller"
         self.store.save_state(paused)
         self.cli("resume", "--note", "approved", "--notify-agent", "new-caller")
-        self.enable("implementing")
+        self.enable("reviewing")
         self.cli("run")
         current = self.store.load_state()
         self.assertEqual(set(current.protected_agent_ids), {"former-caller", "new-caller"})
@@ -132,7 +132,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue((self.h.state_dir / (paused.paseo_workspace.workspace_id + ".json")).is_file())
 
     def interrupt(self, after_receipt):
-        self.enable("implementing")
+        self.enable("reviewing")
         cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
         save = self.store.save_state
 

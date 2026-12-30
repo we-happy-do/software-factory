@@ -36,7 +36,6 @@ MODULE_LAYERS: dict[str, str] = {
     # L1: Low-level boundaries & infrastructure (atomic IO/lock, config merge, git ops, cmd runner, notify)
     "factory.store": "L1",
     "factory.queue_store": "L1",
-    "factory.delivery_inputs": "L1",
     "factory.repo_registry": "L1",
     "factory.overview_store": "L1",
     "factory.registry_queue": "L1",
@@ -60,10 +59,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.csr_bridge": "L2",
     "factory.context_pack": "L2",
     "factory.ui_contract": "L2",
-    "factory.delivery_contract": "L2",
-    "factory.delivery_plan": "L2",
-    "factory.delivery_review": "L2",
-    "factory.delivery_scope": "L2",
     "factory.ui_review": "L2",
     # L3: External tool/platform adapters (paseo confined to runner.paseo, gh confined to scm.github)
     "factory.runner": "L3",
@@ -94,7 +89,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.watchdog": "L4",
     "factory.queue_relay": "L4",
     "factory.queue_relay_helpers": "L4",
-    "factory.delivery_cli": "L4",
     "factory.cli": "L4",
     "factory.cli_parser": "L4",
     "factory.cli_stubs": "L4",
