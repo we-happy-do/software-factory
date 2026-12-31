@@ -16,6 +16,7 @@ from factory.notify import log_notify_error, send_desktop_notification
 from factory.progress import build_progress, display_text, render_progress_tables
 from factory.review_budget import (
     build_review_budget_summary,
+    extract_accept_review_events,
     extract_conflict_compensation_events,
 )
 from factory.runner.base import AgentRunner
@@ -66,8 +67,40 @@ def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) ->
     ]
 
 
+def _render_accept_review_lines(state: RunState) -> list[str]:
+    events = extract_accept_review_events(state.history)
+    if not events:
+        return []
+    details_by_fp = {
+        str(d.get("fp") or ""): d
+        for d in state.last_review_blocking_details
+        if isinstance(d, dict) and d.get("fp")
+    }
+    lines = ["", "## 人工接受审查记录"]
+    for ev in events:
+        fps = ", ".join(str(fp) for fp in ev["waived_blocking_fps"]) or "none"
+        lines.append(
+            f"- 人工接受当前审查结果（HEAD `{ev['head_sha']}`）：原因 `{ev['reason']}` | 豁免阻塞指纹 `{fps}`"
+        )
+        if state.last_review_head_sha == ev["head_sha"]:
+            for fp in ev["waived_blocking_fps"]:
+                item = details_by_fp.get(str(fp))
+                if item:
+                    fid = item.get("id") or fp
+                    sev = item.get("severity") or "?"
+                    fpath = item.get("file") or ""
+                    title = item.get("title") or ""
+                    lines.append(f"  - 原始阻塞项 `{fid}` ({sev}) `{fpath}`: {title}")
+    return lines
+
+
 def _format_history_line(idx: int, entry: dict[str, Any]) -> str:
     base = f"{idx}. `{entry.get('from')}` -> `{entry.get('to')}` ({entry.get('event')})"
+    if entry.get("accept_review") is True:
+        fps = ",".join(str(fp) for fp in (entry.get("waived_blocking_fps") or []))
+        sha = entry.get("head_sha") or ""
+        reason = entry.get("accept_review_reason") or ""
+        return f"{base} [accept_review=true, head_sha={sha}, waived_blocking_fps={fps}, reason={reason}]"
     return f"{base} {_format_conflict_comp(entry, bullet=False)}" if "review_budget_compensated" in entry else base
 
 
@@ -105,6 +138,7 @@ def render_delivery_report(
         f"- `rebase_rounds`: {state.budgets.rebase_rounds}",
         "",
         *_render_review_budget_lines(state, repo_cfg),
+        *_render_accept_review_lines(state),
         "",
         "## 状态迁移轨迹",
         *[_format_history_line(i, e) for i, e in enumerate(state.history, 1)],

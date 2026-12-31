@@ -216,6 +216,9 @@ class _Timeline:
             if self.paused_from_merge or self.paused_for_conflict:
                 self.reverify_label = "变基后复验"
             self.invalidate_approvals("恢复后需复验")
+        elif event == "resume" and dst == State.CI_WAITING and entry.get("accept_review"):
+            self.review_approval = len(self.rows)
+            self.rows.append(("人工接受审查", "✅ 已放行，进入 CI"))
         elif edge == ("escalate", State.MERGING, State.ESCALATED):
             if entry.get("code") in _INVALIDATING_MERGE_CODES:
                 self.invalidate_approvals("合入终检受阻，原合入资格不再有效")

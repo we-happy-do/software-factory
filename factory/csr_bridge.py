@@ -103,7 +103,19 @@ def _extract_finding_fp(item: Mapping[str, Any], idx: int) -> str:
     )
 
 
-def _extract_open_blocking_fps(final_data: Mapping[str, Any], strictness: int) -> list[str]:
+def _optional_detail_str(item: Mapping[str, Any], keys: tuple[str, ...], *, upper: bool = False) -> str:
+    for key in keys:
+        val = item.get(key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                return cleaned.upper() if upper else cleaned
+    return ""
+
+
+def _extract_open_blocking(
+    final_data: Mapping[str, Any], strictness: int
+) -> tuple[list[str], list[dict[str, Any]]]:
     selected_key: str | None = None
     raw_findings: Any = None
     for key in _FINDINGS_KEYS:
@@ -113,18 +125,28 @@ def _extract_open_blocking_fps(final_data: Mapping[str, Any], strictness: int) -
             break
 
     if selected_key is None:
-        return []
+        return [], []
     if not isinstance(raw_findings, list):
         raise CSRVerificationError(
             f"Expected list for final_data.{selected_key}, got {type(raw_findings).__name__}"
         )
 
-    fps: set[str] = set()
+    by_fp: dict[str, dict[str, Any]] = {}
     for idx, entry in enumerate(raw_findings):
         item = _require_mapping(entry, f"final_data.{selected_key}[{idx}]")
         if _is_blocking_entry(item, strictness):
-            fps.add(_extract_finding_fp(item, idx))
-    return sorted(fps)
+            fp = _extract_finding_fp(item, idx)
+            if fp not in by_fp:
+                by_fp[fp] = {
+                    "fp": fp,
+                    "id": _optional_detail_str(item, ("id",)),
+                    "file": _optional_detail_str(item, ("file", "path")),
+                    "category": _optional_detail_str(item, ("category",)),
+                    "severity": _optional_detail_str(item, ("severity",), upper=True),
+                    "title": _optional_detail_str(item, ("title",)),
+                }
+    ordered_fps = sorted(by_fp)
+    return ordered_fps, [by_fp[fp] for fp in ordered_fps]
 
 
 def evaluate_csr_review(
@@ -203,7 +225,7 @@ def evaluate_csr_review(
             raise CSRVerificationError(
                 f"CSR artifact strictness mismatch: preflight={pre_strict!r}, final={strictness!r}"
             )
-    open_blocking_fps = _extract_open_blocking_fps(fin_map, strictness)
+    open_blocking_fps, open_blocking_details = _extract_open_blocking(fin_map, strictness)
 
     if merge_allowed and (blocking_total > 0 or open_blocking_fps):
         raise CSRVerificationError(
@@ -227,6 +249,7 @@ def evaluate_csr_review(
         merge_allowed=merge_allowed,
         score=raw_score,
         open_blocking_fps=open_blocking_fps,
+        open_blocking_details=open_blocking_details,
         blocking_count=effective_blocking_count,
         csr_run_dir=_optional_str(res_map, "csr_run_dir", "review_result") or "",
         final_json_path=_optional_str(res_map, "final_json_path", "review_result") or "",
