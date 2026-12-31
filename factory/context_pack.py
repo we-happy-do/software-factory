@@ -103,9 +103,10 @@ def _stage_specific_contract(
         ]
     if stage_config_key(stage, substep) == "verifying_visual":
         return [
-            "- 按需取证与视觉巡检：若截图目录已有命令生成的 PNG，逐张查看；若未配置采集命令或需动态补采，可直接复用业务仓现有 Playwright / 浏览器能力拍图并保存为 `.png` 到下方指定的 UI 截图目录。",
-            "- 严禁修改或污染业务仓 Git 工作区（所有临时截图只能写入运行目录的 UI 截图目录，严禁 `git commit` 或修改仓内文件）。",
-            "- 对照冻结设计文档与验收标准，判定可见界面是否符合预期：通过填 `status: \"passed\"`；发现缺陷填 `status: \"failed\"` 并在 `defects` 列出具体问题；需人工确认填 `status: \"needs_human\"` 与 `needs_human_reason`。",
+            "- 先阅读目标仓 `AGENTS.md` 与仓内验证规范，结合冻结设计文档、验收标准以及相对基线分支的完整变更确定 UI 影响面。",
+            "- 复用目标仓既有验证/浏览器工具按需取证，遵守仓内规定的视口与交互验收要求；除非业务规范或实际影响范围要求，避免全站截图。",
+            "- 逐张查看所拍截图，仅将本次改动相关的非空 `.png` 证据交付至下方指定的 UI 截图目录；严禁修改、提交或污染目标仓 Git 工作区。",
+            "- 对照冻结设计文档与验收标准判定可见界面是否符合预期：通过填 `status: \"passed\"`；发现缺陷填 `status: \"failed\"` 并在 `defects` 列出具体问题；需人工确认填 `status: \"needs_human\"` 与 `needs_human_reason`。",
         ]
     if stage == State.REVIEWING:
         intent_file_arg = shlex.quote(intake.design.spec_path.strip())

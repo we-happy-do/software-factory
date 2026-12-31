@@ -533,7 +533,7 @@ class TestModelsAndProtocols(unittest.TestCase):
                 root="~/code/traceboard",
                 workspace_setup=[["bash", "-lc", "npm ci"]],
                 command_env_template_files=[".env.example"],
-                commands={"check": ["npm", "run", "check"], "ui_evidence": None},
+                commands={"check": ["npm", "run", "check"]},
                 ui_evidence=UIEvidenceConfig(path_globs=["src/ui/**"]),
                 runner=RunnerConfig(provider_modes={"codex": "auto-review"}),
                 stage_skills={"planning": ["writing-plans"]},

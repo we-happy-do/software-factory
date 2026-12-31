@@ -811,6 +811,17 @@ class TestArchitectureGuards(unittest.TestCase):
                 entry["commands"],
                 f"[ARCH-008] repos.{repo_name}.commands 不得包含已废弃的 `pr_commits_check`。",
             )
+            self.assertNotIn(
+                "ui_evidence",
+                entry["commands"],
+                f"[ARCH-008] repos.{repo_name}.commands 不得包含已移除的 `ui_evidence` 预采集命令。",
+            )
+            if isinstance(entry["ui_evidence"], dict):
+                self.assertNotIn(
+                    "output_dir",
+                    entry["ui_evidence"],
+                    f"[ARCH-008] repos.{repo_name}.ui_evidence 不得包含已移除的 `output_dir`。",
+                )
         self.assertEqual(
             repos["traceboard"].get("queue", {}).get("concurrency_group"),
             "heavy-web",

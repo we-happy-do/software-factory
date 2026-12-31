@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +10,6 @@ from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     git_stdout,
-    run_cmd,
     ui_capability_error,
     ui_required,
     wt_path,
@@ -109,28 +106,6 @@ def _validated_ui_dir(run_dir: Path, cp: dict[str, Any]) -> Path:
     return cur
 
 
-def _clear_ui_dir_pngs(ui_dir: Path, run_dir: Path | None = None) -> None:
-    if ui_dir.is_symlink() or not ui_dir.is_dir():
-        return
-    base = ui_dir.resolve()
-    if run_dir is not None:
-        run_root = run_dir.resolve()
-        if base == run_root or not base.is_relative_to(run_root):
-            raise ValueError(f"拒绝清理运行目录外的 UI 截图目录: {ui_dir}")
-    for root, dirnames, filenames in os.walk(ui_dir, followlinks=False):
-        root_path = Path(root)
-        if root_path.is_symlink() or not root_path.resolve().is_relative_to(base):
-            dirnames[:] = []
-            continue
-        dirnames[:] = [d for d in dirnames if not (root_path / d).is_symlink()]
-        for name in filenames:
-            if not name.endswith(".png"):
-                continue
-            target = root_path / name
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-
-
 def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
     if not ui_dir.is_dir():
         return []
@@ -143,54 +118,6 @@ def _collect_valid_pngs(ui_dir: Path, run_dir: Path) -> list[str]:
             raise ValueError(f"UI 截图文件为空或非合法 PNG: {path.name}")
         collected.append(path.relative_to(run_dir).as_posix())
     return collected
-
-
-def _resolve_output_dir(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> Path | None:
-    if not cfg_output_dir:
-        return None
-    src = Path(cfg_output_dir)
-    if not src.is_absolute():
-        src = wt / src
-    if not src.is_dir() or src.resolve() == ui_dir.resolve():
-        return None
-    return src
-
-
-def _snapshot_output_dir_pngs(wt: Path, cfg_output_dir: str | None, ui_dir: Path) -> dict[str, tuple[int, int]]:
-    src = _resolve_output_dir(wt, cfg_output_dir, ui_dir)
-    if src is None:
-        return {}
-    snap: dict[str, tuple[int, int]] = {}
-    for png in sorted(src.rglob("*.png")):
-        if png.is_file() and not png.is_symlink():
-            st = png.stat()
-            snap[png.relative_to(src).as_posix()] = (st.st_mtime_ns, st.st_size)
-    return snap
-
-
-def _sync_output_dir_pngs(
-    wt: Path,
-    cfg_output_dir: str | None,
-    ui_dir: Path,
-    before: dict[str, tuple[int, int]],
-) -> None:
-    src = _resolve_output_dir(wt, cfg_output_dir, ui_dir)
-    if src is None:
-        return
-    for png in sorted(src.rglob("*.png")):
-        if not png.is_file() or png.is_symlink():
-            continue
-        st = png.stat()
-        if st.st_size <= 0:
-            continue
-        rel = png.relative_to(src)
-        if before.get(rel.as_posix()) == (st.st_mtime_ns, st.st_size):
-            continue
-        dst = ui_dir / rel
-        if dst.exists():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(png, dst)
 
 
 def _route_failure(
@@ -217,7 +144,7 @@ def _route_failure(
 
 
 def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
-    """Run optional ui_evidence command, dispatch verifying_visual agent, and validate PNGs."""
+    """Dispatch verifying_visual agent and validate delivered PNGs and clean worktree."""
     wt = wt_path(state)
     if state.ui_checkpoint is None and state.state == State.VERIFYING:
         begin_cycle(ctx, state, state.commit_message or "", required=True)
@@ -253,33 +180,6 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
         ctx.save_state(state)
 
     if cp.get("phase") == "verified":
-        cmd = ctx.repo_cfg.commands.get("ui_evidence")
-        if cmd:
-            log_name = f"ui-{cp['cycle']}.log"
-            out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
-            sync_err: str | None = None
-            _clear_ui_dir_pngs(ui_dir, ctx.store.run_dir)
-            before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
-            ok, err, log_p = run_cmd(
-                ctx, wt, "ui_evidence", log_name, state=state,
-                env_overrides={"FACTORY_UI_OUTPUT_DIR": str(ui_dir.resolve())},
-            )
-            if ok:
-                try:
-                    _sync_output_dir_pngs(wt, out_dir, ui_dir, before)
-                except OSError as exc:
-                    sync_err = f"UI 截图同步失败: {exc}"
-            dirty = _check_clean_worktree(wt, cp["head_sha"])
-            ev = [log_p] if log_p else []
-            if not ok:
-                msg = err or f"ui_evidence failed ({log_name})"
-                if dirty:
-                    msg = f"{msg}；{dirty}"
-                return _route_failure(ctx, state, msg, evidence_paths=ev)
-            if sync_err:
-                return _route_failure(ctx, state, f"{sync_err}；{dirty}" if dirty else sync_err, evidence_paths=ev)
-            if dirty:
-                return _route_failure(ctx, state, dirty, evidence_paths=ev)
         cp["phase"] = "captured"
         ctx.save_state(state)
 

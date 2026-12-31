@@ -7,7 +7,6 @@ import io
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -49,7 +48,6 @@ from factory.scm.github import GitHubAdapter
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore, ensure_factory_excluded
 from scripts import check as check_script
-from tests import ui_fixtures
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -520,7 +518,6 @@ class TestAuditRegressions(unittest.TestCase):
             )
             cfg = _make_repo_cfg(
                 repo,
-                commands={"ui_evidence": [sys.executable, ui_fixtures.__file__, "ok"]},
                 ui_evidence=UIEvidenceConfig(protocol_version=1, embed_in_pr_body=False),
             )
             captured_prompts: list[str] = []

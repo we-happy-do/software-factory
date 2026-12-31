@@ -45,7 +45,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 | 阶段键 | 默认绑定技能（可在 `stage_skills` 覆盖） | 核心职责与无头覆盖约束 |
 | :--- | :--- | :--- |
 | `implementing` | `test-driven-development` | 顶层会话按冻结设计自主决定是否先用 `writing-plans` 拆步，遵循 TDD 与刚刚好原则完成代码、单测、按需同步 `docs/wiki/` 并跑 `check`；失败在 `dev_fix_rounds` 内自动返工；禁 `git commit`/`git push`/`finishing-a-development-branch` |
-| `verifying_visual` | `verification-before-completion` | 初复验共用只读巡检，按仓库计划检查实际 PNG 的区域、状态与可读性，返回逐图事实与逐项覆盖，见[定向协议](./ui-evidence.md) |
+| `verifying_visual` | `verification-before-completion` | 初复验共用，遵循目标仓 `AGENTS.md` 与验证规范按影响面复用仓内工具按需取证、逐张查看并将本次相关 PNG 交付至运行目录，保持工作区干净，见[轻量化 UI 验收](./ui-evidence.md) |
 | `reviewing` | `csr-swarm-review` | 顶层会话调用 `code-swarm-review preflight --intent-file <design.md>` 注入冻结设计稿并运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path`；确需人工决策时可返回 `status: "needs_human"` 转入 `WAITING_HUMAN` |
 | `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |

@@ -434,12 +434,10 @@ def _make_repo_cfg(target_repo: Path, csr_home: Path, *, ui: bool = True) -> Rep
             "verify": ["python3", "scripts/verify.py"],
             "wiki_index_check": ["python3", "scripts/wiki_check.py"],
             "pr_docs_check": ["python3", "scripts/pr_docs_check.py"],
-            "ui_evidence": ["python3", ui_fixtures.__file__, "ok"] if ui else None,
         },
         ui_evidence=UIEvidenceConfig(
             protocol_version=1,
             path_globs=["src/ui/**"],
-            output_dir="test-results/evidence",
             embed_in_pr_body=True,
             upload_strategy="gist_git",
         )

@@ -149,7 +149,6 @@ class BudgetsConfig(SerializableModel):
 @dataclass
 class UIEvidenceConfig(SerializableModel):
     path_globs: list[str] = field(default_factory=list)
-    output_dir: str = "test-results/evidence"
     embed_in_pr_body: bool = False
     upload_strategy: str = "gist_git"
     protocol_version: int | None = None
