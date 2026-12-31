@@ -71,6 +71,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.engine_dispatch": "L4",
     "factory.engine_cleanup": "L4",
     "factory.progress_dispatch": "L4",
+    "factory.caller_title": "L4",
     "factory.reporting": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
@@ -785,6 +786,11 @@ class TestArchitectureGuards(unittest.TestCase):
             hb_interval,
             300,
             "[ARCH-008] defaults.notifications.heartbeat_interval_sec 默认须为 300。",
+        )
+        self.assertIs(
+            defaults_notifications.get("sync_caller_title"),
+            True,
+            "[ARCH-008] defaults.notifications.sync_caller_title 默认须为布尔值 true。",
         )
 
         repos = data["repos"]

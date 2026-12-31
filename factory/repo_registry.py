@@ -175,6 +175,8 @@ def _normalize_repo_layer(layer: Mapping[str, Any]) -> dict[str, Any]:
             out.setdefault("management_mode", notifications["management_mode"])
         if "desktop_notify" in notifications and "desktop_notify" not in out:
             out["desktop_notify"] = notifications["desktop_notify"]
+        if "sync_caller_title" in notifications and "sync_caller_title" not in out:
+            out["sync_caller_title"] = notifications["sync_caller_title"]
         if "paseo_events" in notifications and "paseo_notify_events" not in out:
             out["paseo_notify_events"] = copy.deepcopy(notifications["paseo_events"])
         if "heartbeat_interval_sec" in notifications and "heartbeat_interval_sec" not in out:
@@ -326,6 +328,11 @@ def _build_repo_config(
     for ev in cfg.paseo_notify_events:
         if ev not in VALID_PASEO_NOTIFY_EVENTS:
             raise ConfigError(f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}")
+    if not isinstance(cfg.sync_caller_title, bool):
+        raise ConfigError(
+            f"Invalid notifications.sync_caller_title for {cfg.name!r}: "
+            f"expected bool, got {cfg.sync_caller_title!r}"
+        )
     if (
         isinstance(cfg.heartbeat_interval_sec, bool)
         or not isinstance(cfg.heartbeat_interval_sec, int)

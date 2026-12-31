@@ -246,7 +246,9 @@ def escalate_dead_worker(
             _unlink_pid_if_matches(store.run_dir / SUPERVISOR_PID_FILE)
 
             runner = runner_factory(repo_cfg) if runner_factory is not None else _build_notify_runner(repo_cfg)
-            finalize_run_reports_and_notify(store, repo_cfg, intake, escalated, runner)
+            finalize_run_reports_and_notify(
+                store, repo_cfg, intake, escalated, runner, config_path=config_path
+            )
             return escalated
     except RunLockError:
         return None

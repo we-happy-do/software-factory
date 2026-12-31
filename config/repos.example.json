@@ -69,6 +69,7 @@
     "notifications": {
       "management_mode": "conversation",
       "desktop_notify": true,
+      "sync_caller_title": true,
       "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS"],
       "heartbeat_interval_sec": 300
     }

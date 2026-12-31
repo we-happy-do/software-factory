@@ -102,7 +102,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 }
 ```
 
-默认模板见 [repos.example.json](../../config/repos.example.json)。事件名须属于 `VALID_PASEO_NOTIFY_EVENTS`；旧间隔须为非负整数，布尔值和其他类型均触发 `ConfigError`。
+默认模板见 [repos.example.json](../../config/repos.example.json)。事件名须属于 `VALID_PASEO_NOTIFY_EVENTS`；旧间隔须为非负整数，布尔值和其他类型均触发 `ConfigError`。`notifications.sync_caller_title`（默认 `true`；非布尔值触发 `ConfigError`）控制发起会话（`caller_agent_id`）标题单图标状态前缀的尽力而为同步：跨已注册仓聚合同一 `caller_agent_id` 的所有受管 run，按优先级 `🚨 `（`ESCALATED`）> `⏸️ `（`WAITING_HUMAN`）> `🔄 `（运行/排队态）维护前缀，全部结束后还原原标题；同步前实时 `inspect` 读取最新标题并仅剥离固定受管前缀以保留用户改名，跳过无变更更新，异常仅记入 `<run_dir>/logs/notify.log` 且绝不影响交付结果。
 
 关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
 

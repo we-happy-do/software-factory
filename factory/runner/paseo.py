@@ -420,6 +420,18 @@ class PaseoRunner:
         )
         self._require_ok(proc, context="send")
 
+    def update_agent_name(self, agent_id: str, name: str) -> None:
+        """Update the display name of an existing Paseo agent session."""
+        for label, value in (("agent_id", agent_id), ("name", name)):
+            if not isinstance(value, str) or not value.strip():
+                raise RunnerError(f"update_agent_name requires a non-empty {label}", code="INVALID_UPDATE_ARGS")
+        proc = self._run_cli(
+            ["agent", "update", agent_id.strip(), "--name", name.strip(), "--json"],
+            context="agent update",
+            timeout=15,
+        )
+        self._require_ok(proc, context="agent update")
+
     def check_daemon_health(self) -> tuple[bool, str]:
         """Verify that the Paseo CLI is installed and its daemon is running/reachable."""
         cmd = self._build_cmd(["status", "--json"])

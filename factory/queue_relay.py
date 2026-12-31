@@ -12,6 +12,7 @@ from factory import queue_relay_helpers as _qrh
 from factory import queue_scheduler as _qs
 from factory import queue_store as _qst
 from factory import watchdog
+from factory.caller_title import sync_caller_title
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
 from factory.queue_models import (
     DispatchPlan,
@@ -247,6 +248,20 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
                     item.store.save_intake(item.intake)
                     item.store.save_state(item.state)
                 _qrh.upsert_registry_preserving_dispatch(qstore, run_id=item.state.run_id, repo_name=item.state.repo_name, run_dir=item.store.run_dir)
+
+        seen_callers: set[str] = set()
+        for item in prepared:
+            cid = (item.state.caller_agent_id or "").strip()
+            if cid and cid not in seen_callers:
+                seen_callers.add(cid)
+                sync_caller_title(
+                    cid,
+                    repo_cfg=repo_configs.get(item.state.repo_name)
+                    or RepoConfig(name=item.state.repo_name, root=item.intake.target_repo.root),
+                    current_state=item.state,
+                    store=item.store,
+                    config_path=config_path,
+                )
 
         dispatched: list[dict[str, Any]] = []
         for item in direct_recovery:

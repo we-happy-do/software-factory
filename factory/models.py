@@ -188,6 +188,7 @@ class RepoConfig(SerializableModel):
         default_factory=lambda: [".env", ".env.*", "**/.env*", "**/.config.json", "**/*.pem", "**/*.key"]
     )
     desktop_notify: bool = True
+    sync_caller_title: bool = True
     paseo_notify_events: list[str] = field(
         default_factory=lambda: list(DEFAULT_PASEO_NOTIFY_EVENTS)
     )

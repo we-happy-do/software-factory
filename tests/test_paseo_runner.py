@@ -1884,5 +1884,50 @@ sys.exit(int(step.get("returncode", 0)))
         self.assertNotIn("PASEO_WORKSPACE_ID", recorded_fail[0])
 
 
+class TestPaseoUpdateAgentName(unittest.TestCase):
+    def test_update_agent_name_invokes_paseo_agent_update_with_json(self) -> None:
+        runner = PaseoRunner(host="remote", home="/home/test")
+        with patch(
+            "factory.runner.paseo.subprocess.run",
+            return_value=_completed(stdout='{"id":"agt-1","name":"🔄 My Task"}'),
+        ) as mock_run:
+            runner.update_agent_name(" agt-1 ", "🔄 My Task")
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(
+            cmd,
+            ["paseo", "agent", "update", "agt-1", "--name", "🔄 My Task", "--json", "--host", "remote", "--home", "/home/test"],
+        )
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
+
+    def test_update_agent_name_rejects_empty_args(self) -> None:
+        runner = PaseoRunner()
+        for agent_id, name in (("", "valid"), ("   ", "valid"), ("agt-1", ""), ("agt-1", "   ")):
+            with self.subTest(agent_id=agent_id, name=name), self.assertRaises(RunnerError) as ctx:
+                runner.update_agent_name(agent_id, name)
+            self.assertEqual(ctx.exception.code, "INVALID_UPDATE_ARGS")
+
+    def test_update_agent_name_propagates_cli_error_and_timeout(self) -> None:
+        runner = PaseoRunner()
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                return_value=_completed(returncode=1, stderr="agent not found"),
+            ),
+            self.assertRaises(RunnerError) as ctx,
+        ):
+            runner.update_agent_name("agt-missing", "🔄 Task")
+        self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+
+        with (
+            patch(
+                "factory.runner.paseo.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["paseo"], timeout=15),
+            ),
+            self.assertRaises(RunnerError) as ctx_timeout,
+        ):
+            runner.update_agent_name("agt-slow", "🔄 Task")
+        self.assertEqual(ctx_timeout.exception.code, "RUNNER_UNAVAILABLE")
+
+
 if __name__ == "__main__":
     unittest.main()

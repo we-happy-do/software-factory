@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from factory import (
+    caller_title,
     cli_parser,
     cmd_runner,
     context_pack,
@@ -335,7 +336,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     final_state: models.RunState | None = None
     lock_failed = False
     try:
-        final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script(), queue_dir=queue_dir).run_until_pause()
+        final_state = FactoryEngine(store, repo_cfg, *_build_runtime_adapters(repo_cfg), sync_skills_script=_resolve_sync_skills_script(), queue_dir=queue_dir, config_path=cfg_path).run_until_pause()
     except RunLockError:
         lock_failed = True
         raise
@@ -409,6 +410,14 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": True, "run_id": resumed.run_id, "state": resumed.state.value, "extra_budgets": resumed.extra_budgets.to_dict(), "allowed_ratchet_fingerprint": resumed.allowed_ratchet_fingerprint, "pending_human_decision": resumed.pending_human_decision, "origin_agent_id": resumed.origin_agent_id, "caller_agent_id": resumed.caller_agent_id}
     if args.detach:
         result.update(queue_relay.handle_resume_dispatch(paused_state, resumed, store.run_dir, config_path=cfg_path))
+    caller_title.sync_caller_title_transition(
+        paused_state.caller_agent_id,
+        resumed.caller_agent_id,
+        repo_cfg=repo_cfg,
+        current_state=store.load_state(),
+        store=store,
+        config_path=cfg_path,
+    )
     return result
 
 
