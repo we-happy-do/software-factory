@@ -141,7 +141,7 @@ def render_escalation_report(
     esc = state.escalation
     code = esc.code if esc else "UNKNOWN"
     reason = esc.reason if esc else (state.last_error_summary or "未提供原因")
-    paused_from = esc.paused_from_state.value if esc else state.state.value
+    paused_from = esc.paused_from_state.value if (esc and esc.paused_from_state) else state.state.value
     evidence = esc.evidence_paths if esc else []
     actions = esc.suggested_actions if esc else []
     quoted_run_dir = shlex.quote(str(run_dir))

@@ -12,7 +12,11 @@ from factory.model_base import (
     _require_non_negative_int,
 )
 from factory.runner_config import RunnerConfig
-from factory.states import ReverifyOrigin, State, VerifySubstep
+from factory.states import TERMINAL_STATES, ReverifyOrigin, State, VerifySubstep
+
+_STATE_VALUES: frozenset[str] = frozenset(s.value for s in State)
+_TERMINAL_STATE_VALUES: frozenset[str] = frozenset(s.value for s in TERMINAL_STATES)
+_VERIFY_SUBSTEP_VALUES: frozenset[str] = frozenset(s.value for s in VerifySubstep)
 
 VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
     {"conversation", "github_issue", "scheduled_audit", "custom"}
@@ -227,20 +231,21 @@ class PendingConflictReviewCompensation(SerializableModel):
 @dataclass
 class ActiveAgentRef(SerializableModel):
     agent_id: str
-    state: State
+    state: State | None
     substep: VerifySubstep | None = None
     round_num: int = 1
     provider: str = ""
     result_path: str = ""
     launched_at: str = ""
     dispatch_token: str | None = None
+    legacy_stage_label: str | None = None
 
 
 @dataclass
 class EscalationInfo(SerializableModel):
     code: str
     reason: str
-    paused_from_state: State
+    paused_from_state: State | None = None
     evidence_paths: list[str] = field(default_factory=list)
     suggested_actions: list[str] = field(default_factory=list)
 
@@ -269,12 +274,29 @@ class PaseoWorkspace(SerializableModel):
 @dataclass
 class PendingDispatch(SerializableModel):
     token: str
-    stage: State
+    stage: State | None
     substep: VerifySubstep | None
     round_num: int
     provider: str
     result_path: str
     receipt_agent_id: str | None = None
+    legacy_stage_label: str | None = None
+
+
+def _normalize_terminal_dispatch(raw: Any, *, state_key: str) -> Any:
+    if not isinstance(raw, Mapping):
+        return raw
+    out = dict(raw)
+    st_val, sub_val = out.get(state_key), out.get("substep")
+    if isinstance(st_val, str) and st_val not in _STATE_VALUES:
+        if not out.get("legacy_stage_label"):
+            out["legacy_stage_label"] = st_val.lower()
+        out[state_key] = None
+    if isinstance(sub_val, str) and sub_val not in _VERIFY_SUBSTEP_VALUES:
+        if not out.get("legacy_stage_label") and st_val in {State.VERIFYING.value, State.REVERIFYING.value}:
+            out["legacy_stage_label"] = "verifying_audit"
+        out["substep"] = None
+    return out
 
 
 @dataclass
@@ -334,6 +356,31 @@ class RunState(SerializableModel):
     def protects(self, aid: str) -> bool:
         return aid in (self.origin_agent_id, self.caller_agent_id) or aid in self.protected_agent_ids
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunState:
+        if isinstance(data, Mapping) and data.get("state") in _TERMINAL_STATE_VALUES:
+            normalized = dict(data)
+            if isinstance(normalized.get("verify_substep"), str) and normalized["verify_substep"] not in _VERIFY_SUBSTEP_VALUES:
+                normalized["verify_substep"] = None
+            if isinstance(normalized.get("resume_target_state"), str) and normalized["resume_target_state"] not in _STATE_VALUES:
+                normalized["resume_target_state"] = None
+            esc = normalized.get("escalation")
+            if isinstance(esc, Mapping) and isinstance(esc.get("paused_from_state"), str) and esc["paused_from_state"] not in _STATE_VALUES:
+                normalized["escalation"] = {**esc, "paused_from_state": None}
+            if "active_agent" in normalized:
+                normalized["active_agent"] = _normalize_terminal_dispatch(normalized["active_agent"], state_key="state")
+            if "pending_dispatch" in normalized:
+                normalized["pending_dispatch"] = _normalize_terminal_dispatch(normalized["pending_dispatch"], state_key="stage")
+            return super().from_dict(normalized)
+        st = super().from_dict(data)
+        if st.escalation is not None and st.escalation.paused_from_state is None:
+            raise ValueError("Field 'escalation.paused_from_state' does not allow None for non-terminal state")
+        if st.active_agent is not None and (st.active_agent.state is None or st.active_agent.legacy_stage_label is not None):
+            raise ValueError("Field 'active_agent.state' does not allow legacy/None value for non-terminal state")
+        if st.pending_dispatch is not None and (st.pending_dispatch.stage is None or st.pending_dispatch.legacy_stage_label is not None):
+            raise ValueError("Field 'pending_dispatch.stage' does not allow legacy/None value for non-terminal state")
+        return st
+
     def dispatch_matches(self, stage: State | None) -> bool:
         """Match in-flight work to the stage and its UI checkpoint before resuming."""
         active, pending = self.active_agent, self.pending_dispatch
@@ -341,7 +388,7 @@ class RunState(SerializableModel):
             return True
         if active and pending:
             return False
-        step = (self.verify_substep or VerifySubstep.AUDIT_AND_WIKI) if stage == State.VERIFYING else None
+        step = (self.verify_substep or VerifySubstep.COMMIT_AND_VERIFY) if stage == State.VERIFYING else None
         if stage == State.REVERIFYING or step == VerifySubstep.CAPTURE_AND_CHECK_UI:
             cp = self.ui_checkpoint or {}
             if cp.get("stage") != stage.value or cp.get("closed") or cp.get("phase") != "reviewing":

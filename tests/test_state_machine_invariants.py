@@ -6,7 +6,7 @@ import copy
 import unittest
 from typing import Any
 
-from factory.context_pack import REQUIRED_DESIGN_SECTIONS, render_stage_brief, validate_design_doc
+from factory.context_pack import render_stage_brief, validate_design_doc
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
@@ -24,7 +24,6 @@ from factory.machine import (
     on_local_fix_done,
     on_merge_behind_rebased,
     on_merged,
-    on_planning_done,
     on_pr_opened,
     on_resolve_done,
     on_reverify_done,
@@ -208,14 +207,6 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(ready.state, State.WORKSPACE_READY)
         impl_direct = start_planning(ready)
         self.assertEqual(impl_direct.state, State.IMPLEMENTING)
-        legacy_planning = RunState(run_id=ready.run_id, repo_name=ready.repo_name, state=State.PLANNING)
-        impl = on_planning_done(
-            legacy_planning,
-            commit_message="feat(table): add filter preset toolbar",
-            tree_fp="tree0",
-        )
-        self.assertEqual(impl.state, State.IMPLEMENTING)
-        self.assertEqual(impl.commit_message, "feat(table): add filter preset toolbar")
 
     def test_verifying_four_substeps_and_dev_fix_budget(self) -> None:
         cfg = _make_repo_cfg(max_dev_fix_rounds=2)
@@ -677,7 +668,8 @@ class TestStateMachineInvariants(unittest.TestCase):
 
     def test_resume_cannot_skip_an_inflight_verify_agent(self):
         state = RunState("run", "repo", State.VERIFYING, worktree_path="/wt", branch="branch",
-                         verify_substep=VerifySubstep.AUDIT_AND_WIKI)
+                         verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+                         ui_checkpoint={"stage": "VERIFYING", "closed": False, "phase": "reviewing"})
         state.active_agent = ActiveAgentRef("A", state.state, state.verify_substep)
         paused = escalate(state, "WORKER_CRASHED", "crash", [])
         with self.assertRaises(ValueError):
@@ -685,7 +677,7 @@ class TestStateMachineInvariants(unittest.TestCase):
 
     def test_resume_rejects_changed_inflight_substep(self):
         state = RunState("run", "repo", State.VERIFYING, verify_substep=VerifySubstep.GATES)
-        state.active_agent = ActiveAgentRef("A", state.state, VerifySubstep.AUDIT_AND_WIKI)
+        state.active_agent = ActiveAgentRef("A", state.state, VerifySubstep.CAPTURE_AND_CHECK_UI)
         paused = escalate(state, "WORKER_DEAD", "dead", [])
         with self.assertRaises(ValueError):
             apply_resume(paused, RepoConfig("repo", "/repo"))
@@ -1055,27 +1047,17 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertIn("/tmp/run/results/implementing-r1.json", brief)
         self.assertIn("保持现有表格列宽不变", brief)
 
-        # Verify tier_b vs tier_a audit depth in VERIFYING(AUDIT_AND_WIKI)
-        audit_b = render_stage_brief(
+        # Verify VERIFYING(CAPTURE_AND_CHECK_UI) embeds verification-before-completion
+        visual_brief = render_stage_brief(
             stage=State.VERIFYING,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
-            intake=_make_intake(frozen=True, risk_tier="tier_b"),
+            substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+            intake=_make_intake(frozen=True, risk_tier="tier_b", ui_touched=True),
             state=state,
             repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
-            result_path="/tmp/run/results/audit.json",
+            result_path="/tmp/run/results/visual.json",
         )
-        audit_a = render_stage_brief(
-            stage=State.VERIFYING,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
-            intake=_make_intake(frozen=True, risk_tier="tier_a"),
-            state=state,
-            repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
-            result_path="/tmp/run/results/audit.json",
-        )
-        self.assertIn("verification-before-completion", audit_b)
-        self.assertIn("tier_b", audit_b)
-        self.assertIn("tier_a", audit_a)
-        self.assertNotEqual(audit_b, audit_a)
+        self.assertIn("verification-before-completion", visual_brief)
+        self.assertIn("tier_b", visual_brief)
 
         # Verify default CSR skill names are csr-swarm-review / csr-pr-comment-resolver
         default_rev = render_stage_brief(
@@ -1247,8 +1229,6 @@ class TestStateMachineInvariants(unittest.TestCase):
                 on_workspace_ready(bad, worktree_path="/tmp/wt", branch="factory/x")
             with self.assertRaises(InvalidTransitionError):
                 start_planning(bad)
-            with self.assertRaises(InvalidTransitionError):
-                on_planning_done(bad, tree_fp="t1")
             with self.assertRaises(InvalidTransitionError):
                 on_implementing_done(bad, tree_fp="t1")
             with self.assertRaises(InvalidTransitionError):
@@ -1485,16 +1465,6 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertIsNone(rebased.csr_post_push_resolve)
 
     def test_validate_design_doc_accepts_valid_five_sections(self) -> None:
-        self.assertEqual(
-            REQUIRED_DESIGN_SECTIONS,
-            (
-                "Intent",
-                "Goals / Non-Goals",
-                "Constraints",
-                "Approaches",
-                "What's Left to the Builder",
-            ),
-        )
         chinese_and_compact_slash = """# 方案设计
 
 ## Intent

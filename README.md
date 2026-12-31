@@ -7,7 +7,7 @@
 `software-factory` 将“前台对话冻结设计”与“后台确定性多阶段交付”彻底解耦：
 
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
-- **后台顶层编排**：按 16 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
+- **后台顶层编排**：按 15 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
 - **跨仓 DAG 队列、同仓串行合入与零守护进程接力**：支持 `--after <run_id>` 声明前置依赖、全局并发权重配额（`max_concurrent_runs=6`）、同规范仓库双并发（`max_concurrent_runs_per_repo=2`）、并发组全程互斥（`concurrency_group`）、同仓 `MERGING` 严格单并发串行、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
 - **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
@@ -94,19 +94,18 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 ## Paseo 关键步骤进度
 
-关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
+关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
 
 用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
 
-**开 PR 前**（节选，已确认规划代理）
+**开 PR 前**（节选，已确认开发代理）
 
-[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 开发 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | 🔄 进行中 |
-| 开发 | ⏳ 待完成 |
+| 开发 | 🔄 进行中 |
 | 初验 | ⏳ 待完成 |
 | 建 PR | ⏳ 待完成 |
 | 审查 | ⏳ 待完成 |
@@ -123,9 +122,9 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 审查返工：人工追加 +0 · 冲突补偿 +0
 
-主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+主体：阶段代理 · 动作：正在开发 · 阶段定位 · 开发 r1 · `agent-demo01`
 
-定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+定位：🏭 优化队列 · IMPLEMENTING · `workspace-demo01`
 
 **开 PR 后**（节选）
 
@@ -134,7 +133,6 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | ✅ 已完成 |
 | 开发 | ✅ 已完成 |
 | 初验 | ✅ 通过 |
 | 建 PR | ✅ 已创建 |

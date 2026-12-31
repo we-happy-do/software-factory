@@ -34,7 +34,7 @@ def _stage_label(st: RunState) -> str:
             VerifySubstep.COMMIT_AND_VERIFY: "提交与全量验证",
             VerifySubstep.CAPTURE_AND_CHECK_UI: "采集与检查 UI",
             VerifySubstep.GATES: "执行门禁",
-        }.get(st.verify_substep, "审计与 Wiki")
+        }.get(st.verify_substep, "提交与全量验证")
     if st.state == State.REVERIFYING:
         return {
             ReverifyOrigin.MERGING_REBASE: "变基后复验",

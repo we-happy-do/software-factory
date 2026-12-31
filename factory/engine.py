@@ -33,7 +33,6 @@ from factory.machine import (
     on_ci_fix_done,
     on_implementing_done,
     on_local_fix_done,
-    on_planning_done,
     on_resolve_done,
     on_review_done,
     start_planning,
@@ -53,8 +52,6 @@ from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 from factory.store import RunStore
-
-_PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 
 
 class FactoryEngine(StageDispatcher):
@@ -89,25 +86,6 @@ class FactoryEngine(StageDispatcher):
         return self._dispatch_stage_agent(
             intake, state, stage, None, stage_attempt_num(state, stage),
             validator=lambda raw, _: StageResult.from_dict(raw), **kw,
-        )
-
-    def _handle_planning(self, intake: IntakeSpec, state: RunState) -> RunState:
-        out = self._run_stage_result(intake, state, State.PLANNING, human_decision=state.pending_human_decision)
-        if isinstance(out, RunState):
-            return out
-        parsed, res_path = out
-        norm_status = parsed.status.strip().lower()
-        if norm_status == "needs_human":
-            return on_planning_done(
-                state, status=norm_status,
-                needs_human_reason=parsed.needs_human_reason or parsed.summary,
-                evidence_paths=[str(res_path)],
-            )
-        if norm_status not in _PASS_STATUSES:
-            return escalate(state, "PLANNING_FAILED", parsed.summary or f"PLANNING status={parsed.status!r}", [str(res_path)])
-        return on_planning_done(
-            state, commit_message=parsed.commit_message, fallback_scope=self.repo_cfg.name,
-            fallback_title=intake.title, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
         )
 
     def _handle_implementing(self, intake: IntakeSpec, state: RunState) -> RunState:
@@ -221,8 +199,6 @@ class FactoryEngine(StageDispatcher):
             return handle_workspace_ready(ctx, state)
         if st == State.WORKSPACE_READY:
             return start_planning(state)
-        if st == State.PLANNING:
-            return self._handle_planning(ctx.intake, state)
         if st == State.IMPLEMENTING:
             return self._handle_implementing(ctx.intake, state)
         if st == State.VERIFYING:

@@ -35,10 +35,10 @@ class OverviewTest(unittest.TestCase):
         self.create("one", "a", State.QUEUED, queue_block_reason="other-secret")
         self.create("two", "a", State.IMPLEMENTING)
         self.create("two", "b", State.ESCALATED, last_error_summary="other-secret")
-        self.create("one", "other-secret", State.PLANNING, origin="other")
-        self.create("two", "no-origin", State.PLANNING, origin=None)
+        self.create("one", "other-secret", State.IMPLEMENTING, origin="other")
+        self.create("two", "no-origin", State.IMPLEMENTING, origin=None)
         self.queue = QueueStore(self.base / "queue")
-        foreign = self.create("outside", "foreign", State.PLANNING)
+        foreign = self.create("outside", "foreign", State.IMPLEMENTING)
         self.queue.save_registry([QueueRegistryEntry("foreign", "one", str(foreign))])
 
     def create(self, project, rid, state, origin="mine", **kw):
@@ -118,11 +118,11 @@ class OverviewTest(unittest.TestCase):
         root = self.base / "one/.factory"
         (root / "repo.json").write_text(json.dumps({"root": str(self.base / "outside")}))
         (root / "runs/link").symlink_to(self.base / "outside/.factory/runs/foreign")
-        bad = self.create("one", "broken", State.PLANNING)
+        bad = self.create("one", "broken", State.IMPLEMENTING)
         (bad / "state.json").write_text("other-secret")
-        bad = self.create("one", "mismatch", State.PLANNING)
+        bad = self.create("one", "mismatch", State.IMPLEMENTING)
         bad.rename(bad.with_name("wrong"))
-        bad = self.create("one", "fifo", State.PLANNING)
+        bad = self.create("one", "fifo", State.IMPLEMENTING)
         (bad / "state.json").unlink()
         os.mkfifo(bad / "state.json")
 
@@ -151,11 +151,11 @@ class OverviewTest(unittest.TestCase):
                           if r["project"] == "two" and r["run_id"] == "a"], ["factory"])
 
     def test_wrong_root_and_file_links_are_isolated(self):
-        bad = self.create("one", "bad-root", State.PLANNING)
+        bad = self.create("one", "bad-root", State.IMPLEMENTING)
         intake = json.loads((bad / "intake.json").read_text())
         intake["target_repo"]["root"] = str(self.base / "outside")
         (bad / "intake.json").write_text(json.dumps(intake))
-        bad = self.create("one", "linked", State.PLANNING)
+        bad = self.create("one", "linked", State.IMPLEMENTING)
         (bad / "state.json").rename(self.base / "outside/state.json")
         (bad / "state.json").symlink_to(self.base / "outside/state.json")
         mine = self.overview()
@@ -174,7 +174,7 @@ class OverviewTest(unittest.TestCase):
     def test_pending_includes_unresolved_unbound_terminal_runs(self):
         self.create("one", "missing", State.ABORTED, created_worktree_by_factory=True)
         self.create("one", "unresolved", State.ABORTED, pending_dispatch=PendingDispatch(
-            "token", State.PLANNING, None, 1, "codex", "result"))
+            "token", State.IMPLEMENTING, None, 1, "codex", "result"))
         owned = self.base / "one/.worktrees"
         (owned / "factory-retained").mkdir(parents=True)
         for rid in ("retained", "removed"):

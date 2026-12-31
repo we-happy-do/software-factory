@@ -14,13 +14,9 @@
         "codex": "auto-review"
       },
       "stage_overrides": {
-        "planning": {
-          "thinking": "high"
-        },
         "implementing": {
           "timeout_sec": 5400
         },
-        "verifying_audit": {},
         "verifying_visual": {},
         "reviewing": {},
         "resolving": {},
@@ -31,9 +27,7 @@
       "archive_agent_on_done": false
     },
     "stage_skills": {
-      "planning": ["writing-plans"],
       "implementing": ["test-driven-development"],
-      "verifying_audit": ["verification-before-completion"],
       "verifying_visual": ["verification-before-completion"],
       "reviewing": ["csr-swarm-review"],
       "resolving": ["csr-pr-comment-resolver", "receiving-code-review", "test-driven-development"],

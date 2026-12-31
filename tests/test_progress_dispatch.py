@@ -143,7 +143,7 @@ class DispatchTests(unittest.TestCase):
         step = engine._step
 
         def refresh(ctx, st):
-            if st.state == State.PLANNING:
+            if st.state == State.IMPLEMENTING:
                 now[0] += 3600
             return step(ctx, st)
 
@@ -297,7 +297,7 @@ class DispatchTests(unittest.TestCase):
         dispatch = ProgressDispatch(store, cfg, store.load_intake(), engine.runner)
         st = store.load_state()
         st.state = State.VERIFYING
-        dispatch.submit(machine.on_verifying_step_done(st, substep=VerifySubstep.AUDIT_AND_WIKI,
+        dispatch.submit(machine.on_verifying_step_done(st, substep=VerifySubstep.COMMIT_AND_VERIFY,
                                                        passed=False, repo_cfg=cfg))
         st.state = State.PR_OPENING
         st = machine.on_pr_opened(st, pr_number=1, pr_url="https://example.com", head_sha="same")

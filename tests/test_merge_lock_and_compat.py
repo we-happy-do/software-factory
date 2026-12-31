@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from factory.models import QueueConfig, RunState
 from factory.phase_locks import MergeLockAcquisition, PhaseLockManager
@@ -120,6 +122,28 @@ class TestMergeLockAndSlimSurface(unittest.TestCase):
                 mgr.acquire_merge_lock("   ", run_id="r1", repo_name="demo", base_branch="main"),
             ):
                 pass
+
+    def test_release_does_not_clear_metadata_while_lock_still_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PhaseLockManager(Path(tmp) / "queue")
+            observed: list[dict[str, object] | None] = []
+            orig_flock = fcntl.flock
+
+            def _inspect_on_unlock(fd: int, operation: int) -> None:
+                if operation == fcntl.LOCK_UN:
+                    observed.append(mgr.probe_merge_lock("repo-a"))
+                orig_flock(fd, operation)
+
+            with (
+                patch("factory.phase_locks.fcntl.flock", side_effect=_inspect_on_unlock),
+                mgr.acquire_merge_lock("repo-a", run_id="run-holder", repo_name="demo", base_branch="main"),
+            ):
+                pass
+
+            self.assertEqual(len(observed), 1)
+            self.assertIsNotNone(observed[0])
+            assert observed[0] is not None
+            self.assertEqual(observed[0].get("run_id"), "run-holder")
 
 
 class TestLegacyConfigAndStateCompatibility(unittest.TestCase):

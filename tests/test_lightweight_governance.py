@@ -25,7 +25,7 @@ from factory.models import (
     RunState,
     TargetRepoRef,
 )
-from factory.states import State, VerifySubstep
+from factory.states import State
 from factory.store import RunStore
 from tests.test_cli_e2e import _init_git_repo
 from tests.test_engine_e2e import StubRunner, StubSCM
@@ -74,27 +74,6 @@ class LightweightGovernanceTests(unittest.TestCase):
         self.assertNotIn("subagent-driven-development", impl_brief)
         self.assertIn("test-driven-development", impl_brief)
         self.assertIn("刚刚好", impl_brief)
-
-        plan_brief = render_stage_brief(
-            stage=State.PLANNING,
-            substep=None,
-            intake=intake,
-            state=RunState(run_id=intake.run_id, repo_name="demo", state=State.PLANNING),
-            repo_cfg=cfg,
-            result_path="/tmp/run/results/planning-r1.json",
-        )
-        self.assertIn("tier_a", plan_brief)
-
-        audit_brief = render_stage_brief(
-            stage=State.VERIFYING,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
-            intake=intake,
-            state=RunState(run_id=intake.run_id, repo_name="demo", state=State.VERIFYING),
-            repo_cfg=cfg,
-            result_path="/tmp/run/results/audit-r1.json",
-        )
-        self.assertIn("过度设计", audit_brief)
-        self.assertIn("防内鬼", audit_brief)
 
         example_cfg = json.loads((REPO_ROOT / "config/repos.example.json").read_text(encoding="utf-8"))
         self.assertEqual(

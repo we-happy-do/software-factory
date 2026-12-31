@@ -26,7 +26,6 @@ STAGE_LABELS = {
     State.DESIGN_FROZEN: "准备工作区",
     State.QUEUED: "排队",
     State.WORKSPACE_READY: "准备工作区",
-    State.PLANNING: "规划",
     State.IMPLEMENTING: "开发",
     State.VERIFYING: "初验",
     State.PR_OPENING: "建 PR",
@@ -45,7 +44,6 @@ _COMPLETED_EDGES = {
     ("freeze_design", State.DESIGNING, State.DESIGN_FROZEN): ("设计", "✅ 已冻结"),
     ("workspace_ready", State.DESIGN_FROZEN, State.WORKSPACE_READY): ("准备工作区", "✅ 已准备"),
     ("workspace_ready", State.QUEUED, State.WORKSPACE_READY): ("准备工作区", "✅ 已准备"),
-    ("planning_done", State.PLANNING, State.IMPLEMENTING): ("规划", "✅ 已完成"),
     ("verifying_passed", State.VERIFYING, State.PR_OPENING): ("初验", "✅ 通过"),
     ("resolve_applied", State.RESOLVING, State.REVERIFYING): ("审查整改", "✅ 已修改"),
     ("resolve_dismissed_only", State.RESOLVING, State.REVIEWING): ("审查整改", "✅ 已驳回"),
@@ -63,15 +61,13 @@ _INVALIDATING_MERGE_CODES = _MERGE_REVERIFY_CODES | {"MERGE_GATE_SHA_MISMATCH"}
 
 
 _PROGRESS_STATES = {
-    State.PLANNING, State.IMPLEMENTING, State.VERIFYING, State.REVIEWING,
+    State.IMPLEMENTING, State.VERIFYING, State.REVIEWING,
     State.RESOLVING, State.LOCAL_FIXING, State.REVERIFYING, State.CI_WAITING,
     State.CI_FIXING, State.MERGING,
 }
 _PR_OPENED_EDGE = ("pr_opened", State.PR_OPENING, State.REVIEWING)
 _PROGRESS_EDGES = {
-    ("start_planning", State.WORKSPACE_READY, State.PLANNING),
     ("fast_track_implementing", State.WORKSPACE_READY, State.IMPLEMENTING),
-    ("planning_done", State.PLANNING, State.IMPLEMENTING),
     ("implementing_done", State.IMPLEMENTING, State.VERIFYING),
     ("verifying_failed", State.VERIFYING, State.IMPLEMENTING),
     _PR_OPENED_EDGE,
@@ -240,14 +236,14 @@ def _stage_label(stage: State | None, timeline: _Timeline, st: RunState) -> str:
 
 
 def _remaining(stage: State | None, *, pr_exists: bool) -> tuple[str, ...]:
-    early = ("设计", "准备工作区", "规划", "开发", "初验", "建 PR", "审查", "远端 CI", "最终合入")
+    early = ("设计", "准备工作区", "开发", "初验", "建 PR", "审查", "远端 CI", "最终合入")
     if stage == State.QUEUED:
         return early[1:]
     if stage in {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.WORKSPACE_READY,
-                 State.PLANNING, State.IMPLEMENTING, State.VERIFYING, State.PR_OPENING}:
+                 State.IMPLEMENTING, State.VERIFYING, State.PR_OPENING}:
         start = {
             State.INTAKE: 0, State.DESIGNING: 1, State.DESIGN_FROZEN: 2, State.WORKSPACE_READY: 2,
-            State.PLANNING: 3, State.IMPLEMENTING: 4, State.VERIFYING: 5, State.PR_OPENING: 6,
+            State.IMPLEMENTING: 3, State.VERIFYING: 4, State.PR_OPENING: 5,
         }[stage]
         return early[start:]
     if stage in {State.RESOLVING, State.REVERIFYING, State.LOCAL_FIXING, State.CI_FIXING}:
@@ -293,7 +289,7 @@ def _current(st: RunState, timeline: _Timeline, confidence: str) -> tuple[str, s
     if timeline.rows and st.history:
         edge = st.history[-1]
         if isinstance(edge, dict) and edge.get("to") == stage and edge.get("event") in {
-            "planning_done", "implementing_done", "verifying_failed", "verifying_passed",
+            "implementing_done", "verifying_failed", "verifying_passed",
             "pr_opened", "review_failed", "review_passed", "resolve_applied",
             "resolve_dismissed_only", "local_fix_done", "ci_failed", "ci_fix_done",
             "reverify_passed", "reverify_failed_to_local_fix", "reverify_failed_to_ci_fix",

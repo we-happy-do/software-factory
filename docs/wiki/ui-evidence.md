@@ -10,7 +10,7 @@ summary: 触发条件、按需命令或 Agent 拍图、内核轻校验、视觉�
 
 `intake.ui_touched=true` 或相对合并基点的变更命中 `ui_evidence.path_globs` 时，在 `COMMIT_AND_VERIFY` 通过后进入 `CAPTURE_AND_CHECK_UI`。两者均未命中时跳过采集、视觉会话与上传。
 
-所有任务（含 UI 任务）统一跳过独立 `AUDIT_AND_WIKI` 会话，直接从 `IMPLEMENTING` 进入 `COMMIT_AND_VERIFY → CAPTURE_AND_CHECK_UI → GATES → PR_OPENING`。
+所有任务（含 UI 任务）统一走极简单主线，直接从 `IMPLEMENTING` 进入 `COMMIT_AND_VERIFY → CAPTURE_AND_CHECK_UI → GATES → PR_OPENING`。
 
 ## 最小配置示例
 

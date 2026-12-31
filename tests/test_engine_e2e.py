@@ -963,7 +963,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             # 2) Abort stops active_agent and removes factory-created worktree
             wt1 = Path(s1.worktree_path)
             self.assertTrue(wt1.exists())
-            s1.active_agent = ActiveAgentRef(agent_id="live-99", state=State.PLANNING)
+            s1.active_agent = ActiveAgentRef(agent_id="live-99", state=State.IMPLEMENTING)
             store1.save_state(s1)
             aborted = eng1.abort("user cancelled")
             self.assertEqual(aborted.state, State.ABORTED)
@@ -1209,10 +1209,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertTrue(log1.is_file())
             self.assertIn("stub-agent-1", log1.read_text(encoding="utf-8"))
 
-            # Case 2: VERIFYING(AUDIT_AND_WIKI) writes valid JSON missing required `status`
+            # Case 2: IMPLEMENTING writes valid JSON missing required `status`
             store2, _, st2 = _seed_frozen_run(target_repo, run_id="20261228-101001-inv2", ui_touched=False)
-            st2.state = State.VERIFYING
-            st2.verify_substep = VerifySubstep.AUDIT_AND_WIKI
+            st2.state = State.IMPLEMENTING
             st2.worktree_path = str(target_repo)
             st2.branch = "main"
             st2.created_worktree_by_factory = False
@@ -2495,7 +2494,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 provider="codex", result_path="", launched_at="2026-12-29T07:10:00Z",
             )),
             ("wrong_stage", ActiveAgentRef(
-                agent_id="stale-plan-1", state=State.PLANNING, substep=None, round_num=1,
+                agent_id="stale-impl-1", state=State.IMPLEMENTING, substep=None, round_num=1,
                 provider="codex", result_path="", launched_at="2026-12-29T07:10:00Z",
             )),
         ]

@@ -334,3 +334,83 @@ class CleanupTests(unittest.TestCase):
         done = self.cli("retry-cleanup")
         self.assertTrue(done["ok"], done)
         self.assertNotIn(state.branch, _run_git(self.repo, "branch", "--list", state.branch))
+
+    def test_retry_cleanup_stops_legacy_planning_active_agent_and_verifies_stage_label(self):
+        state = self.pause()
+        aid, = state.paseo_workspace.agent_ids
+        agent_file = self.h.state_dir / "agents" / (aid + ".json")
+        agent_data = json.loads(agent_file.read_text())
+        token = agent_data["labels"]["factory_dispatch"]
+        agent_data["status"] = "running"
+        agent_data["labels"]["factory_stage"] = "implementing"
+        agent_file.write_text(json.dumps(agent_data))
+
+        raw = state.to_dict()
+        raw["state"] = "ABORTED"
+        raw["active_agent"] = {
+            "agent_id": aid,
+            "state": "PLANNING",
+            "substep": None,
+            "round_num": 1,
+            "provider": "codex",
+            "result_path": str(self.directory / "results" / "planning-r1.json"),
+            "launched_at": "2026-12-31T00:00:00Z",
+            "dispatch_token": token,
+        }
+        self.store.write_json_atomic(self.store.state_path, raw)
+
+        # Mismatched factory_stage label must fail ownership check in _reconcile.
+        mismatch = self.cli("retry-cleanup")
+        self.assertFalse(mismatch["ok"])
+        self.assertEqual(json.loads(agent_file.read_text())["status"], "running")
+
+        # Restoring matching legacy label succeeds even after prior failure saved normalized state.
+        agent_data["labels"]["factory_stage"] = "planning"
+        agent_file.write_text(json.dumps(agent_data))
+        status_out = self.cli("status")
+        self.assertEqual(status_out["state"], "ABORTED")
+        self.assertEqual(status_out["active_agent"]["agent_id"], aid)
+        self.assertIsNone(status_out["active_agent"]["state"])
+
+        res = self.cli("retry-cleanup")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(json.loads(agent_file.read_text())["status"], "closed")
+        self.assertIsNone(self.store.load_state().active_agent)
+        self.check_done()
+
+    def test_retry_cleanup_stops_legacy_audit_pending_dispatch(self):
+        state = self.pause()
+        aid, = state.paseo_workspace.agent_ids
+        agent_file = self.h.state_dir / "agents" / (aid + ".json")
+        agent_data = json.loads(agent_file.read_text())
+        token = agent_data["labels"]["factory_dispatch"]
+        agent_data["status"] = "running"
+        agent_data["labels"]["factory_stage"] = "verifying_audit"
+        agent_file.write_text(json.dumps(agent_data))
+
+        raw = state.to_dict()
+        raw["state"] = "ABORTED"
+        raw["active_agent"] = None
+        raw["paseo_workspace"]["agent_ids"] = []
+        raw["pending_dispatch"] = {
+            "token": token,
+            "stage": "VERIFYING",
+            "substep": "AUDIT_AND_WIKI",
+            "round_num": 1,
+            "provider": "codex",
+            "result_path": str(self.directory / "results" / "verifying_audit-r1.json"),
+        }
+        self.store.write_json_atomic(self.store.state_path, raw)
+
+        status_out = self.cli("status")
+        self.assertEqual(status_out["state"], "ABORTED")
+        self.assertEqual(status_out["paseo_workspace"]["pending_dispatch"]["stage"], "VERIFYING")
+        self.assertIsNone(status_out["paseo_workspace"]["pending_dispatch"]["substep"])
+
+        res = self.cli("retry-cleanup")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(json.loads(agent_file.read_text())["status"], "closed")
+        loaded = self.store.load_state()
+        self.assertIsNone(loaded.pending_dispatch)
+        self.assertEqual(loaded.paseo_workspace.dispatch_tokens.get(aid), token)
+        self.check_done()

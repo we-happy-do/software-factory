@@ -34,10 +34,8 @@ def _read_meta(fd: int) -> dict[str, Any]:
     return {}
 
 
-def _release_fd(fd: int, *, clear: bool = False) -> None:
+def _release_fd(fd: int) -> None:
     with suppress(OSError):
-        if clear:
-            os.ftruncate(fd, 0)
         fcntl.flock(fd, fcntl.LOCK_UN)
     with suppress(OSError):
         os.close(fd)
@@ -94,8 +92,9 @@ class PhaseLockManager:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 payload = {"kind": "merge_lock", "repo_identity": clean_id, "repo_name": repo_name, "base_branch": base_branch.strip().removeprefix("origin/"), "run_id": run_id, "pid": os.getpid(), "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
-                os.ftruncate(fd, 0)
-                os.pwrite(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"), 0)
+                raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+                os.pwrite(fd, raw, 0)
+                os.ftruncate(fd, len(raw))
                 break
             except OSError as exc:
                 if exc.errno not in _CONTENTION:
@@ -116,4 +115,4 @@ class PhaseLockManager:
         try:
             yield MergeLockAcquisition(clean_id, max(0.0, clock_fn() - start) if waited else 0.0, list(holders))
         finally:
-            _release_fd(fd, clear=True)
+            _release_fd(fd)

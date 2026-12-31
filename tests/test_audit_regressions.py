@@ -266,7 +266,7 @@ class TestAuditRegressions(unittest.TestCase):
                 RunState(
                     run_id=intake.run_id,
                     repo_name="demo",
-                    state=State.PLANNING,
+                    state=State.IMPLEMENTING,
                     worktree_path=str(repo),
                     branch="factory/demo",
                 )
@@ -538,26 +538,17 @@ class TestAuditRegressions(unittest.TestCase):
             self.assertTrue(captured_prompts)
             self.assertIn("Approve slightly taller header", captured_prompts[0])
 
-    def test_f009_planning_and_verifying_handle_needs_human_status(self) -> None:
+    def test_f009_verifying_handles_needs_human_status(self) -> None:
         cfg = _make_repo_cfg(Path("/tmp/demo"))
-        st_plan = RunState(run_id="r1", repo_name="demo", state=State.PLANNING)
-        paused_plan = machine.on_planning_done(
-            st_plan, status="needs_human", needs_human_reason="Clarify API shape", evidence_paths=["/tmp/p.json"]
-        )
-        self.assertEqual(paused_plan.state, State.WAITING_HUMAN)
-        assert paused_plan.escalation is not None
-        self.assertEqual(paused_plan.escalation.paused_from_state, State.PLANNING)
-        self.assertEqual(paused_plan.escalation.reason, "Clarify API shape")
-
         st_ver = RunState(
             run_id="r2",
             repo_name="demo",
             state=State.VERIFYING,
-            verify_substep=VerifySubstep.AUDIT_AND_WIKI,
+            verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
         )
         paused_ver = machine.on_verifying_step_done(
             st_ver,
-            substep=VerifySubstep.AUDIT_AND_WIKI,
+            substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
             passed=False,
             repo_cfg=cfg,
             needs_human_reason="Confirm breaking copy change",
@@ -565,7 +556,7 @@ class TestAuditRegressions(unittest.TestCase):
         )
         self.assertEqual(paused_ver.state, State.WAITING_HUMAN)
         self.assertEqual(paused_ver.budgets.dev_fix_rounds, 0)
-        self.assertEqual(paused_ver.verify_substep, VerifySubstep.AUDIT_AND_WIKI)
+        self.assertEqual(paused_ver.verify_substep, VerifySubstep.CAPTURE_AND_CHECK_UI)
         assert paused_ver.escalation is not None
         self.assertEqual(paused_ver.escalation.reason, "Confirm breaking copy change")
 
@@ -574,7 +565,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertTrue(_matches_glob("./.storybook/preview.tsx", ".storybook/**"))
         self.assertFalse(_matches_glob(".storybook/preview.tsx", "storybook/**"))
 
-    def test_f011_verifying_round_num_increments_after_escalation_preserving_evidence(self) -> None:
+    def test_f011_implementing_round_num_increments_after_escalation_preserving_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             repo = _init_repo(tmp_p / "repo")
@@ -586,8 +577,7 @@ class TestAuditRegressions(unittest.TestCase):
                 RunState(
                     run_id=intake.run_id,
                     repo_name="demo",
-                    state=State.VERIFYING,
-                    verify_substep=VerifySubstep.AUDIT_AND_WIKI,
+                    state=State.IMPLEMENTING,
                     worktree_path=str(repo),
                     branch="factory/demo",
                 )
@@ -603,17 +593,17 @@ class TestAuditRegressions(unittest.TestCase):
             eng = FactoryEngine(store, cfg, _FakeRunner(_handler), _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)))
             esc1 = eng.run_until_pause()
             self.assertEqual(esc1.state, State.ESCALATED)
-            self.assertTrue((store.prompts_dir / "verifying_audit-r1-brief.md").is_file())
-            self.assertTrue((store.logs_dir / "verifying_audit-r1-timeout.log").is_file())
+            self.assertTrue((store.prompts_dir / "implementing-r1-brief.md").is_file())
+            self.assertTrue((store.logs_dir / "implementing-r1-timeout.log").is_file())
 
             resumed = machine.apply_resume(esc1, cfg)
             store.save_state(resumed)
             esc2 = eng.run_until_pause()
             self.assertEqual(esc2.state, State.ESCALATED)
-            self.assertTrue((store.prompts_dir / "verifying_audit-r1-brief.md").is_file())
-            self.assertTrue((store.logs_dir / "verifying_audit-r1-timeout.log").is_file())
-            self.assertTrue((store.prompts_dir / "verifying_audit-r2-brief.md").is_file())
-            self.assertTrue((store.logs_dir / "verifying_audit-r2-timeout.log").is_file())
+            self.assertTrue((store.prompts_dir / "implementing-r1-brief.md").is_file())
+            self.assertTrue((store.logs_dir / "implementing-r1-timeout.log").is_file())
+            self.assertTrue((store.prompts_dir / "implementing-r2-brief.md").is_file())
+            self.assertTrue((store.logs_dir / "implementing-r2-timeout.log").is_file())
 
     def test_f012_scan_redlines_ignores_reverted_historical_ratchet_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -647,7 +637,7 @@ class TestAuditRegressions(unittest.TestCase):
                 RunState(
                     run_id=intake.run_id,
                     repo_name="demo",
-                    state=State.PLANNING,
+                    state=State.IMPLEMENTING,
                     worktree_path=str(repo),
                     branch="factory/demo",
                 )
@@ -670,10 +660,10 @@ class TestAuditRegressions(unittest.TestCase):
             st2 = RunState(
                 run_id=intake.run_id,
                 repo_name="demo",
-                state=State.PLANNING,
+                state=State.IMPLEMENTING,
                 worktree_path=str(repo),
                 branch="factory/demo",
-                active_agent=ActiveAgentRef(agent_id="agent-existing", state=State.PLANNING, round_num=1),
+                active_agent=ActiveAgentRef(agent_id="agent-existing", state=State.IMPLEMENTING, round_num=1),
             )
             store.save_state(st2)
             runner2 = _FakeRunner(_raise_on_wait)
@@ -800,19 +790,16 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(ci.failed_checks[0]["log_tail"], "b\nc\nd")
         self.assertEqual(mock_run.call_args_list[1].args[0], ["gh", "run", "view", "--job", "999", "--log-failed"])
 
-    def test_f019_planning_verifying_and_reviewing_clear_pending_human_decision(self) -> None:
+    def test_f019_verifying_and_reviewing_clear_pending_human_decision(self) -> None:
         cfg = _make_repo_cfg(Path("/tmp/demo"))
-        st_p = RunState(run_id="r1", repo_name="demo", state=State.PLANNING, pending_human_decision="old note")
-        self.assertIsNone(machine.on_planning_done(st_p, commit_message="feat(demo): ok").pending_human_decision)
-
         st_v = RunState(
             run_id="r2",
             repo_name="demo",
             state=State.VERIFYING,
-            verify_substep=VerifySubstep.AUDIT_AND_WIKI,
-            pending_human_decision="audit note",
+            verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+            pending_human_decision="visual note",
         )
-        v_next = machine.on_verifying_step_done(st_v, substep=VerifySubstep.AUDIT_AND_WIKI, passed=True, repo_cfg=cfg)
+        v_next = machine.on_verifying_step_done(st_v, substep=VerifySubstep.CAPTURE_AND_CHECK_UI, passed=True, repo_cfg=cfg)
         self.assertIsNone(v_next.pending_human_decision)
 
         st_r = RunState(
@@ -916,8 +903,8 @@ class TestAuditRegressions(unittest.TestCase):
             self.assertIsNone(esc_code)
 
             brief = context_pack.render_stage_brief(
-                stage=State.VERIFYING,
-                substep=VerifySubstep.AUDIT_AND_WIKI,
+                stage=State.IMPLEMENTING,
+                substep=None,
                 intake=intake,
                 state=base_state,
                 repo_cfg=cfg,

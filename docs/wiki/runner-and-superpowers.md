@@ -44,9 +44,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 | 阶段键 | 默认绑定技能（可在 `stage_skills` 覆盖） | 核心职责与无头覆盖约束 |
 | :--- | :--- | :--- |
-| `planning` | `writing-plans` | 读冻结 `design.md`、`AGENTS.md` 与 `docs/wiki/`，按 `risk_tier` 产出精简 `plan.md` / `plan.json` 与常规 `commit_message`；禁止询问执行方式 |
-| `implementing` | `test-driven-development` | 顶层会话按计划遵循 TDD 与刚刚好原则完成代码、单测并跑 `check`；失败在 `dev_fix_rounds` 内自动返工；禁 `git commit`/`git push`/`finishing-a-development-branch` |
-| `verifying_audit` | `verification-before-completion` | 按 `risk_tier` 深度完成验收、反过度设计检查（防粗心而非防内鬼）、按需沉淀 `docs/wiki/` 与 `wiki:index`，输出 `commit_message`；禁擅改棘轮与提交 |
+| `implementing` | `test-driven-development` | 顶层会话按冻结设计自主决定是否先用 `writing-plans` 拆步，遵循 TDD 与刚刚好原则完成代码、单测、按需同步 `docs/wiki/` 并跑 `check`；失败在 `dev_fix_rounds` 内自动返工；禁 `git commit`/`git push`/`finishing-a-development-branch` |
 | `verifying_visual` | `verification-before-completion` | 初复验共用只读巡检，按仓库计划检查实际 PNG 的区域、状态与可读性，返回逐图事实与逐项覆盖，见[定向协议](./ui-evidence.md) |
 | `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path`；确需人工决策时可返回 `status: "needs_human"` 转入 `WAITING_HUMAN` |
 | `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
@@ -65,7 +63,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 ## 4. 外循环输入契约、三层配置合并与工作区引导
 
 - **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
-- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。模板默认配置中：`default_thinking` 为 `"medium"`、`provider_modes.codex` 为 `"auto-review"`、`stage_timeout_sec` 为 `1800`、`stage_overrides.planning` 默认覆盖为 `{"thinking": "high"}`、`stage_overrides.implementing` 默认覆盖为 `{"timeout_sec": 5400}`（其余阶段覆盖为空对象 `{}`），且 `defaults.csr.max_review_rounds` 为 `3`、`defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。超时优先级遵循**阶段级覆盖优先于全局默认值**：仅修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`（例如仅调高全局值时 `implementing` 仍保持模板 `5400`）；更高层（用户配置或仓级 `.factory/repo.json`）显式声明的阶段级值继续优先覆盖模板；若要在更高层清除某阶段的专属超时并回退至合并后的全局 `stage_timeout_sec`，需显式设置 `stage_overrides.<stage>.timeout_sec: null`。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`provider_modes`（要求不含空白的 mode ID，拒绝如 `"Full Access"` 的展示名）、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`thinking`、不含空白的 mode ID `mode` 与正整数或 `null` 的 `timeout_sec`，拒绝 `0`、负数、`bool`、浮点、非整数及空白串）及 `stage_timeout_sec`（正整数，拒绝 `0`、负数、`bool` 及非整数），任意层出现非法配置均立即以 `ConfigError` 拦截。
+- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。模板默认配置中：`default_thinking` 为 `"medium"`、`provider_modes.codex` 为 `"auto-review"`、`stage_timeout_sec` 为 `1800`、`stage_overrides.implementing` 默认覆盖为 `{"timeout_sec": 5400}`（其余阶段覆盖为空对象 `{}`），且 `defaults.csr.max_review_rounds` 为 `3`、`defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。超时优先级遵循**阶段级覆盖优先于全局默认值**：仅修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`（例如仅调高全局值时 `implementing` 仍保持模板 `5400`）；更高层（用户配置或仓级 `.factory/repo.json`）显式声明的阶段级值继续优先覆盖模板；若要在更高层清除某阶段的专属超时并回退至合并后的全局 `stage_timeout_sec`，需显式设置 `stage_overrides.<stage>.timeout_sec: null`。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`provider_modes`（要求不含空白的 mode ID，拒绝如 `"Full Access"` 的展示名）、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`thinking`、不含空白的 mode ID `mode` 与正整数或 `null` 的 `timeout_sec`，拒绝 `0`、负数、`bool`、浮点、非整数及空白串）及 `stage_timeout_sec`（正整数，拒绝 `0`、负数、`bool` 及非整数），任意层出现非法配置均立即以 `ConfigError` 拦截。
 - **跨仓队列**　`defaults.queue.max_concurrent_runs` 默认总权重 6，`weight` 默认 1，空载允许单个超重任务启动。默认 `max_concurrent_runs_per_repo=2` 可按仓覆盖，同规范仓 `MERGING` 串行上限 1。`auto_pull_on_merge` 默认开启，仅对干净默认分支主仓执行 `git pull --ff-only`。队列目录优先级为 `FACTORY_QUEUE_DIR` > `defaults.queue.state_dir` > 非默认 `--config` 同级 `.factory-queue` > `~/.config/software-factory/queue`。
   - 注册仓或未注册路径仓可设置 `queue.concurrency_group`（未分组默认为 `null`），同组任务在调度层全程互斥（`CONCURRENCY_GROUP_BUSY`）。历史 `repos.json` 中的旧并发字段（如 `max_concurrent_verifications`、`pre_verify_merge_wait_sec`、`group_policies`）自动宽容忽略。
   - `queue status` 的 `queued[].blocking_reason` 解释待派发的 `QUEUED` 阻塞原因。
@@ -104,21 +102,20 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 默认模板见 [repos.example.json](../../config/repos.example.json)。事件名须属于 `VALID_PASEO_NOTIFY_EVENTS`；旧间隔须为非负整数，布尔值和其他类型均触发 `ConfigError`。`notifications.sync_caller_title`（默认 `true`；非布尔值触发 `ConfigError`）控制发起会话（`caller_agent_id`）标题单图标状态前缀的尽力而为同步：跨已注册仓聚合同一 `caller_agent_id` 的所有受管 run，按优先级 `🚨 `（`ESCALATED`）> `⏸️ `（`WAITING_HUMAN`）> `🔄 `（运行/排队态）维护前缀，全部结束后还原原标题；同步前实时 `inspect` 读取最新标题并仅剥离固定受管前缀以保留用户改名，跳过无变更更新，异常仅记入 `<run_dir>/logs/notify.log` 且绝不影响交付结果。
 
-关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
+关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
 
 - `factory.cli init` 独立捕获去除首尾空白的环境变量 `PASEO_AGENT_ID` 写入 `RunState.origin_agent_id`（纯空白视作 `None`），并默认将 `RunState.caller_agent_id` 初始化为 `origin_agent_id`；`--notify-agent <id>`（空白串 fail-closed 报 `INVALID_ARGUMENTS`）与 `--no-notify-agent` 仅覆盖或禁用 `caller_agent_id`，绝不修改 `origin_agent_id`。`factory.cli resume` 默认**保留**既有 `caller_agent_id`（包含 `None` 禁用态），不再从当前恢复者的 `PASEO_AGENT_ID` 自动刷新；`--notify-agent` / `--no-notify-agent` 同样仅修改或清除 `caller_agent_id`，`origin_agent_id` 全程不可变。旧版缺失 `origin_agent_id` 或 `caller_agent_id` 的 `state.json` 兼容加载为 `None`（绝不从 `caller_agent_id` 推断填充 `origin_agent_id`）。
 
 用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
 
-**开 PR 前**（节选，已确认规划代理）
+**开 PR 前**（节选，已确认开发代理）
 
-[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 开发 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | 🔄 进行中 |
-| 开发 | ⏳ 待完成 |
+| 开发 | 🔄 进行中 |
 | 初验 | ⏳ 待完成 |
 | 建 PR | ⏳ 待完成 |
 | 审查 | ⏳ 待完成 |
@@ -135,9 +132,9 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 审查返工：人工追加 +0 · 冲突补偿 +0
 
-主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+主体：阶段代理 · 动作：正在开发 · 阶段定位 · 开发 r1 · `agent-demo01`
 
-定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+定位：🏭 优化队列 · IMPLEMENTING · `workspace-demo01`
 
 **开 PR 后**（节选）
 
@@ -146,7 +143,6 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | ✅ 已完成 |
 | 开发 | ✅ 已完成 |
 | 初验 | ✅ 通过 |
 | 建 PR | ✅ 已创建 |
