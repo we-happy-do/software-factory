@@ -1,12 +1,13 @@
-"""Lightweight offline UI capture fixture for tests."""
+"""Lightweight offline UI visual fixture helpers for tests."""
 
 from __future__ import annotations
 
-import os
+import re
 import struct
-import sys
 import zlib
 from pathlib import Path
+
+_UI_DIR_RE = re.compile(r"UI 截图目录：`([^`]+)`")
 
 
 def chunk(name: bytes, data: bytes) -> bytes:
@@ -24,25 +25,24 @@ def png(pixel: int = 1, *, pixels: bytes | None = None, interlace: int = 0) -> b
     )
 
 
-def visual_result(_prompt: str = "", *, status: str = "passed", defects: list[str] | None = None) -> dict:
+def visual_result(
+    prompt: str = "",
+    *,
+    status: str = "passed",
+    defects: list[str] | None = None,
+    write_png: bool = True,
+    filename: str = "shot-0.png",
+    pixel: int = 0,
+) -> dict:
+    if write_png and status == "passed":
+        match = _UI_DIR_RE.search(prompt)
+        if match:
+            ui_dir = Path(match.group(1))
+            ui_dir.mkdir(parents=True, exist_ok=True)
+            (ui_dir / filename).write_bytes(png(pixel))
     return {
         "status": status,
         "defects": list(defects or []),
         "needs_human_reason": "need human check" if status == "needs_human" else None,
         "summary": f"visual {status}",
     }
-
-
-def main(mode: str = "ok") -> None:
-    if mode == "fail":
-        sys.stderr.write("ui_evidence command failed\n")
-        raise SystemExit(1)
-    out_dir = Path(os.environ.get("FACTORY_UI_OUTPUT_DIR") or (Path.cwd() / "test-results" / "evidence"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "shot-0.png").write_bytes(png(0))
-    if mode == "multi":
-        (out_dir / "shot-1.png").write_bytes(png(1))
-
-
-if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "ok")

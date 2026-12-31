@@ -37,7 +37,7 @@ def _extract_ui_dir(prompt: str) -> Path:
 
 
 class TestLightweightUIE2E(unittest.TestCase):
-    def _setup_env(self, *, with_command: bool = True, embed: bool = True):
+    def _setup_env(self, *, with_legacy_command: bool = False, embed: bool = True):
         tmp = tempfile.TemporaryDirectory(prefix="sf-ui-lite-")
         self.addCleanup(tmp.cleanup)
         queue_patch = mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(Path(tmp.name) / "queue")})
@@ -51,12 +51,18 @@ class TestLightweightUIE2E(unittest.TestCase):
             embed_in_pr_body=embed,
             upload_strategy="gist_git",
         )
-        if with_command:
-            cfg.commands["ui_evidence"] = [sys.executable, ui_fixtures.__file__, "ok"]
+        if with_legacy_command:
+            cfg.commands["ui_evidence"] = [sys.executable, "-c", "import sys; sys.exit(99)"]
         return origin_bare, target_repo, store, cfg
 
-    def test_ui_task_skips_audit_runs_command_visual_and_embeds_gist_in_pr(self) -> None:
-        origin_bare, _, store, cfg = self._setup_env(with_command=True, embed=True)
+    def test_legacy_ui_evidence_command_is_not_executed_and_visual_agent_delivers_pr_embed(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=True)
+        marker = store.run_dir / "legacy-command-ran.txt"
+        cfg.commands["ui_evidence"] = [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('ran'); raise SystemExit(42)",
+        ]
         stages: list[str] = []
 
         def handler(spec, _res_path, _agent_id):
@@ -69,8 +75,8 @@ class TestLightweightUIE2E(unittest.TestCase):
                 return {"status": "completed", "modified_working_tree": True, "summary": "impl ui"}
             if stage == "verifying_visual":
                 ui_dir = _extract_ui_dir(spec.prompt)
-                pngs = sorted(ui_dir.glob("*.png"))
-                self.assertGreaterEqual(len(pngs), 1)
+                self.assertEqual(list(ui_dir.glob("*.png")), [])
+                (ui_dir / "panel-focus.png").write_bytes(ui_fixtures.png(5))
                 return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "looks good"}
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
@@ -89,14 +95,44 @@ class TestLightweightUIE2E(unittest.TestCase):
         final = engine.run_until_pause()
 
         self.assertEqual(final.state, State.MERGED)
+        self.assertFalse(marker.exists(), "Legacy commands.ui_evidence must never be executed")
         self.assertEqual(stages, ["implementing", "verifying_visual", "reviewing"])
         self.assertIsNotNone(final.ui_evidence_gist_id)
         pr = scm.prs[final.pr_number]
         self.assertIn("<!-- factory-ui:start -->", pr.body)
+        self.assertIn("panel-focus.png", pr.body)
         self.assertIn("gist.githubusercontent.com", pr.body)
 
+    def test_ui_evidence_config_removes_output_dir_and_ignores_legacy_field(self) -> None:
+        cfg = UIEvidenceConfig()
+        self.assertFalse(hasattr(cfg, "output_dir"))
+        restored = UIEvidenceConfig.from_dict(
+            {"path_globs": ["ui/**"], "output_dir": "test-results/evidence", "embed_in_pr_body": True}
+        )
+        self.assertEqual(restored.path_globs, ["ui/**"])
+        self.assertTrue(restored.embed_in_pr_body)
+        self.assertNotIn("output_dir", restored.to_dict())
+
+    def test_visual_brief_guides_repo_spec_impact_capture_without_hardcoding(self) -> None:
+        _, _, store, cfg = self._setup_env(with_legacy_command=False, embed=False)
+        intake = store.load_intake()
+        state = store.load_state()
+        brief = render_stage_brief(
+            stage=State.VERIFYING,
+            substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+            intake=intake,
+            state=state,
+            repo_cfg=cfg,
+            result_path=str(store.results_dir / "verifying_visual-r1.json"),
+            ui_review_ref=str(store.run_dir / "ui" / "abc" / "1"),
+        )
+        for expected in ("AGENTS.md", "验证规范", "影响面", "视口", "交互", "避免全站截图", "逐张查看", "UI 截图目录："):
+            self.assertIn(expected, brief)
+        for forbidden in ("采集命令", "命令生成", "Playwright", "traceboard", "winwin", "verify:evidence"):
+            self.assertNotIn(forbidden, brief)
+
     def test_agent_captures_on_demand_without_ui_command(self) -> None:
-        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=True)
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=True)
         stages: list[str] = []
 
         def handler(spec, _res_path, _agent_id):
@@ -133,7 +169,7 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertIn("agent-shot.png", scm.prs[final.pr_number].body)
 
     def test_visual_failed_reworks_via_dev_fix_rounds_and_needs_human_pauses(self) -> None:
-        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=False)
         visual_calls = 0
         impl_calls = 0
 
@@ -182,7 +218,7 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertEqual(visual_calls, 3)
 
     def test_kernel_rejects_passed_without_nonempty_png_or_dirty_worktree(self) -> None:
-        origin_bare, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=False)
         cfg.budgets.max_dev_fix_rounds = 0
 
         def handler(spec, _res_path, _agent_id):
@@ -215,7 +251,7 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertIsNotNone(restored.ui_scope)
 
     def test_visual_brief_raises_when_fixed_section_exceeds_budget(self) -> None:
-        _, _, store, cfg = self._setup_env(with_command=False, embed=False)
+        _, _, store, cfg = self._setup_env(with_legacy_command=False, embed=False)
         intake = store.load_intake()
         state = store.load_state()
         cfg.budgets.brief_max_bytes = 200
@@ -231,15 +267,18 @@ class TestLightweightUIE2E(unittest.TestCase):
             )
 
     def test_approved_ui_recovery_rechecks_when_images_changed_or_missing(self) -> None:
-        origin_bare, target_repo, store, cfg = self._setup_env(with_command=False, embed=True)
+        origin_bare, target_repo, store, cfg = self._setup_env(with_legacy_command=True, embed=True)
         intake = store.load_intake()
         state = store.load_state()
         state.state = State.VERIFYING
         state.worktree_path = str(target_repo)
         dispatched: list[int] = []
 
-        def fake_dispatch(st, _stage, _substep, seq, **_kw):
+        def fake_dispatch(st, _stage, _substep, seq, **kw):
             dispatched.append(seq)
+            ui_dir = Path(kw["ui_review_ref"])
+            if not list(ui_dir.glob("*.png")):
+                (ui_dir / f"recovered-{seq}.png").write_bytes(ui_fixtures.png(seq + 10))
             res = store.results_dir / f"verifying_visual-r{seq}.json"
             return (
                 type("Res", (), {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"})(),
@@ -268,23 +307,17 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertNotIn("delivery", out)
         self.assertEqual(out["images"], [f"{cp['ui_dir']}/a.png", f"{cp['ui_dir']}/b.png"])
 
-        # Empty directory during recovery -> must reset to verified and re-run capture command.
+        # Empty directory during recovery -> must NOT run legacy ui_evidence command, re-dispatches visual agent.
         for p in ui_dir.glob("*.png"):
             p.unlink()
-        cfg.commands["ui_evidence"] = [sys.executable, ui_fixtures.__file__, "ok"]
         out2 = check_ui(ctx, state)
         self.assertIsInstance(out2, dict)
         self.assertEqual(dispatched, [1, 2])
-        self.assertEqual(out2["images"], [f"{cp['ui_dir']}/shot-0.png"])
+        self.assertEqual(out2["images"], [f"{cp['ui_dir']}/recovered-2.png"])
 
-    def test_ui_command_failure_reports_dirty_worktree_alongside_command_error(self) -> None:
-        origin_bare, _, store, cfg = self._setup_env(with_command=True, embed=False)
+    def test_visual_agent_dirty_worktree_is_rejected(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=False)
         cfg.budgets.max_dev_fix_rounds = 0
-        cfg.commands["ui_evidence"] = [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; import sys; Path('dirty-ui.tmp').write_text('oops'); sys.stderr.write('boom\\n'); sys.exit(1)",
-        ]
 
         def handler(spec, _res_path, _agent_id):
             stage = spec.labels["factory_stage"]
@@ -293,65 +326,20 @@ class TestLightweightUIE2E(unittest.TestCase):
                 (wt / "ui").mkdir(exist_ok=True)
                 (wt / "ui" / "dirty.tsx").write_text("export const D = 1;\n", encoding="utf-8")
                 return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
+            if stage == "verifying_visual":
+                ui_dir = _extract_ui_dir(spec.prompt)
+                (ui_dir / "shot.png").write_bytes(ui_fixtures.png(1))
+                (wt / "dirty-ui.tmp").write_text("oops", encoding="utf-8")
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "dirty"}
             raise AssertionError(f"Unexpected stage: {stage}")
 
         engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
         out = engine.run_until_pause()
         self.assertEqual(out.state, State.ESCALATED)
         self.assertIn("工作区被污染", out.escalation.reason)
-        self.assertIn("ui_evidence", out.escalation.reason)
-
-    def test_verified_retry_capture_clears_stale_pngs_before_running_command(self) -> None:
-        origin_bare, target_repo, store, cfg = self._setup_env(with_command=False, embed=False)
-        out_dir = store.run_dir / "external-ui-out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cfg.ui_evidence.output_dir = str(out_dir)
-        fresh_png = ui_fixtures.png(99)
-        cfg.commands["ui_evidence"] = [
-            sys.executable,
-            "-c",
-            (
-                "import os; from pathlib import Path; "
-                "ui_out = Path(os.environ['FACTORY_UI_OUTPUT_DIR']); "
-                "assert list(ui_out.rglob('*.png')) == [], f'stale pngs remained: {list(ui_out.rglob(\"*.png\"))}'; "
-                f"Path({str(out_dir / 'shot-0.png')!r}).write_bytes({fresh_png!r})"
-            ),
-        ]
-        intake = store.load_intake()
-        state = store.load_state()
-        state.state = State.VERIFYING
-        state.worktree_path = str(target_repo)
-
-        def fake_dispatch(_st, _stage, _substep, seq, **_kw):
-            res = store.results_dir / f"verifying_visual-r{seq}.json"
-            return (
-                type("Res", (), {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"})(),
-                res,
-            )
-
-        ctx = StageContext(
-            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
-            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
-            sync_skills_script=None, dispatch_agent=fake_dispatch, save_state=store.save_state,
-        )
-        begin_cycle(ctx, state, "feat(demo): ui retry", required=True)
-        cp = state.ui_checkpoint
-        ui_dir = store.run_dir / cp["ui_dir"]
-        ui_dir.mkdir(parents=True, exist_ok=True)
-        # Seed stale PNGs from a prior failed/aborted capture attempt
-        (ui_dir / "stale-old.png").write_bytes(ui_fixtures.png(1))
-        (ui_dir / "shot-0.png").write_bytes(ui_fixtures.png(2))
-
-        out = check_ui(ctx, state)
-        self.assertIsInstance(out, dict)
-        self.assertEqual(out["images"], [f"{cp['ui_dir']}/shot-0.png"])
-        self.assertFalse((ui_dir / "stale-old.png").exists())
-        self.assertEqual((ui_dir / "shot-0.png").read_bytes(), fresh_png)
 
     def test_check_ui_rejects_tampered_or_symlinked_ui_dir_without_deleting_outside_pngs(self) -> None:
-        from factory.engine_ui import _clear_ui_dir_pngs
-
-        origin_bare, target_repo, store, cfg = self._setup_env(with_command=True, embed=False)
+        origin_bare, target_repo, store, cfg = self._setup_env(with_legacy_command=True, embed=False)
         outside = store.run_dir.parent / "outside-keep"
         outside.mkdir(parents=True, exist_ok=True)
         keep_png = outside / "keep.png"
@@ -390,11 +378,89 @@ class TestLightweightUIE2E(unittest.TestCase):
         self.assertTrue(keep_png.is_file())
         ui_root.unlink()
 
-        # Case 3: nested symlinked subdirectory inside real ui_dir must not be traversed on cleanup
-        real_ui_dir = store.run_dir / expected_rel
-        real_ui_dir.mkdir(parents=True, exist_ok=True)
-        (real_ui_dir / "stale.png").write_bytes(ui_fixtures.png(1))
-        (real_ui_dir / "nested-link").symlink_to(outside, target_is_directory=True)
-        _clear_ui_dir_pngs(real_ui_dir, store.run_dir)
-        self.assertFalse((real_ui_dir / "stale.png").exists())
-        self.assertTrue(keep_png.is_file())
+    def test_non_ui_task_skips_visual_stage_and_ignores_legacy_command(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=True)
+        intake = store.load_intake()
+        intake.ui_touched = False
+        store.save_intake(intake)
+        marker = store.run_dir / "non-ui-legacy-ran.txt"
+        cfg.commands["ui_evidence"] = [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('ran'); raise SystemExit(99)",
+        ]
+        stages: list[str] = []
+
+        def handler(spec, _res_path, _agent_id):
+            stage = spec.labels["factory_stage"]
+            stages.append(stage)
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                (wt / "backend.py").write_text("VALUE = 1\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": "impl backend"}
+            if stage == "reviewing":
+                csr_dir = store.run_dir / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                return {
+                    "status": "completed",
+                    "csr_run_dir": str(csr_dir),
+                    "final_json_path": str(final_p),
+                    "publish_json_path": None,
+                    "summary": "approved",
+                }
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        scm = StubSCM(origin_bare)
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        final = engine.run_until_pause()
+
+        self.assertEqual(final.state, State.MERGED)
+        self.assertEqual(stages, ["implementing", "reviewing"])
+        self.assertFalse(marker.exists())
+        self.assertIsNone(final.ui_evidence_gist_id)
+        self.assertNotIn("<!-- factory-ui:start -->", scm.prs[final.pr_number].body)
+
+    def test_rework_cycle_isolates_new_head_dir_and_does_not_publish_stale_images(self) -> None:
+        origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=True)
+        visual_calls = 0
+        impl_calls = 0
+
+        def handler(spec, _res_path, _agent_id):
+            nonlocal visual_calls, impl_calls
+            stage = spec.labels["factory_stage"]
+            wt = Path(spec.cwd)
+            if stage == "implementing":
+                impl_calls += 1
+                (wt / "ui").mkdir(exist_ok=True)
+                (wt / "ui" / "drawer.tsx").write_text(f"export const Drawer = () => {impl_calls};\n", encoding="utf-8")
+                return {"status": "completed", "modified_working_tree": True, "summary": f"impl {impl_calls}"}
+            if stage == "verifying_visual":
+                visual_calls += 1
+                ui_dir = _extract_ui_dir(spec.prompt)
+                self.assertEqual(list(ui_dir.glob("*.png")), [])
+                if visual_calls == 1:
+                    (ui_dir / "stale-r1.png").write_bytes(ui_fixtures.png(1))
+                    return {"status": "failed", "defects": ["header clipped"], "needs_human_reason": None, "summary": "fail"}
+                (ui_dir / "fresh-r2.png").write_bytes(ui_fixtures.png(2))
+                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"}
+            if stage == "reviewing":
+                csr_dir = store.run_dir / "csr-r1"
+                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                return {
+                    "status": "completed",
+                    "csr_run_dir": str(csr_dir),
+                    "final_json_path": str(final_p),
+                    "publish_json_path": None,
+                    "summary": "approved",
+                }
+            raise AssertionError(f"Unexpected stage: {stage}")
+
+        scm = StubSCM(origin_bare)
+        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        final = engine.run_until_pause()
+
+        self.assertEqual(final.state, State.MERGED)
+        self.assertEqual(visual_calls, 2)
+        pr_body = scm.prs[final.pr_number].body
+        self.assertIn("fresh-r2.png", pr_body)
+        self.assertNotIn("stale-r1.png", pr_body)

@@ -83,12 +83,10 @@
         "check": ["bash", "-lc", "fnm exec --using=24 -- npm run check"],
         "verify": ["bash", "-lc", "fnm exec --using=24 -- npm run verify"],
         "wiki_index_check": ["bash", "-lc", "fnm exec --using=24 -- npm run wiki:index -- --check"],
-        "pr_docs_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-docs"],
-        "ui_evidence": ["bash", "-lc", "fnm exec --using=24 -- npm run verify:evidence -- --screenshots-only"]
+        "pr_docs_check": ["bash", "-lc", "fnm exec --using=24 -- npm run check:pr-docs"]
       },
       "ui_evidence": {
         "path_globs": ["src/ui/**", "src/components/ui/**", "src/app/**/*.tsx", "src/app/**/*.css", "**/*.css"],
-        "output_dir": "test-results/evidence",
         "embed_in_pr_body": false,
         "upload_strategy": "gist_git"
       }
@@ -107,8 +105,7 @@
         "check": ["node", "scripts/check.mjs"],
         "verify": ["node", "scripts/verify.mjs"],
         "wiki_index_check": ["node", "scripts/wiki-index.mjs", "--check"],
-        "pr_docs_check": ["node", "scripts/check-pr-docs.mjs"],
-        "ui_evidence": null
+        "pr_docs_check": ["node", "scripts/check-pr-docs.mjs"]
       },
       "ui_evidence": null
     },
@@ -120,8 +117,7 @@
         "check": ["python3", "scripts/check.py"],
         "verify": ["python3", "scripts/verify.py"],
         "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
-        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
-        "ui_evidence": null
+        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"]
       },
       "ui_evidence": null
     },
@@ -133,8 +129,7 @@
         "check": ["python3", "scripts/check.py"],
         "verify": ["python3", "scripts/verify.py"],
         "wiki_index_check": ["python3", "scripts/wiki_index.py", "--check"],
-        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"],
-        "ui_evidence": null
+        "pr_docs_check": ["python3", "scripts/check_pr_docs.py"]
       },
       "ui_evidence": null
     }
