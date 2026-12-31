@@ -28,12 +28,9 @@ SETTLED_AGENT_STATUSES = {"idle", "completed", "closed", "done", "stopped", "suc
 
 
 def uncertain_dispatch(state: RunState) -> RunnerError:
-    recovery = DISPATCH_RECOVERY
-    if state.pending_dispatch and state.pending_dispatch.receipt_conflict:
-        recovery = "启动回执与派发证据冲突，无法自动续接。请人工核对原 daemon 和 Agent，安全停止后 abort。"
     if state.paseo_workspace:
-        state.paseo_workspace.error, state.paseo_workspace.recovery = DISPATCH_UNCERTAIN, recovery
-    return RunnerError(recovery, code=DISPATCH_UNCERTAIN)
+        state.paseo_workspace.error, state.paseo_workspace.recovery = DISPATCH_UNCERTAIN, DISPATCH_RECOVERY
+    return RunnerError(DISPATCH_RECOVERY, code=DISPATCH_UNCERTAIN)
 
 
 def check_agent_inspection(
@@ -221,14 +218,6 @@ def verify_binding(state: RunState, cfg: RepoConfig, runner: PaseoRunner) -> Wor
         raise _fail(state, exc) from None
 
 
-def verify_cleanup_binding(state: RunState, cfg: RepoConfig, runner: PaseoRunner) -> Workspace:
-    """Destructive calls additionally require unambiguous workspace fields."""
-    ws = verify_binding(state, cfg, runner)
-    if not ws.aliases_consistent:
-        raise RunnerError("Conflicting workspace fields", code=_INVALID)
-    return ws
-
-
 def ensure_workspace(
     store: RunStore,
     cfg: RepoConfig,
@@ -281,7 +270,7 @@ def ensure_workspace(
             binding = _check_identity(state, *_checkout(state, cfg), runner.target_key())
             ws = _confirm(binding, runner)
             # Pin only corroborated evidence from this creation. Never adopt on resume.
-            if ws.aliases_consistent and ws.server_id and creation == (ws.id, ws.server_id):
+            if ws.server_id and creation == (ws.id, ws.server_id):
                 binding.server_id = ws.server_id
             binding.workspace_id = ws.id
             binding.phase = "bound"

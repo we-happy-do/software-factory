@@ -304,7 +304,7 @@ def _current(st: RunState, timeline: _Timeline, confidence: str) -> tuple[str, s
     return label, detail, summary, stage
 
 
-def build_progress(st: RunState, cfg: RepoConfig, *, confidence: str = "unknown") -> ProgressView:
+def build_progress(st: RunState, cfg: RepoConfig, *, confidence: str = "confirmed") -> ProgressView:
     """Read the stored run snapshot without modifying it or consulting external state."""
     timeline = _Timeline()
     for i, entry in enumerate(st.history):

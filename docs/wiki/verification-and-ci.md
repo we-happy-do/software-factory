@@ -77,7 +77,7 @@ FACTORY_PASEO_INTEGRATION=1 python3 -W error -m unittest tests.test_paseo_worksp
 
 ### 跨仓管理、回调与客户端验收
 
-先离线运行 `python3 -W error -m unittest tests.test_management_docs tests.test_overview tests.test_execution_probe tests.test_navigation tests.test_progress_dispatch tests.test_best_effort_stage_archive tests.test_paseo_workspace_integration.IsolationTests -v`。按上文的隔离步骤运行全组 LiveTests，缺少可销毁环境、专用 provider、原生父关系或收件端证据时标记 `needs_human` 并写明缺项。
+先离线运行 `python3 -W error -m unittest tests.test_management_docs tests.test_overview tests.test_execution tests.test_progress_dispatch tests.test_best_effort_stage_archive tests.test_paseo_workspace_integration.IsolationTests -v`。按上文的隔离步骤运行全组 LiveTests，缺少可销毁环境、专用 provider、原生父关系或收件端证据时标记 `needs_human` 并写明缺项。
 
 1. 从隔离的 home_repo 会话初始化两个项目的同名任务，包含同仓并发。分别核对默认总览、显式项目和历史范围、项目注册请求次数、自定义项目名称、工作区及各阶段完整 ID、原生 `ParentAgentId` 和实际 `pwd -P`。对照默认通知、改绑、关闭三种选择。查看各收件端原始用户消息，比对发送次数、内容和未收到的任务，排除助手复述或伪造消息。
 2. 通过引擎和真实发送线程验证进度，核对结果及后继状态先于阶段归档落盘，比较归档前后的成员清单、阶段回执、暂停现场与终态重试。再独立核验跨会话恢复、队列接力、返工、进程强杀与重启后的绑定、实际启动和发送次数。专用 provider 与真实 Codex 结果分列，不读取或修改 Codex 数据库。

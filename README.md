@@ -80,7 +80,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 
 依照[配置模板](./config/repos.example.json)设置 `notifications.management_mode`，新任务默认 `conversation`，回调先列主体再列定位。选 `project` 则先列定位，可继续用 `status --repo`。视图不改变任务归属、执行目录或查询权限。默认关闭 `runner.archive_agent_on_done`，启用后阶段正常完成时按 best-effort 归档阶段代理（自动跳过发起与回调会话，失败仅记录日志、不阻断流程）。`init` 可传 `--management-mode project`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖配置，选择随任务保存。
 
-总览和 `status --run` 的 `execution` 表明执行主体、动作和证据可信度。只把 `confirmed` 当作当前确认，等待回执、上次观测和预期动作均不可当作仍在运行。手机、桌面快捷入口尚未实测放行，按 `navigation.location` 文本定位，再核对完整 ID。升级、回退与客户端验收见[运行器说明](./docs/wiki/runner-and-superpowers.md)和[隔离验收规程](./docs/wiki/verification-and-ci.md)。
+总览和 `status --run` 的 `execution` 展示当前执行主体（`actor`）、动作（`action`）与活动代理 ID（`agent_id`），并按 `navigation.location` 提供文本定位。升级、回退与实机验收见[运行器说明](./docs/wiki/runner-and-superpowers.md)和[隔离验收规程](./docs/wiki/verification-and-ci.md)。
 
 新 run 首次派发时按目标 Git 主仓的规范路径归组，沿用项目自定义名称。每个 run 独占一个可见的「🏭 需求短标题」工作区，同名时追加短标识。各阶段在该 run 的 worktree 中启动独立 Agent。可用标签 `factory_run=<run_id>` 查找，或看 `status --run` 的这些字段（示例节选）：
 

@@ -26,7 +26,6 @@ from factory.engine_stages import (
     handle_workspace_ready,
     stage_attempt_num,
 )
-from factory.execution_probe import ExecutionProbe, operation
 from factory.git_ops import current_head_sha, working_tree_fingerprint
 from factory.machine import (
     escalate,
@@ -76,7 +75,6 @@ class FactoryEngine(StageDispatcher):
         self.store, self.repo_cfg, self.runner, self.scm = store, repo_cfg, runner, scm
         self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
         self.clock_fn = clock_fn
-        self.probe = ExecutionProbe(store)
         self.queue_dir = queue_dir
         self.phase_locks = phase_locks if phase_locks is not None else PhaseLockManager(
             queue_dir if queue_dir is not None else resolve_queue_dir(repo_cfg.queue)
@@ -135,8 +133,7 @@ class FactoryEngine(StageDispatcher):
             and active.round_num == round_num
         )
         if not reusing_active and not state.pending_dispatch and state.pr_number is not None:
-            with operation(self.probe, state, "pre_review"):
-                guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
+            guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
                 return guard_esc
 
@@ -251,7 +248,6 @@ class FactoryEngine(StageDispatcher):
     def run_until_pause(self) -> RunState:
         """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
         with self.store.acquire_lock():
-            self.probe.clear()
             intake = self.store.load_intake()
             state = self.store.load_state()
             if state.state in {State.INTAKE, State.DESIGNING}:
@@ -260,7 +256,7 @@ class FactoryEngine(StageDispatcher):
                 store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
                 sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
                 dispatch_agent=lambda st, stage, sub, r, **kw: self._dispatch_stage_agent(intake, st, stage, sub, r, **kw),
-                save_state=self._save_state, phase_locks=self.phase_locks, probe=self.probe,
+                save_state=self._save_state, phase_locks=self.phase_locks,
             )
             try:
                 dispatch = ProgressDispatch(self.store, self.repo_cfg, intake, self.runner)
@@ -268,9 +264,6 @@ class FactoryEngine(StageDispatcher):
                 log_notify_error(self.store, "PROGRESS", state.caller_agent_id or "", exc)
                 dispatch = None
             try:
-                if dispatch is not None:
-                    self.probe.observer = dispatch.observe
-                    self.probe.invalidate = dispatch.invalidate
                 last = state.history[-1] if state.history else None
                 if (dispatch is not None and not state.active_agent
                         and isinstance(last, dict) and last.get("event") == "resume"):
@@ -296,7 +289,6 @@ class FactoryEngine(StageDispatcher):
                             f"Unhandled {type(exc).__name__} in {state.state.value}: {exc}",
                             evidence,
                         )
-                    self.probe.clear()
                     self._save_state(state)
                     if (dispatch is not None and state.state != prev_state and state.state not in PAUSED_STATES
                             and state.state not in TERMINAL_STATES and len(state.history) > size):
@@ -304,9 +296,7 @@ class FactoryEngine(StageDispatcher):
                         if isinstance(last, dict) and last.get("from") == prev_state and last.get("to") == state.state:
                             dispatch.submit(state)
             finally:
-                self.probe.clear()
                 if dispatch is not None:
-                    self.probe.observer = self.probe.invalidate = None
                     dispatch.close()
             self._finalize(intake, state)
             return state

@@ -70,7 +70,6 @@ class OverviewTest(unittest.TestCase):
             row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
             self.assertEqual(row["execution"]["action"], "已取得调度租约，等待启动" if leased else "等待同仓任务")
             self.assertEqual(row["pending"], not leased)
-            self.assertEqual(row["execution"]["confidence"], "confirmed" if leased else "last_seen")
 
     def test_parent_components(self):
         data = json.loads(self.cfg.read_text())
@@ -100,7 +99,7 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(len({r["title"] for r in rows}), 3)
         self.assertEqual(len(rows[0]["budgets"]), 5)
         self.assertEqual(rows[0]["budgets"][0]["remaining"], 0)
-        self.assertTrue(all(not r["navigation"]["links"] for r in rows))
+        self.assertTrue(all("location" in r["navigation"] for r in rows))
 
     def test_explicit_and_history(self):
         self.create("one", "cold", State.DESIGN_FROZEN)
@@ -141,23 +140,15 @@ class OverviewTest(unittest.TestCase):
         self.assertNotIn("outside", json.dumps(mine))
         self.assertIn("fallback", {r["limits_source"] for r in mine["runs"]})
 
-    def test_optional_evidence_is_untrusted_and_lease_matches_full_path(self):
+    def test_lease_matches_full_path(self):
         warm = self.create("one", "lease", State.DESIGN_FROZEN)
         self.create("two", "lease", State.DESIGN_FROZEN)
         self.queue.save_registry([QueueRegistryEntry("lease", "one", str(warm),
                                                      dispatched_pid=12, dispatched_at="recent")])
-        from factory.execution_probe import read_observation
-
-        target = self.base / "outside/marker.json"
-        target.write_text('{"external":true}')
-        (self.base / "two/.factory/runs/a/execution.json").symlink_to(target)
-        with patch("factory.overview.read_observation", wraps=read_observation) as read:
-            rows = self.overview()["runs"]
-        self.assertEqual([call.kwargs["data"] for call in read.call_args_list
-                          if call.args[1].repo_name == "two" and call.args[1].run_id == "a"], [None])
+        rows = self.overview()["runs"]
         self.assertEqual([r["project"] for r in rows if r["run_id"] == "lease"], ["one"])
         self.assertEqual([r["execution"]["actor"] for r in rows
-                          if r["project"] == "two" and r["run_id"] == "a"], ["unknown"])
+                          if r["project"] == "two" and r["run_id"] == "a"], ["factory"])
 
     def test_wrong_root_and_file_links_are_isolated(self):
         bad = self.create("one", "bad-root", State.PLANNING)

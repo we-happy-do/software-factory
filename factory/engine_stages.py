@@ -34,7 +34,6 @@ from factory.engine_merge import (
     handle_merging,
 )
 from factory.engine_ui import begin_cycle, check_cycle_identity, check_ui
-from factory.execution_probe import operation
 from factory.models import CIStatus, PRSnapshot, RunState, StageResult
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
@@ -70,13 +69,12 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
         ctx.save_state(state)
 
     try:
-        with operation(ctx.probe, state, "setup"):
-            ws = git_ops.prepare_worktree(
-                Path(ctx.repo_cfg.root), ctx.intake.run_id, state.branch or slugify_run_id(ctx.intake.run_id), base,
-                existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
-                workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
-                on_worktree=record_ownership,
-            )
+        ws = git_ops.prepare_worktree(
+            Path(ctx.repo_cfg.root), ctx.intake.run_id, state.branch or slugify_run_id(ctx.intake.run_id), base,
+            existing_worktree=existing, sync_skills_script=ctx.sync_skills_script,
+            workspace_setup=ctx.repo_cfg.workspace_setup, log_dir=ctx.store.logs_dir,
+            on_worktree=record_ownership,
+        )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])
     return machine.on_workspace_ready(
@@ -202,17 +200,15 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
     if isinstance(section, RunState):
         return section
     try:
-        with operation(ctx.probe, state, "push"):
-            git_ops.push_branch(wt, branch, force_with_lease=False)
+        git_ops.push_branch(wt, branch, force_with_lease=False)
     except git_ops.GitError as exc:
         return machine.escalate(state, "GIT_PUSH_FAILED", str(exc), [])
     title = state.commit_message or machine.validate_commit_message(None, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        with operation(ctx.probe, state, "pr"):
-            if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
-                pr = _publish_ui(ctx, state, base, branch, title, section)
-            else:
-                pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))
+        if state.pending_ui_pr_number or (state.ui_checkpoint or {}).get("required") or needs_ui_update(state, section):
+            pr = _publish_ui(ctx, state, base, branch, title, section)
+        else:
+            pr = ctx.scm.create_or_update_pr(wt, base, branch, title, render_pr_body(ctx.intake, state, section))
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
     if state.ui_checkpoint:
@@ -261,8 +257,7 @@ def handle_reverifying(ctx: StageContext, state: RunState) -> RunState:
     if isinstance(section, RunState):
         return section
     try:
-        with operation(ctx.probe, state, "push"):
-            git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
+        git_ops.push_branch(wt, branch, force_with_lease=(state.reverify_origin == ReverifyOrigin.MERGING_REBASE))
     except git_ops.GitError as exc:
         return _fail(str(exc), code="GIT_PUSH_FAILED")
 
@@ -317,6 +312,4 @@ def handle_ci_waiting(ctx: StageContext, state: RunState) -> RunState:
                 state, repo_cfg=ctx.repo_cfg,
                 ci_status=CIStatus(head_sha=state.head_sha, state="TIMED_OUT", summary=f"CI timed out after {ctx.repo_cfg.budgets.ci_timeout_sec}s: {ci.summary}"),
             )
-        same_head = ci.observed_head_sha == ci.head_sha == state.head_sha
-        with operation(ctx.probe if same_head else None, state, "ci_pending", observed_at=ci.observed_at):
-            ctx.sleep_fn(ctx.repo_cfg.budgets.ci_poll_interval_sec)
+        ctx.sleep_fn(ctx.repo_cfg.budgets.ci_poll_interval_sec)

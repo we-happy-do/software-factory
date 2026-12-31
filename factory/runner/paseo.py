@@ -164,12 +164,8 @@ class PaseoRunner:
             "--path", str(path), "--title", title, "--no-background",
         )
         ws = payloads.workspace(payloads.receipt(raw))
-        self.creation_identity = (ws.id, ws.server_id) if ws.aliases_consistent else None
+        self.creation_identity = (ws.id, ws.server_id)
         return ws.id
-
-    def readonly_snapshot(self, deadline: float) -> None:
-        """No audited bounded transport without daemon auto-start on this CLI."""
-        return None
 
     def list_agents(self) -> list[payloads.Agent]:
         raw = self._workspace_command("ls", "--global", "--all")

@@ -289,8 +289,6 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
         ctx.save_state(state)
 
     seq = int(cp["sequence"])
-    if ctx.probe:
-        ctx.probe.clear()
     outcome = ctx.dispatch_agent(
         state,
         state.state,

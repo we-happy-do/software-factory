@@ -9,26 +9,12 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from factory.execution import Observation, describe_execution
-from factory.execution_probe import read_observation
+from factory.execution import build_navigation, describe_execution
 from factory.models import RepoConfig, RunState
-from factory.navigation import TargetProof, navigation
-from factory.overview_store import directory, iter_managed_runs, queue_entries, read_object
+from factory.overview_store import directory, iter_managed_runs, queue_entries
 from factory.progress import build_progress, display_text
 from factory.queue_store import is_pid_alive
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
-from factory.store import RunStore
-
-
-def _observation(path: Path, st: RunState):
-    with directory(path) as fd:
-        try:
-            data = read_object(fd, "execution.json")
-        except (OSError, ValueError, RecursionError):
-            data = None
-        if RunState.from_dict(read_object(fd, "state.json")) != st:
-            raise ValueError("snapshot changed")
-        return read_observation(RunStore(path), st, dir_fd=fd, data=data)
 
 
 def _cleanup_pending(st: RunState, root: Path) -> bool:
@@ -69,19 +55,12 @@ def _row(st, intake, cfg, path, args, entries):
     elif not args.history and st.state in TERMINAL_STATES | {State.INTAKE, State.DESIGNING}:
         return None
 
-    obs = _observation(Path(path), st)
-    if st.state == State.DESIGN_FROZEN and not args.history and not (
-        dispatched or st.queued_at or obs.worker == "alive"
-    ):
+    if st.state == State.DESIGN_FROZEN and not args.history and not (dispatched or st.queued_at):
         return None
 
     # Free-form diagnostics can contain other sessions' blocker IDs and paths.
     public = replace(st, escalation=None, last_error_summary=None)
-    execution = describe_execution(public, obs)
-    if leased and execution.actor == "queue":
-        obs = Observation(fresh=True, consistent=True, queue_reason="lease", observed_at=entry.dispatched_at)
-        execution = describe_execution(public, obs)
-    proof = TargetProof(parent=obs.parent) if execution.agent_id else None
+    execution = describe_execution(public, queue_reason="lease" if leased else None)
     issue = None
     if cleanup:
         issue = "待清理"
@@ -93,7 +72,7 @@ def _row(st, intake, cfg, path, args, entries):
         project=st.repo_name, title=display_text(intake.title, 36), run_id=st.run_id,
         run_dir=path, state=st.state.value, updated_at=st.updated_at, pending=pending,
         execution=asdict(execution), issue=issue, workspace=binding.title if binding else None,
-        navigation=navigation(public, execution, proof), management_mode=st.management_mode or "project",
+        navigation=build_navigation(public, execution), management_mode=st.management_mode or "project",
         limits_source="config" if cfg else "fallback",
     )
     if args.budgets:

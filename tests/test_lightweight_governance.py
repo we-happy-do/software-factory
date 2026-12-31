@@ -236,11 +236,11 @@ class LightweightGovernanceTests(unittest.TestCase):
             )
             captured: dict[str, object] = {}
 
-            def _fake_obs(_ctx, _state, _op, _cmd, _cwd, log_path, **kwargs):
+            def _fake_run(_cmd, _cwd, log_path, **kwargs):
                 captured.update(kwargs)
                 return CommandResult(returncode=0, duration_sec=0.1, log_path=log_path, tail="")
 
-            with patch("factory.engine_helpers._observed_command", side_effect=_fake_obs):
+            with patch("factory.engine_helpers.run_logged_command", side_effect=_fake_run):
                 ok, err, _ = run_csr_resolve_comments(
                     ctx,
                     root,

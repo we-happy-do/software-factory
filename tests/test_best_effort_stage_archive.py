@@ -10,7 +10,6 @@ from pathlib import Path
 
 from factory import git_ops
 from factory.engine_dispatch import StageDispatcher
-from factory.execution_probe import ExecutionProbe
 from factory.models import (
     AgentStatus,
     DesignRef,
@@ -82,7 +81,6 @@ class _MiniDispatcher(StageDispatcher):
         self.store = store
         self.repo_cfg = repo_cfg
         self.runner = runner
-        self.probe = ExecutionProbe(store)
 
 
 class BestEffortStageArchiveTests(unittest.TestCase):

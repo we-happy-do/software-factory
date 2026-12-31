@@ -1,7 +1,6 @@
 """Recovery after a worker dies or loses the launch receipt."""
 
 import json
-import os
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -215,21 +214,6 @@ class DispatchTests(unittest.TestCase):
         )
         return harness, rid, directory, cfg, out
 
-    def test_idle_with_work_or_pending_permissions_blocks_consumption(self):
-        for event in ("busy_idle", "permission_idle", "waiting_idle"):
-            with self.subTest(event=event):
-                harness, rid, directory, cfg, out = self._run(event)
-                self.assertEqual(out["state"], "ESCALATED")
-                ref = RunStore(directory).load_state().active_agent
-                self.assertIsNotNone(ref)
-                Path(ref.result_path).unlink()
-                args = ["--run", str(directory), "--config", str(cfg)]
-                self.assertEqual(harness.invoke_cli(["resume", *args])[0], 0)
-                _, after = harness.invoke_cli(["run", *args])
-                self.assertEqual(after["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
-                self.assertEqual(RunStore(directory).load_state().active_agent, ref)
-                self.assertEqual(len(harness.read_run_events(rid)), 1)
-
     def test_duplicate_token_never_relaunches_or_deletes_result(self):
         harness, rid, directory, cfg, out = self._run("duplicate")
         self.assertEqual(out["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
@@ -273,72 +257,6 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(state.paseo_workspace.agent_ids), 1)
         self.assertIsNone(state.pending_dispatch)
         self.assertIsNone(state.active_agent)
-
-    def test_contradictory_launch_receipt_remains_blocked_after_restart(self):
-        for field in ("wrong_cwd", "wrong_id"):
-            with self.subTest(field=field):
-                harness, rid, directory, cfg, out = self._run(field)
-                self.assertEqual(out["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
-                args = ["--run", str(directory), "--config", str(cfg)]
-                rc, _ = harness.invoke_cli(["resume", *args])
-                self.assertEqual(rc, 0)
-                rc, after = harness.invoke_cli(["run", *args])
-                self.assertEqual(rc, 0)
-                self.assertEqual(after["state"], "ESCALATED")
-                self.assertEqual(after["escalation_code"], "PASEO_DISPATCH_UNCERTAIN")
-                state = RunStore(directory).load_state()
-                self.assertIsNotNone(state.pending_dispatch)
-                self.assertIsNone(state.active_agent)
-                self.assertEqual(state.paseo_workspace.agent_ids, [])
-                self.assertEqual(len(harness.read_run_events(rid)), 1)
-
-    def test_active_recovery_requires_original_unique_token_and_full_id(self):
-        harness, rid, directory, _, _ = self._run("normal")
-        store = RunStore(directory)
-        state = store.load_state()
-        state.state = State.PLANNING
-        cfg = RepoConfig("target", str(directory.parents[2]))
-        env = patch.dict(os.environ, harness.make_env(), clear=True)
-        env.start()
-        self.addCleanup(env.stop)
-        runner = PaseoRunner(binary=str(harness.bin_dir / "paseo"))
-        engine = FactoryEngine(store, cfg, runner, None)
-        intake = store.load_intake()
-        with patch.object(runner, "wait", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-            engine._handle_planning(intake, state)
-
-        active = store.load_state().active_agent
-        path = harness.state_dir / "agents" / (active.agent_id + ".json")
-        metadata = json.loads(path.read_text())
-        result = Path(active.result_path)
-        result.write_bytes(b'{"status":"needs_human"}')
-        late = dict(metadata, agent_id=active.agent_id + "-late")
-        late_path = path.with_name(late["agent_id"] + ".json")
-        for event in ("duplicate", "changed", "replacement"):
-            with self.subTest(event=event):
-                original = dict(metadata, labels=dict(metadata["labels"]))
-                if event != "changed":
-                    late_path.write_text(json.dumps(late))
-                else:
-                    late_path.unlink(missing_ok=True)
-                if event != "duplicate":
-                    original["labels"]["factory_dispatch"] = "changed"
-                path.write_text(json.dumps(original))
-                outcome = engine._handle_planning(intake, store.load_state())
-                self.assertEqual(outcome.state, State.ESCALATED)
-                self.assertEqual(outcome.escalation.code, "PASEO_DISPATCH_UNCERTAIN")
-                self.assertEqual(outcome.active_agent, active)
-                self.assertEqual(result.read_bytes(), b'{"status":"needs_human"}')
-                self.assertEqual(len(harness.read_run_events(rid)), 2)
-
-        late_path.unlink(missing_ok=True)
-        path.write_text(json.dumps(metadata))
-        legacy = store.load_state().to_dict()
-        legacy["active_agent"].pop("dispatch_token", None)
-        restored = RunState.from_dict(legacy)
-        outcome = engine._handle_planning(intake, restored)
-        self.assertEqual(outcome.state, State.IMPLEMENTING)
-        self.assertEqual(len(harness.read_run_events(rid)), 2)
 
     def test_legacy_active(self):
         harness, rid, directory, _, _ = self._run("normal")
@@ -475,7 +393,7 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(ref2.agent_id, aid)
                     self.assertEqual(obs2.status, status)
 
-            # Still reject when pending_permissions is non-empty, running, stopping, or result missing.
+            # Still reject when running or result missing.
             agent_bg = Agent(
                 aid, "ws-1", str(wt), "idle", dict(labels),
                 background_work=None, waiting_on=0, archived_at=None, background=True,
@@ -485,35 +403,8 @@ class DispatchTests(unittest.TestCase):
                 raw={
                     "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt), "Status": "idle",
                     "Labels": dict(labels), "Background": True,
-                    "WaitingOn": 0, "PendingPermissions": [], "Archived": False, "ArchivedAt": None,
                 },
             )
-            inspected_pending = AgentStatus(
-                aid, "idle",
-                raw={
-                    "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt), "Status": "idle",
-                    "Labels": dict(labels), "Background": True,
-                    "WaitingOn": 0, "PendingPermissions": ["perm-1"], "Archived": False, "ArchivedAt": None,
-                },
-            )
-            for settled_flag in (True, False):
-                with (
-                    patch.object(runner, "list_agents", return_value=[agent_bg]),
-                    patch.object(runner, "inspect", return_value=inspected_pending),
-                    self.assertRaises(RunnerError) as ctx_perm,
-                ):
-                    _reconcile(state, runner, settled=settled_flag)
-                self.assertEqual(ctx_perm.exception.code, "PASEO_DISPATCH_UNCERTAIN")
-
-            with (
-                patch.object(runner, "list_agents", return_value=[agent_bg]),
-                patch.object(runner, "inspect", return_value=inspected_clean) as mock_stop_inspect,
-                self.assertRaises(RunnerError) as ctx_stopping,
-            ):
-                _reconcile(state, runner, stopping=True)
-            self.assertEqual(ctx_stopping.exception.code, "PASEO_DISPATCH_UNCERTAIN")
-            mock_stop_inspect.assert_not_called()
-
             agent_running = Agent(
                 aid, "ws-1", str(wt), "running", dict(labels),
                 background_work=None, waiting_on=0, archived_at=None, background=True,
@@ -536,3 +427,80 @@ class DispatchTests(unittest.TestCase):
                 _reconcile(state, runner, settled=True)
             self.assertEqual(ctx_missing.exception.code, "PASEO_DISPATCH_UNCERTAIN")
             mock_missing_inspect.assert_not_called()
+
+    def test_reconcile_settled_rejects_nonzero_background_work_or_waiting_on(self):
+        from factory.engine_dispatch import _reconcile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            result_file = root / "implementing-r1.json"
+            result_file.write_text(json.dumps({"status": "completed", "summary": "done"}), encoding="utf-8")
+
+            runner = PaseoRunner(launch_lock_dir=root, sleep_fn=lambda _: None)
+            dispatch_id = "tok-activity-1"
+            aid = "agent-act-0001"
+            labels = {
+                "factory_run": "rid-act",
+                "factory_stage": "implementing",
+                "factory_round": "1",
+                "factory_dispatch": dispatch_id,
+            }
+            binding = PaseoWorkspace(
+                "rid-act", runner.target_key(), tmp, str(wt), "Task", "bound",
+                "proj-1", "ws-1", "ws-1", agent_ids=[aid], dispatch_tokens={aid: dispatch_id},
+            )
+            active = ActiveAgentRef(
+                aid, State.IMPLEMENTING, None, 1, "codex", str(result_file),
+                "2026-12-30T00:00:00Z", dispatch_token=dispatch_id,
+            )
+            state = RunState(
+                "rid-act", "repo", State.IMPLEMENTING, worktree_path=str(wt),
+                branch="factory/rid-act", active_agent=active, paseo_workspace=binding,
+            )
+            inspected = AgentStatus(
+                aid, "idle",
+                raw={
+                    "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt),
+                    "Status": "idle", "Labels": dict(labels), "Background": False,
+                },
+            )
+
+            for bg_work, waiting_on in (
+                ({"count": 1}, 0),
+                ({"count": 0, "shells": 1}, None),
+                (None, 1),
+                ({"count": 0}, 2),
+            ):
+                with self.subTest(reject=(bg_work, waiting_on)):
+                    row = Agent(
+                        aid, "ws-1", str(wt), "idle", dict(labels),
+                        background_work=bg_work, waiting_on=waiting_on, background=False,
+                    )
+                    with (
+                        patch.object(runner, "list_agents", return_value=[row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                        self.assertRaises(RunnerError) as ctx_err,
+                    ):
+                        _reconcile(state, runner, settled=True)
+                    self.assertEqual(ctx_err.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+
+            for bg_work, waiting_on in (
+                (None, None),
+                (None, 0),
+                ({"count": 0}, 0),
+                ({"count": 0, "shells": 0}, None),
+            ):
+                with self.subTest(allow=(bg_work, waiting_on)):
+                    row = Agent(
+                        aid, "ws-1", str(wt), "idle", dict(labels),
+                        background_work=bg_work, waiting_on=waiting_on, background=False,
+                    )
+                    with (
+                        patch.object(runner, "list_agents", return_value=[row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                    ):
+                        ref, obs = _reconcile(state, runner, settled=True)
+                    self.assertEqual(ref.agent_id, aid)
+                    self.assertEqual(obs.status, "idle")
