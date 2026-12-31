@@ -16,7 +16,7 @@ from pathlib import Path
 
 from factory import repo_identity
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
-from factory.repo_identity import GitError, repo_git_admin_lock
+from factory.repo_identity import GitError, repo_git_admin_lock, run_git_network_with_retry
 from factory.repo_identity import check_git_credential_for_host as check_git_credential_for_host
 from factory.store import ensure_factory_excluded
 
@@ -44,7 +44,11 @@ def _run_git_bytes(cwd: Path | None, args: Sequence[str], *, check: bool = True,
     cmd = ["git", "-c", "core.quotepath=false", *(["-C", str(cwd)] if cwd is not None else []), *args]
     env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=cwd)
     try:
-        proc = subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
+        proc = (
+            run_git_network_with_retry(lambda: subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec))
+            if args and args[0] in {"fetch", "push"}
+            else subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
+        )
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"git {' '.join(args)} timed out after {timeout_sec}s") from exc
     if check and proc.returncode != 0:

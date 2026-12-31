@@ -18,7 +18,6 @@ from factory.queue_models import (
 )
 from factory.queue_policy import (
     CapacityTracker,
-    RepoPolicyEntry,
     effective_repo_key,
     fifo_key,
 )
@@ -321,14 +320,13 @@ def evaluate_queue_and_plan(
     *,
     max_concurrent_runs: int,
     max_concurrent_runs_per_repo: int = 2,
-    registered_policies: Sequence[RepoPolicyEntry] = (),
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
     exclude_run_ids: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> DispatchPlan:
     """Evaluate queue state and compute deterministic admission plan."""
     tracker = CapacityTracker.from_runs(
         runs, max_concurrent_runs=max_concurrent_runs,
-        registered_policies=registered_policies, exclude_run_ids=exclude_run_ids,
+        exclude_run_ids=exclude_run_ids,
     )
     amb_set, excl_set = set(ambiguous_ids or ()), set(exclude_run_ids)
     by_id: dict[str, QueueRunSnapshot] = {r.run_id: r for r in runs}
@@ -398,7 +396,6 @@ def evaluate_queue_and_plan(
         running=running_views, queued=queued_views, paused_or_failed_blockers=paused_or_failed,
         max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
         repo_usage=tracker.build_repo_usage(runs),
-        config_conflicts=tracker.config_conflicts_list(),
     )
     return DispatchPlan(dispatch_run_ids=dispatch_run_ids, blocked_reasons=blocked_reasons, status=status)
 
@@ -410,13 +407,12 @@ def build_queue_status(
     max_concurrent_runs_per_repo: int = 2,
     repo_filter: str | None = None,
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
-    registered_policies: Sequence[RepoPolicyEntry] = (),
 ) -> QueueStatusSnapshot:
     """Build queue status snapshot with optional repo filtering preserving global metrics."""
     plan = evaluate_queue_and_plan(
         runs, max_concurrent_runs=max_concurrent_runs,
         max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
-        registered_policies=registered_policies, ambiguous_ids=ambiguous_ids,
+        ambiguous_ids=ambiguous_ids,
     )
     if repo_filter is None or not repo_filter.strip():
         return plan.status
@@ -435,5 +431,4 @@ def build_queue_status(
         running=running, queued=queued, paused_or_failed_blockers=blockers,
         max_concurrent_runs_per_repo=plan.status.max_concurrent_runs_per_repo,
         repo_usage={k: v for k, v in plan.status.repo_usage.items() if target in v.get("repos", [])},
-        config_conflicts=[c for c in plan.status.config_conflicts if target in c.get("repos", [])],
     )

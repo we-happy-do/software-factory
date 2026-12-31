@@ -918,7 +918,6 @@ class TestModelsAndProtocols(unittest.TestCase):
             paused_or_failed_blockers=[],
             max_concurrent_runs_per_repo=2,
             repo_usage={"/tmp/demo/.git": {"active": 1, "limit": 2}},
-            config_conflicts=[{"code": "REPO_CONFIG_CONFLICT", "repo_identity": "/tmp/demo/.git"}],
         )
         self.assertEqual(
             QueueStatusSnapshot.from_dict(json.loads(json.dumps(status.to_dict()))),

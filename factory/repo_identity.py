@@ -7,9 +7,11 @@ import fcntl
 import hashlib
 import os
 import subprocess
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, TypeVar
 
 from factory.cmd_runner import clean_subprocess_env
 
@@ -18,13 +20,65 @@ __all__ = [
     "check_git_credential_for_host",
     "external_branch",
     "fetch_and_check_base_included",
+    "is_transient_git_network_error",
     "main_checkout",
     "repo_git_admin_lock",
     "repo_identity_lock_key",
     "resolve_repo_identity",
     "resolve_worktree_branch",
     "resolve_worktree_real_path",
+    "run_git_network_with_retry",
 ]
+
+_T = TypeVar("_T")
+_TRANSIENT_GIT_NETWORK_PATTERNS: tuple[str, ...] = (
+    "unexpected eof",
+    "tls connect error",
+    "ssl_error",
+    "connection reset",
+    "failed to connect",
+    "could not resolve host",
+    "early eof",
+    "remote end hung up unexpectedly",
+    "http/2 stream",
+    "timed out",
+)
+
+
+def is_transient_git_network_error(detail: str) -> bool:
+    """Return True iff `detail` matches a transient remote Git network/TLS error."""
+    low = detail.lower()
+    return any(pattern in low for pattern in _TRANSIENT_GIT_NETWORK_PATTERNS)
+
+
+def _proc_detail(proc: subprocess.CompletedProcess[Any]) -> str:
+    raw = proc.stderr or proc.stdout
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace").strip()
+    return (raw or "").strip()
+
+
+def run_git_network_with_retry(
+    run_fn: Callable[[], subprocess.CompletedProcess[_T]],
+    *,
+    retry_delays: Sequence[float] = (1.0, 2.0),
+    sleep_fn: Callable[[float], None] | None = None,
+) -> subprocess.CompletedProcess[_T]:
+    """Run a remote git command, retrying up to `len(retry_delays)` times on transient network errors."""
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    attempts = len(retry_delays)
+    for idx in range(attempts + 1):
+        try:
+            proc = run_fn()
+        except subprocess.TimeoutExpired:
+            if idx < attempts:
+                sleeper(retry_delays[idx])
+                continue
+            raise
+        if proc.returncode == 0 or idx >= attempts or not is_transient_git_network_error(_proc_detail(proc)):
+            return proc
+        sleeper(retry_delays[idx])
+    raise AssertionError("unreachable")
 
 
 def _run_git(
@@ -157,7 +211,9 @@ def fetch_and_check_base_included(
             full_remote_ref = f"refs/remotes/origin/{norm_base}"
             refspec = f"+refs/heads/{norm_base}:{full_remote_ref}"
             with repo_git_admin_lock(wt):
-                fetch_proc = _run_git(wt, ["fetch", "origin", refspec], timeout_sec=timeout_sec)
+                fetch_proc = run_git_network_with_retry(
+                    lambda: _run_git(wt, ["fetch", "origin", refspec], timeout_sec=timeout_sec)
+                )
                 if fetch_proc.returncode != 0:
                     detail = (fetch_proc.stderr or fetch_proc.stdout).strip() or f"rc={fetch_proc.returncode}"
                     raise RuntimeError(f"git fetch origin {norm_base} failed: {detail}")

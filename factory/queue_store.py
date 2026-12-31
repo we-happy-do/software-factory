@@ -20,6 +20,7 @@ from factory.repo_identity import (
     resolve_repo_identity,
     resolve_worktree_branch,
     resolve_worktree_real_path,
+    run_git_network_with_retry,
 )
 from factory.repo_registry import ConfigError, load_repo_config
 from factory.states import State
@@ -260,7 +261,9 @@ def fast_forward_main_repo(
             if status_proc.returncode != 0 or status_proc.stdout.strip():
                 return _finish(False, "skipped: dirty working tree")
 
-            pull_proc = _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
+            pull_proc = run_git_network_with_retry(
+                lambda: _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
+            )
         combined = "\n".join(
             part.strip() for part in (pull_proc.stdout, pull_proc.stderr) if part and part.strip()
         )

@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -1046,6 +1047,337 @@ class TestGitOps(unittest.TestCase):
             self.assertTrue(included_after)
             self.assertEqual(base_sha_after, peer_sha)
             self.assertTrue((wt / "peer_restricted.txt").is_file())
+
+
+class TestGitNetworkTransientRetry(unittest.TestCase):
+    def test_is_transient_git_network_error_classification(self) -> None:
+        from factory.repo_identity import is_transient_git_network_error
+
+        transient_samples = [
+            "fatal: unable to access 'https://github.com/a/b.git/': TLS connect error: unexpected eof while reading",
+            "fatal: unable to access '...': OpenSSL SSL_ERROR_SYSCALL",
+            "error: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            "fatal: unable to access '...': Failed to connect to github.com port 443",
+            "fatal: unable to access '...': Could not resolve host: github.com",
+            "fatal: early EOF",
+            "fatal: the remote end hung up unexpectedly",
+            "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly",
+            "fatal: unable to access '...': Operation timed out after 30000 milliseconds",
+        ]
+        for msg in transient_samples:
+            with self.subTest(transient=msg):
+                self.assertTrue(is_transient_git_network_error(msg))
+
+        non_transient_samples = [
+            "! [rejected] main -> main (non-fast-forward)",
+            "fatal: Authentication failed for 'https://github.com/a/b.git/'",
+            "fatal: couldn't find remote ref nonexistent",
+            "fatal: not a git repository (or any of the parent directories): .git",
+            "error: failed to push some refs to 'origin'",
+        ]
+        for msg in non_transient_samples:
+            with self.subTest(non_transient=msg):
+                self.assertFalse(is_transient_git_network_error(msg))
+
+    def test_run_git_network_with_retry_retries_up_to_two_times_and_stops_on_non_transient(self) -> None:
+        from factory.repo_identity import run_git_network_with_retry
+
+        # Succeeds on 3rd attempt (after 2 retries) with injected sleep_fn
+        sleeps: list[float] = []
+        calls = 0
+
+        def _flaky_ok() -> subprocess.CompletedProcess[str]:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                return subprocess.CompletedProcess(
+                    args=["git", "fetch"],
+                    returncode=128,
+                    stdout="",
+                    stderr="fatal: TLS connect error: unexpected eof while reading\n",
+                )
+            return subprocess.CompletedProcess(args=["git", "fetch"], returncode=0, stdout="", stderr="")
+
+        proc = run_git_network_with_retry(_flaky_ok, sleep_fn=sleeps.append)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+        # Exhausts max 2 retries (total 3 attempts) when transient error persists
+        sleeps_exhausted: list[float] = []
+        calls_exhausted = 0
+
+        def _always_transient() -> subprocess.CompletedProcess[str]:
+            nonlocal calls_exhausted
+            calls_exhausted += 1
+            return subprocess.CompletedProcess(
+                args=["git", "push"],
+                returncode=128,
+                stdout="",
+                stderr="fatal: TLS connect error: unexpected eof while reading\n",
+            )
+
+        proc_fail = run_git_network_with_retry(_always_transient, sleep_fn=sleeps_exhausted.append)
+        self.assertEqual(proc_fail.returncode, 128)
+        self.assertEqual(calls_exhausted, 3)
+        self.assertEqual(sleeps_exhausted, [1.0, 2.0])
+
+        # Non-transient error fails immediately without sleeping or retrying
+        sleeps_non_net: list[float] = []
+        calls_non_net = 0
+
+        def _non_transient() -> subprocess.CompletedProcess[str]:
+            nonlocal calls_non_net
+            calls_non_net += 1
+            return subprocess.CompletedProcess(
+                args=["git", "push"],
+                returncode=1,
+                stdout="",
+                stderr="! [rejected] main -> main (non-fast-forward)\n",
+            )
+
+        proc_non_net = run_git_network_with_retry(_non_transient, sleep_fn=sleeps_non_net.append)
+        self.assertEqual(proc_non_net.returncode, 1)
+        self.assertEqual(calls_non_net, 1)
+        self.assertEqual(sleeps_non_net, [])
+
+    def test_fetch_and_check_base_included_retries_transient_eof_and_aborts_on_auth_error(self) -> None:
+        from factory import repo_identity
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-retry-anc", "retry-anc", "main")
+            wt = ws.worktree_path
+
+            real_run_git = repo_identity._run_git
+            fetch_calls = 0
+            sleeps: list[float] = []
+
+            def _flaky_run_git(cwd: Path, args: Sequence[str], *, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
+                nonlocal fetch_calls
+                if args and args[0] == "fetch":
+                    fetch_calls += 1
+                    if fetch_calls <= 2:
+                        return subprocess.CompletedProcess(
+                            args=["git", *args],
+                            returncode=128,
+                            stdout="",
+                            stderr="fatal: unable to access origin: TLS connect error: unexpected eof while reading\n",
+                        )
+                return real_run_git(cwd, args, timeout_sec=timeout_sec)
+
+            with (
+                mock.patch.object(repo_identity, "_run_git", side_effect=_flaky_run_git),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=sleeps.append),
+            ):
+                included, base_sha, base_ref = fetch_and_check_base_included(wt, "main")
+            self.assertTrue(included)
+            self.assertEqual(base_ref, "origin/main")
+            self.assertRegex(base_sha, r"^[0-9a-f]{40}$")
+            self.assertEqual(fetch_calls, 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+            # Non-network error (Authentication failed) must fail immediately on 1st attempt
+            auth_calls = 0
+            auth_sleeps: list[float] = []
+
+            def _auth_fail(cwd: Path, args: Sequence[str], *, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
+                nonlocal auth_calls
+                if args and args[0] == "fetch":
+                    auth_calls += 1
+                    return subprocess.CompletedProcess(
+                        args=["git", *args],
+                        returncode=128,
+                        stdout="",
+                        stderr="fatal: Authentication failed for 'https://github.com/a/b.git/'\n",
+                    )
+                return real_run_git(cwd, args, timeout_sec=timeout_sec)
+
+            with (
+                mock.patch.object(repo_identity, "_run_git", side_effect=_auth_fail),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=auth_sleeps.append),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                fetch_and_check_base_included(wt, "main")
+            self.assertIn("Authentication failed", str(ctx.exception))
+            self.assertEqual(auth_calls, 1)
+            self.assertEqual(auth_sleeps, [])
+
+    def test_git_ops_push_and_fetch_entry_points_retry_transient_errors(self) -> None:
+        from factory import git_ops, repo_identity
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            real_subproc_run = subprocess.run
+
+            # 1) prepare_worktree fetch retries transient EOF
+            prep_fetch_calls = 0
+            prep_sleeps: list[float] = []
+
+            def _prep_run(cmd, *args, **kwargs):
+                nonlocal prep_fetch_calls
+                if isinstance(cmd, list) and "fetch" in cmd:
+                    prep_fetch_calls += 1
+                    if prep_fetch_calls == 1:
+                        return subprocess.CompletedProcess(
+                            args=cmd,
+                            returncode=128,
+                            stdout=b"",
+                            stderr=b"fatal: TLS connect error: unexpected eof while reading\n",
+                        )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(git_ops.subprocess, "run", side_effect=_prep_run),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=prep_sleeps.append),
+            ):
+                ws = prepare_worktree(repo, "run-retry-ops", "retry-ops", "main")
+            self.assertEqual(prep_fetch_calls, 2)
+            self.assertEqual(prep_sleeps, [1.0])
+
+            wt = ws.worktree_path
+            (wt / "retry.txt").write_text("hello\n", encoding="utf-8")
+            commit_changes(wt, "main", "feat: retry test")
+
+            # 2) push_branch retries transient EOF and succeeds
+            push_calls = 0
+            push_sleeps: list[float] = []
+
+            def _push_run(cmd, *args, **kwargs):
+                nonlocal push_calls
+                if isinstance(cmd, list) and "push" in cmd:
+                    push_calls += 1
+                    if push_calls <= 2:
+                        return subprocess.CompletedProcess(
+                            args=cmd,
+                            returncode=128,
+                            stdout=b"",
+                            stderr=b"fatal: TLS connect error: unexpected eof while reading\n",
+                        )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(git_ops.subprocess, "run", side_effect=_push_run),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=push_sleeps.append),
+            ):
+                push_branch(wt, ws.branch)
+            self.assertEqual(push_calls, 3)
+            self.assertEqual(push_sleeps, [1.0, 2.0])
+
+            # 3) push_branch fails immediately on non-fast-forward without retrying
+            nff_calls = 0
+            nff_sleeps: list[float] = []
+
+            def _nff_run(cmd, *args, **kwargs):
+                nonlocal nff_calls
+                if isinstance(cmd, list) and "push" in cmd:
+                    nff_calls += 1
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=1,
+                        stdout=b"",
+                        stderr=b"! [rejected] HEAD -> branch (non-fast-forward)\n",
+                    )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(git_ops.subprocess, "run", side_effect=_nff_run),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=nff_sleeps.append),
+                self.assertRaises(GitError) as ctx,
+            ):
+                push_branch(wt, ws.branch)
+            self.assertIn("non-fast-forward", str(ctx.exception))
+            self.assertEqual(nff_calls, 1)
+            self.assertEqual(nff_sleeps, [])
+
+            # 4) _fetch_target_base retries transient EOF
+            base_fetch_calls = 0
+            base_sleeps: list[float] = []
+
+            def _base_fetch_run(cmd, *args, **kwargs):
+                nonlocal base_fetch_calls
+                if isinstance(cmd, list) and "fetch" in cmd:
+                    base_fetch_calls += 1
+                    if base_fetch_calls == 1:
+                        return subprocess.CompletedProcess(
+                            args=cmd,
+                            returncode=128,
+                            stdout=b"",
+                            stderr=b"fatal: TLS connect error: unexpected eof while reading\n",
+                        )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(git_ops.subprocess, "run", side_effect=_base_fetch_run),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=base_sleeps.append),
+            ):
+                target_ref, target_sha = git_ops._fetch_target_base(wt, "main")
+            self.assertEqual(target_ref, "origin/main")
+            self.assertRegex(target_sha, r"^[0-9a-f]{40}$")
+            self.assertEqual(base_fetch_calls, 2)
+            self.assertEqual(base_sleeps, [1.0])
+
+    def test_fast_forward_main_repo_retries_transient_eof_and_aborts_on_non_network_error(self) -> None:
+        from factory import queue_store, repo_identity
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            real_run_git = queue_store._run_git
+
+            pull_calls = 0
+            sleeps: list[float] = []
+
+            def _flaky_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+                nonlocal pull_calls
+                if args and args[0] == "pull":
+                    pull_calls += 1
+                    if pull_calls <= 2:
+                        return subprocess.CompletedProcess(
+                            args=["git", *args],
+                            returncode=128,
+                            stdout="",
+                            stderr="fatal: TLS connect error: unexpected eof while reading\n",
+                        )
+                return real_run_git(repo_root, args, timeout_sec)
+
+            with (
+                mock.patch.object(queue_store, "_run_git", side_effect=_flaky_pull),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=sleeps.append),
+            ):
+                ok, _detail = queue_store.fast_forward_main_repo(repo, "main")
+            self.assertTrue(ok)
+            self.assertEqual(pull_calls, 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+            # Non-network error (diverged branches / not possible to fast-forward) does not retry
+            non_net_calls = 0
+            non_net_sleeps: list[float] = []
+
+            def _non_net_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+                nonlocal non_net_calls
+                if args and args[0] == "pull":
+                    non_net_calls += 1
+                    return subprocess.CompletedProcess(
+                        args=["git", *args],
+                        returncode=128,
+                        stdout="",
+                        stderr="fatal: Not possible to fast-forward, aborting.\n",
+                    )
+                return real_run_git(repo_root, args, timeout_sec)
+
+            with (
+                mock.patch.object(queue_store, "_run_git", side_effect=_non_net_pull),
+                mock.patch.object(repo_identity.time, "sleep", side_effect=non_net_sleeps.append),
+            ):
+                ok_fail, detail_fail = queue_store.fast_forward_main_repo(repo, "main")
+            self.assertFalse(ok_fail)
+            self.assertIn("Not possible to fast-forward", detail_fail)
+            self.assertEqual(non_net_calls, 1)
+            self.assertEqual(non_net_sleeps, [])
+
 
 
 if __name__ == "__main__":

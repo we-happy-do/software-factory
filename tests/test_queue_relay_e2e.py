@@ -2463,60 +2463,6 @@ class TestQueueRelayE2E(unittest.TestCase):
             )
             self.assertEqual(rc3, 0, out3)
 
-    def test_alias_repo_config_conflict_rejects_dispatch(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sf-q-alias-conflict-") as tmp:
-            tmp_path = Path(tmp)
-            repo_a, _ = _init_git_repo(tmp_path / "repo-a")
-            repo_alias = tmp_path / "repo-a-alias"
-            repo_alias.symlink_to(repo_a)
-            cfg_path = _write_multi_repo_config(
-                tmp_path,
-                {
-                    "repo-a": {
-                        "root": str(repo_a),
-                        "base_branch": "main",
-                        "queue": {"max_concurrent_runs_per_repo": 2, "weight": 1},
-                    },
-                    "repo-a-alias": {
-                        "root": str(repo_alias),
-                        "base_branch": "main",
-                        "queue": {"max_concurrent_runs_per_repo": 1, "weight": 2},
-                    },
-                },
-                max_concurrent_runs=4,
-            )
-            env = {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue-state")}
-            design = tmp_path / "design.md"
-            design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
-
-            run_id, run_dir = _init_and_freeze("repo-a", "Alias Conflict Run", design, cfg_path, env)
-
-            # Queued dispatch must refuse to dispatch and report REPO_CONFIG_CONFLICT
-            with mock.patch("factory.queue_relay.spawn_detached_worker") as mock_spawn:
-                rc_enq, out_enq = _invoke_cli(
-                    ["run", "--run", str(run_dir), "--detach", "--config", str(cfg_path)],
-                    env,
-                )
-            self.assertEqual(rc_enq, 0, out_enq)
-            self.assertTrue(out_enq["queued"])
-            self.assertEqual(out_enq["blocking_reason"], "REPO_CONFIG_CONFLICT")
-            mock_spawn.assert_not_called()
-
-            # queue status exposes config_conflicts
-            rc_st, qst = _invoke_cli(["queue", "status", "--config", str(cfg_path)], env)
-            self.assertEqual(rc_st, 0, qst)
-            self.assertEqual(len(qst["config_conflicts"]), 1)
-            conflict = qst["config_conflicts"][0]
-            self.assertEqual(conflict["repos"], ["repo-a", "repo-a-alias"])
-            self.assertIn("max_concurrent_runs_per_repo", conflict["conflicting_fields"])
-            self.assertIn("weight", conflict["conflicting_fields"])
-
-            # Manual foreground run also fails closed with REPO_CONFIG_CONFLICT
-            rc_fg, out_fg = _invoke_cli(["run", "--run", str(run_dir), "--config", str(cfg_path)], env)
-            self.assertNotEqual(rc_fg, 0, out_fg)
-            self.assertEqual(out_fg["error_code"], "REPO_CONFIG_CONFLICT")
-            self.assertEqual(RunStore(run_dir).load_state().run_id, run_id)
-
     def test_concurrent_enqueue_and_resume_respect_shared_quota_multiprocess(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-q-mp-quota-") as tmp:
             tmp_path = Path(tmp)
@@ -2662,40 +2608,6 @@ class TestQueueRelayE2E(unittest.TestCase):
             with self.assertRaises(QueueValidationError) as ctx_dup:
                 assert_external_worktree_available(wt_ext, repo_a, config_path=cfg_path, self_run_id=run_id)
             self.assertEqual(ctx_dup.exception.code, "WORKTREE_CONFLICT")
-
-    def test_concurrent_init_existing_worktree_allows_only_one_claimer(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="factory-wt-race-") as tmp_str:
-            tmp = Path(tmp_str)
-            repo_a, _ = _init_git_repo(tmp / "repo-a")
-            wt_ext = tmp / "ext-wt-race"
-            _run_git(repo_a, "worktree", "add", "-b", "feat/race-wt", str(wt_ext), "main")
-            cfg_path = _write_multi_repo_config(
-                tmp, {"repo-a": {"root": str(repo_a)}}, max_concurrent_runs=4
-            )
-            design_p = tmp / "design.md"
-            design_p.write_text(_VALID_DESIGN_MD, encoding="utf-8")
-
-            sf_root = Path(__file__).resolve().parents[1]
-            cmd1 = [
-                sys.executable, "-m", "factory.cli", "init", "--repo", "repo-a",
-                "--title", "Race claim one", "--design", str(design_p),
-                "--use-existing-worktree", str(wt_ext), "--config", str(cfg_path),
-            ]
-            cmd2 = [
-                sys.executable, "-m", "factory.cli", "init", "--repo", "repo-a",
-                "--title", "Race claim two", "--design", str(design_p),
-                "--use-existing-worktree", str(wt_ext), "--config", str(cfg_path),
-            ]
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(sf_root)
-            p1 = subprocess.Popen(cmd1, cwd=str(tmp), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            p2 = subprocess.Popen(cmd2, cwd=str(tmp), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            out1, _ = p1.communicate(timeout=30)
-            out2, _ = p2.communicate(timeout=30)
-            rcs = sorted([p1.returncode, p2.returncode])
-            self.assertEqual(rcs, [0, 1], f"Expected exactly one winner and one conflict: out1={out1!r}, out2={out2!r}")
-            failed_out = out1 if p1.returncode != 0 else out2
-            self.assertIn("WORKTREE_CONFLICT", failed_out)
 
     def test_foreground_admission_rejects_unregistered_repo_duplicate_run_id_without_overwriting_registry(self) -> None:
         from factory.queue_models import QueueRegistryEntry

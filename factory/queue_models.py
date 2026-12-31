@@ -114,7 +114,6 @@ class QueueStatusSnapshot(SerializableModel):
     paused_or_failed_blockers: list[PausedOrFailedBlockerView]
     max_concurrent_runs_per_repo: int = 2
     repo_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
-    config_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

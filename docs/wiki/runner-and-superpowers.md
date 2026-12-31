@@ -69,7 +69,8 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 - **跨仓队列**　`defaults.queue.max_concurrent_runs` 默认总权重 6，`weight` 默认 1，空载允许单个超重任务启动。默认 `max_concurrent_runs_per_repo=2` 可按仓覆盖，同规范仓 `MERGING` 串行上限 1。`auto_pull_on_merge` 默认开启，仅对干净默认分支主仓执行 `git pull --ff-only`。队列目录优先级为 `FACTORY_QUEUE_DIR` > `defaults.queue.state_dir` > 非默认 `--config` 同级 `.factory-queue` > `~/.config/software-factory/queue`。
   - 注册仓或未注册路径仓可设置 `queue.concurrency_group`（未分组默认为 `null`），同组任务在调度层全程互斥（`CONCURRENCY_GROUP_BUSY`）。历史 `repos.json` 中的旧并发字段（如 `max_concurrent_verifications`、`pre_verify_merge_wait_sec`、`group_policies`）自动宽容忽略。
   - `queue status` 的 `queued[].blocking_reason` 解释待派发的 `QUEUED` 阻塞原因。
-  - **规范仓库标识边界（Canonical Repo Identity）**：同仓并发配额与同仓串行 `MERGING` 锁按规范化 Git `--git-common-dir` 聚合识别，覆盖同一本地 clone 下的全部 worktree、符号链接与配置别名（别名间若有效 `max_concurrent_runs_per_repo`、`weight` 或 `concurrency_group` 冲突，调度器以 `REPO_CONFIG_CONFLICT` 拒绝；无法解析仓库标识时强制降级单并发且合入锁 fail-closed）。**同一远端仓库的不同独立本地 clone 或不同宿主机之间不共享同仓配额与合入锁**。
+  - **规范仓库标识边界（Canonical Repo Identity）**：同仓并发配额与同仓串行 `MERGING` 锁按规范化 Git `--git-common-dir` 聚合识别，覆盖同一本地 clone 下的全部 worktree 与符号链接（无法解析仓库标识时强制降级单并发且合入锁 fail-closed）。**同一远端仓库的不同独立本地 clone 或不同宿主机之间不共享同仓配额与合入锁**。
+  - **Git 远端网络瞬态重试**：`repo_identity.fetch_and_check_base_included`、`git_ops` 的远端 `fetch`/`push` 及 `queue_store.fast_forward_main_repo` 统一经 `run_git_network_with_retry` 在瞬态 TLS/EOF/连接错误时做最多 2 次短退避重试（默认 `1s`/`2s`），非网络错误（如鉴权失败、`non-fast-forward`）立即失败不重试。
 ### 会话总览与项目视图
 
 `overview` 只读枚举已登记主仓。默认按发起会话精确过滤，缺少身份时提示指定 `--repo` 或 `--all`，不猜测项目。指定项目或全局查询需用户明确要求。`--pending` 查看待处理任务，`--history` 包括历史，`--budgets` 列出五项额度。发起会话保持不变，改绑和关闭只影响收件人。同名任务以项目和运行目录区分。
