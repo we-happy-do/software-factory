@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest import mock
 
 from factory import machine
-from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
 from factory.execution import Observation
 from factory.git_ops import current_head_sha
@@ -267,26 +266,6 @@ class DispatchTests(unittest.TestCase):
         replay.close()
         self.assertEqual(engine.runner.sent_messages, [])
 
-    def test_probe_wait_reaches_claimed_transition(self):
-        engine = self.engine()
-        sent = threading.Event()
-        engine.runner.send_hook = lambda *_: sent.set()
-        step = engine._step
-
-        def wait_for_slot(ctx, st):
-            if st.state != State.IMPLEMENTING:
-                return step(ctx, st)
-            st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT")
-            engine._save_state(st)
-            engine.probe.record(st, "WAITING_VERIFY_SLOT")
-            self.assertTrue(sent.wait(2))
-            raise KeyboardInterrupt
-
-        with mock.patch.object(engine, "_step", wait_for_slot), self.assertRaises(KeyboardInterrupt):
-            engine.run_until_pause()
-        [(_, msg, _)] = engine.runner.sent_messages
-        self.assertIn("等待验证槽", msg)
-
     def test_saved_edges_only(self):
         engine = self.engine()
         store = engine.store
@@ -318,10 +297,6 @@ class DispatchTests(unittest.TestCase):
 
         def refresh(ctx, st):
             if st.state == State.PLANNING:
-                for i in range(3):
-                    st.phase_wait = PhaseWaitState("WAITING_GROUP_LOCK", reason=str(i))
-                    engine._save_state(st)
-                st.phase_wait = None
                 now[0] += 3600
             return step(ctx, st)
 
@@ -572,12 +547,11 @@ with Path(sys.argv[0]).with_suffix(".log").open("a") as out:
         launch = subprocess.Popen
 
         def block_launch(cmd, *args, **kwargs):
-            proc = launch(cmd, *args, **kwargs)
             if "--prompt" in cmd and "PROGRESS" in cmd[cmd.index("--prompt") + 1]:
                 senders.append(threading.current_thread())
                 started.set()
                 release.wait(5)
-            return proc
+            return launch(cmd, *args, **kwargs)
 
         with mock.patch("factory.cmd_runner.subprocess.Popen", block_launch):
             worker = threading.Thread(target=engine.run_until_pause)

@@ -1677,78 +1677,7 @@ child.wait()
             assert isinstance(pid, int)
             self.assertTrue(_wait_for_pid_exit(pid, timeout_sec=10.0))
 
-    def test_cli_status_includes_phase_wait_and_concurrency_metrics_compact(self) -> None:
-        from factory.concurrency_models import ConcurrencyMetrics, PhaseWaitState
-
-        with tempfile.TemporaryDirectory(prefix="sf-cli-status-metrics-") as tmp:
-            tmp_path = Path(tmp)
-            repo_dir = _init_git_repo(tmp_path / "metrics-repo")
-            design_src = tmp_path / "design.md"
-            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
-
-            rc_init, init_out, _ = _invoke_cli(
-                [
-                    "init",
-                    "--repo",
-                    str(repo_dir),
-                    "--title",
-                    "Status metrics compact test",
-                    "--design-file",
-                    str(design_src),
-                ]
-            )
-            self.assertEqual(rc_init, 0, init_out)
-            run_dir = Path(str(init_out["run_dir"]))
-            store = RunStore(run_dir)
-            st = store.load_state()
-            st.state = State.VERIFYING
-            st.phase_wait = PhaseWaitState(
-                kind="WAITING_VERIFY_SLOT",
-                started_at="2026-12-29T10:00:00Z",
-                holders=["run-peer-1", "run-peer-2"],
-                resource_key="verify-slot",
-                reason="waiting for verification slot",
-            )
-            st.concurrency_metrics = ConcurrencyMetrics(
-                queued_wait_sec=1.2345,
-                pre_verify_merge_wait_sec=4.5,
-                pre_verify_merge_waited=True,
-                pre_verify_merge_wait_reason="holder_released",
-                pre_verify_merge_wait_completed=True,
-                verify_slot_wait_sec=2.5,
-                merge_lock_wait_sec=0.75,
-                auto_rebase_count=1,
-                baseline_reverify_count=1,
-                baseline_rereview_count=1,
-                conflict_escalation_count=0,
-                awaiting_baseline_rereview=True,
-                counted_event_keys=["rebase:1"],
-            )
-            store.save_state(st)
-
-            rc_st, st_out, raw_out = _invoke_cli(["status", "--run", str(run_dir)])
-            self.assertEqual(rc_st, 0, st_out)
-            self.assertLessEqual(len(raw_out.splitlines()), 30)
-            self.assertEqual(st_out["phase_wait"]["kind"], "WAITING_VERIFY_SLOT")
-            self.assertEqual(st_out["phase_wait"]["holders"], ["run-peer-1", "run-peer-2"])
-            metrics = st_out["concurrency_metrics"]
-            self.assertEqual(metrics["queued_wait_sec"], 1.234)
-            st.phase_wait = PhaseWaitState("WAITING_GROUP_LOCK", group="heavy-web", operation="verify")
-            st.concurrency_metrics.group_lock_wait_sec = 2.12345
-            store.save_state(st)
-            rc, status, stdout = _invoke_cli(["status", "--run", str(run_dir)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(status["phase_wait"]["kind"], "WAITING_GROUP_LOCK")
-            self.assertEqual(status["phase_wait"]["group"], "heavy-web")
-            self.assertEqual(status["concurrency_metrics"]["group_lock_wait_sec"], 2.123)
-            self.assertLessEqual(len(stdout.splitlines()), 30)
-            self.assertEqual(metrics["auto_rebase_count"], 1)
-            self.assertEqual(metrics["baseline_reverify_count"], 1)
-            self.assertNotIn("counted_event_keys", metrics)
-            self.assertNotIn("awaiting_baseline_rereview", metrics)
-
     def test_status_progress_matches_callback(self) -> None:
-        from factory.concurrency_models import PhaseWaitState
         from factory.repo_registry import load_repo_config
         from factory.reporting import render_paseo_callback_message
 
@@ -1763,7 +1692,6 @@ child.wait()
             store = RunStore(root)
             st = store.load_state()
             st.state = State.VERIFYING
-            st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT")
             st.origin_agent_id, st.caller_agent_id = "origin", "caller"
             st.extra_budgets.review_rounds = 1
             store.save_state(st)
@@ -1779,7 +1707,6 @@ child.wait()
             self.assertEqual(out["review_budget"]["effective_limit"], 8)
             self.assertEqual(out["budgets"]["review_rounds"], 0)
             self.assertEqual(out["progress"]["limits_source"], "config")
-            self.assertIn("验证槽", out["progress"]["summary"])
             self.assertIn("| 审查返工 | 0 / 8 |", out["progress"]["tables"])
             msg = render_paseo_callback_message("PROGRESS", store.load_intake(), st, root,
                                                 repo_cfg=load_repo_config(repo, user_config_path=cfg))

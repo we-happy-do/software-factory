@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from factory.concurrency_models import ConcurrencyMetrics, PhaseWaitState
 from factory.model_base import (
     SerializableModel,
     _require_non_empty_str,
@@ -157,32 +156,14 @@ class UIEvidenceConfig(SerializableModel):
             _require_non_empty_str(glob, "ui_evidence.path_globs[]")
 
 
-_DEFAULT_GROUP_POLICIES = {"heavy-web": "operation"}
-
-
 @dataclass
 class QueueConfig(SerializableModel):
     max_concurrent_runs: int = 6
     max_concurrent_runs_per_repo: int = 2
-    max_concurrent_verifications: int = 2
-    pre_verify_merge_wait_sec: int = 60
     weight: int = 1
     concurrency_group: str | None = None
     auto_pull_on_merge: bool = True
     state_dir: str | None = None
-    group_policies: dict[str, str] = field(default_factory=_DEFAULT_GROUP_POLICIES.copy)
-
-
-def group_scope(
-    group: str | None, policies: Mapping[str, str] | None = None
-) -> str | None:
-    """Resolve a normalized group name against configured and built-in policies."""
-    name = group.strip() if group else ""
-    if not name:
-        return None
-    if policies is not None and name in policies:
-        return policies[name]
-    return _DEFAULT_GROUP_POLICIES.get(name, "run")
 
 
 @dataclass
@@ -339,8 +320,6 @@ class RunState(SerializableModel):
     queued_at: str | None = None
     queue_block_reason: str | None = None
     resume_target_state: State | None = None
-    phase_wait: PhaseWaitState | None = None
-    concurrency_metrics: ConcurrencyMetrics = field(default_factory=ConcurrencyMetrics)
     history: list[dict[str, Any]] = field(default_factory=list)
     ui_scope: dict[str, Any] | None = None
     ui_checkpoint: dict[str, Any] | None = None

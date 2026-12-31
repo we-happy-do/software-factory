@@ -18,7 +18,7 @@ from factory import cli, queue_relay, queue_relay_helpers
 from factory.models import EscalationInfo
 from factory.queue_models import QueueValidationError
 from factory.queue_store import QueueStore, is_pid_alive
-from factory.repo_registry import ConfigError, load_repo_config
+from factory.repo_registry import load_repo_config
 from factory.states import State
 from factory.store import RunStore
 
@@ -227,33 +227,20 @@ class TestQueueRelayE2E(unittest.TestCase):
             self.assertEqual(out_q["blocking_reason"], "WAITING_DEPENDENCY")
             self.assertEqual(out_q["blocking_runs"], [run_a])
 
-    def test_unregistered_path_rejects_local_group_policy(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, _ = _init_git_repo(Path(tmp) / "unregistered")
-            policy = {"heavy-web": "operation"}
-            cfg = _write_multi_repo_config(Path(tmp), {}, group_policies=policy)
-            local = repo / ".factory" / "repo.json"
-            local.parent.mkdir()
-            local.write_text(json.dumps({"queue": {"group_policies": policy}}), encoding="utf-8")
-            with self.assertRaisesRegex(ConfigError, "group_policies.*global-only"):
-                load_repo_config(repo, user_config_path=cfg)
-
     def test_admission_parity(self) -> None:
         for entry in ("foreground", "batch", "relay", "direct", "resume", "status", "supervised"):
             for by_path in (True, False):
-                for group, policies, busy in (
-                    ("heavy-web", None, False),
-                    ("heavy-web", {"heavy-web": "run"}, True),
-                    ("other", None, True),
-                    ("other", {"other": "operation"}, False),
-                    (None, None, False),
+                for group, busy in (
+                    ("heavy-web", True),
+                    ("other", True),
+                    (None, False),
                 ):
                     with (
-                        self.subTest(entry=entry, by_path=by_path, group=group, policies=policies),
+                        self.subTest(entry=entry, by_path=by_path, group=group),
                         tempfile.TemporaryDirectory() as tmp,
                         mock.patch.dict(os.environ, {"HOME": tmp, "XDG_CONFIG_HOME": tmp}),
                     ):
-                        self._check_admission(Path(tmp), entry, by_path, group, policies, busy)
+                        self._check_admission(Path(tmp), entry, by_path, group, None, busy)
 
     def _check_admission(self, tmp, entry, by_path, group, policies, busy):
         peer, _ = _init_git_repo(tmp / "peer")
@@ -2256,8 +2243,6 @@ class TestQueueRelayE2E(unittest.TestCase):
                 self.assertEqual(rc_st, 0, qst)
                 self.assertEqual(qst["max_concurrent_runs"], 6)
                 self.assertEqual(qst["max_concurrent_runs_per_repo"], 2)
-                self.assertEqual(qst["max_concurrent_verifications"], 2)
-                self.assertEqual(qst["pre_verify_merge_wait_sec"], 60)
                 self.assertEqual(qst["running_count"], 4)
                 self.assertEqual(qst["queued_count"], 1)
                 q_item = qst["queued"][0]
@@ -2266,8 +2251,6 @@ class TestQueueRelayE2E(unittest.TestCase):
                 self.assertEqual(set(q_item["blocking_runs"]), set(dispatched_a))
                 self.assertIn("repo_usage", qst)
                 self.assertEqual(len(qst["repo_usage"]), 2)
-                self.assertIn("phase_resources", qst)
-                self.assertEqual(qst["phase_resources"]["verify_limit"], 2)
             finally:
                 for p in spawned_procs:
                     if p.poll() is None:
@@ -2642,81 +2625,6 @@ class TestQueueRelayE2E(unittest.TestCase):
                 for pid in spawned_pids:
                     with contextlib.suppress(OSError):
                         os.kill(pid, 9)
-
-    def test_collect_phase_resources_maps_pre_verify_merge_wait_and_lock_waits(self) -> None:
-        from factory.concurrency_models import PhaseWaitState
-        from factory.models import QueueConfig
-        from factory.queue_models import QueueRunSnapshot
-        from factory.queue_relay_helpers import collect_phase_resources
-
-        with tempfile.TemporaryDirectory(prefix="sf-phase-res-") as tmp:
-            qstore = QueueStore(Path(tmp) / "queue")
-            snaps = [
-                QueueRunSnapshot(
-                    run_id="r-pre",
-                    repo_name="repo-a",
-                    run_dir=str(Path(tmp) / "r-pre"),
-                    state=State.VERIFYING,
-                    repo_identity="/repo-a/.git",
-                    phase_wait=PhaseWaitState(
-                        kind="PRE_VERIFY_MERGE_WAIT",
-                        started_at="2026-12-29T00:00:00Z",
-                        holders=["r-merging"],
-                        resource_key="/repo-a/.git",
-                        reason="waiting_for_active_merge",
-                    ),
-                ),
-                QueueRunSnapshot(
-                    run_id="r-ver",
-                    repo_name="repo-a",
-                    run_dir=str(Path(tmp) / "r-ver"),
-                    state=State.VERIFYING,
-                    repo_identity="/repo-a/.git",
-                    phase_wait=PhaseWaitState(
-                        kind="WAITING_VERIFY_SLOT",
-                        started_at="2026-12-29T00:00:01Z",
-                        holders=["r-v1", "r-v2"],
-                        resource_key="verify_slot",
-                        reason="waiting_for_verify_slot",
-                    ),
-                ),
-                QueueRunSnapshot(
-                    run_id="r-mrg",
-                    repo_name="repo-a",
-                    run_dir=str(Path(tmp) / "r-mrg"),
-                    state=State.MERGING,
-                    repo_identity="/repo-a/.git",
-                    phase_wait=PhaseWaitState(
-                        kind="WAITING_MERGE_LOCK",
-                        started_at="2026-12-29T00:00:02Z",
-                        holders=["r-merging"],
-                        resource_key="/repo-a/.git",
-                        reason="waiting_for_merge_lock",
-                    ),
-                ),
-            ]
-            from factory.operation_locks import acquire_operation
-            from factory.phase_locks import PhaseLockManager
-
-            snaps.append(QueueRunSnapshot(
-                run_id="r-group", repo_name="repo-b", run_dir=str(Path(tmp) / "r-group"),
-                state=State.VERIFYING, repo_identity="/repo-b/.git",
-                phase_wait=PhaseWaitState("WAITING_GROUP_LOCK", "2026-12-29T00:00:03Z", ["A"],
-                                          "heavy-web", group="heavy-web", operation="verify"),
-            ))
-            with acquire_operation(
-                PhaseLockManager(qstore.queue_dir), group="heavy-web", operation="workspace_setup",
-                run_id="A", repo_name="other", repo_identity="other", max_slots=2,
-                on_wait=lambda *_: self.fail("unexpected contention"), sleep_fn=lambda _: None,
-            ):
-                res = collect_phase_resources(qstore, QueueConfig(), snaps)
-            self.assertEqual(res["group_active"][0]["operation"], "workspace_setup")
-            waiting = res["group_waiting"][0]
-            self.assertEqual((waiting["holders"], waiting["group"], waiting["operation"]), (["A"], "heavy-web", "verify"))
-            self.assertEqual([x["run_id"] for x in res["pre_verify_merge_waiting"]], ["r-pre"])
-            self.assertEqual(res["pre_verify_merge_waiting"][0]["holders"], ["r-merging"])
-            self.assertEqual([x["run_id"] for x in res["verify_waiting"]], ["r-ver"])
-            self.assertEqual([x["run_id"] for x in res["merge_waiting"]], ["r-mrg"])
 
     def test_init_existing_worktree_defers_branch_and_rejects_same_run_id_in_other_dir(self) -> None:
         from factory.queue_relay_helpers import assert_external_worktree_available

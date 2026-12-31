@@ -36,7 +36,7 @@ summary: 触发条件、按需命令或 Agent 拍图、内核轻校验、视觉�
 ```
 
 - `commands.ui_evidence` 为可选项：
-  - **已配置**：内核在 `hold_operation(..., "ui_evidence")` 保护下执行该命令，并注入环境变量 `FACTORY_UI_OUTPUT_DIR` 指向 `<run_dir>/ui/<head_sha>/<cycle>`；若命令写入 `ui_evidence.output_dir`，内核自动同步其中的非空 PNG 至运行目录。
+  - **已配置**：内核执行该命令并注入环境变量 `FACTORY_UI_OUTPUT_DIR` 指向 `<run_dir>/ui/<head_sha>/<cycle>`；若命令写入 `ui_evidence.output_dir`，内核自动同步其中的非空 PNG 至运行目录。
   - **未配置或需动态补采**：`verifying_visual` 会话的 Agent 可直接复用业务仓现有 Playwright / 浏览器能力拍图并保存为 `.png` 到 `<run_dir>/ui/<head_sha>/<cycle>`，严禁污染业务仓 Git 工作区。
 
 ## 内核轻校验与视觉判定

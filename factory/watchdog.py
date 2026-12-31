@@ -15,7 +15,6 @@ from typing import Any
 
 from factory import machine
 from factory.cli_stubs import StubRunner
-from factory.engine_concurrency import finalize_interrupted_phase_wait
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.repo_registry import ConfigError, list_registered_repo_names, load_repo_config
 from factory.reporting import finalize_run_reports_and_notify
@@ -240,11 +239,6 @@ def escalate_dead_worker(
             ]
             repo_cfg = _load_run_repo_config_best_effort(intake, config_path)
             now_iso = _utc_now_iso()
-            finalize_interrupted_phase_wait(
-                state,
-                now_iso=now_iso,
-                max_pre_verify_wait_sec=repo_cfg.queue.pre_verify_merge_wait_sec,
-            )
             escalated = machine.escalate(state, code, reason, evidence_paths, suggested_actions=actions)
             escalated.updated_at = now_iso
             store.save_state(escalated)

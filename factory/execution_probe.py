@@ -52,7 +52,6 @@ def _scope(st: RunState) -> dict[str, Any]:
     return dict(
         run=st.run_id, repo=st.repo_name, state=st.state, history=len(st.history),
         step=st.verify_substep, origin=st.reverify_origin, head=st.head_sha, pr=st.pr_number,
-        wait=st.phase_wait.kind if st.phase_wait else None,
         ui={k: cp.get(k) for k in ("run_id", "stage", "origin", "cycle", "phase", "sequence", "closed", "head_sha")},
         reference=hashlib.sha256(json.dumps([refs, st.origin_agent_id], sort_keys=True).encode()).hexdigest(),
     )

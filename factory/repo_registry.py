@@ -21,7 +21,6 @@ from factory.models import (
 from factory.registry_queue import (
     ConfigError,
     _parse_defaults_queue,
-    _reject_misplaced_global_queue_keys,
     _validate_queue_config,
     _validate_raw_queue_mapping,
 )
@@ -300,16 +299,10 @@ def _build_repo_config(
     defaults_queue: QueueConfig,
     *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> RepoConfig:
-    _reject_misplaced_global_queue_keys(
-        repo_entry.get("queue"), repo_name, f"repos.{repo_name}.queue"
-    )
     merged = _deep_merge(merged_defaults, repo_entry)
 
     repo_override_path = repo_root / ".factory" / "repo.json"
     if repo_override_raw := reader(repo_override_path, required=False):
-        _reject_misplaced_global_queue_keys(
-            repo_override_raw.get("queue"), repo_name, str(repo_override_path)
-        )
         merged = _deep_merge(merged, _normalize_repo_layer(repo_override_raw))
     merged["name"] = str(merged.get("name") or repo_name)
     merged["root"] = str(Path(str(merged.get("root") or repo_root)).expanduser().resolve())
@@ -346,9 +339,6 @@ def _build_repo_config(
         cfg.paseo_notify_events.remove("PROGRESS")
     _validate_queue_config(cfg.queue, cfg.name)
     cfg.queue.max_concurrent_runs = defaults_queue.max_concurrent_runs
-    cfg.queue.max_concurrent_verifications = defaults_queue.max_concurrent_verifications
-    cfg.queue.pre_verify_merge_wait_sec = defaults_queue.pre_verify_merge_wait_sec
-    cfg.queue.group_policies = defaults_queue.group_policies.copy()
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
 

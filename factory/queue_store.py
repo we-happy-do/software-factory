@@ -466,7 +466,7 @@ class QueueStore:
                     escalation_reason=state.escalation.reason if state.escalation else None,
                     repo_identity=repo_id, repo_identity_resolved=id_ok,
                     max_concurrent_runs_per_repo=max_per_repo,
-                    worktree_path=wt_real, branch=branch, phase_wait=state.phase_wait,
+                    worktree_path=wt_real, branch=branch,
                 )
             snapshots.append(snap)
             dirs_by_run_id.setdefault(snap.run_id, []).append(snap.run_dir)

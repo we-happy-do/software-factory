@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest import mock
 
 from factory.cmd_runner import CommandResult, load_safe_env_template, run_logged_command
-from factory.concurrency_models import PhaseWaitState
 from factory.engine import FactoryEngine
 from factory.models import (
     DesignRef,
@@ -1542,8 +1541,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 QueueConfig(
                     max_concurrent_runs=6,
                     max_concurrent_runs_per_repo=2,
-                    max_concurrent_verifications=2,
-                    pre_verify_merge_wait_sec=60,
                     weight=1,
                     concurrency_group=None,
                     auto_pull_on_merge=True,
@@ -1684,110 +1681,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
 
-    def test_policy_registry_layers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            registered_path = tmp_path / "registered"
-            by_path_root = tmp_path / "unregistered"
-            registered_path.mkdir()
-            (by_path_root / ".factory").mkdir(parents=True)
-            local_config = by_path_root / ".factory" / "repo.json"
-            local_config.write_text(
-                json.dumps({"queue": {"concurrency_group": "heavy-web"}}), encoding="utf-8"
-            )
-            example = tmp_path / "example.json"
-            example.write_text(
-                json.dumps(
-                    {
-                        "defaults": {"queue": {"group_policies": {"heavy-web": "operation"}}},
-                        "repos": {
-                            "registered": {
-                                "root": str(registered_path),
-                                "queue": {"concurrency_group": "heavy-web"},
-                            },
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            user = tmp_path / "user.json"
-            paths = {"user_config_path": user, "example_config_path": example}
-            user.write_text(
-                json.dumps({"defaults": {"queue": {"group_policies": {"db": "operation"}}}}),
-                encoding="utf-8",
-            )
-            defaults, _ = load_all_repo_configs(**paths)
-            self.assertIn("group_policies", defaults.to_dict())
-            self.assertEqual(defaults.group_policies, {"heavy-web": "operation", "db": "operation"})
-
-            policies = {"heavy-web": "run", "db": "operation"}
-            user.write_text(
-                json.dumps({"defaults": {"queue": {"group_policies": policies}}}),
-                encoding="utf-8",
-            )
-            defaults, repos = load_all_repo_configs(**paths)
-            registered = load_repo_config("registered", **paths)
-            by_path = load_repo_config(by_path_root, **paths)
-            self.assertEqual(defaults.group_policies, policies)
-            self.assertEqual(
-                (
-                    defaults.max_concurrent_runs_per_repo,
-                    defaults.max_concurrent_verifications,
-                    defaults.pre_verify_merge_wait_sec,
-                ),
-                (2, 2, 60),
-            )
-            for repo in (repos["registered"], registered, by_path):
-                with self.subTest(repo=repo.name):
-                    self.assertEqual(repo.queue.group_policies, policies)
-                    self.assertIsNot(repo.queue.group_policies, defaults.group_policies)
-                    self.assertEqual(repo.queue.concurrency_group, "heavy-web")
-
-    def test_policy_registry_rejects_invalid_group_policies(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            user = Path(tmp) / "user.json"
-            for bad in (
-                None,
-                [],
-                True,
-                {"": "run"},
-                {" x ": "run"},
-                {"x": False},
-                {"x": "RUN"},
-                {"x": "other"},
-            ):
-                with self.subTest(bad=bad):
-                    user.write_text(
-                        json.dumps({"defaults": {"queue": {"group_policies": bad}}}),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaisesRegex(ConfigError, r"queue\.group_policies"):
-                        load_all_repo_configs(user_config_path=user)
-
-    def test_policy_registry_rejects_repo_policy_even_when_equal_to_defaults(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "demo"
-            (repo / ".factory").mkdir(parents=True)
-            user = tmp_path / "user.json"
-            queue = {"group_policies": {"heavy-web": "operation"}}
-            config = {"defaults": {"queue": queue}, "repos": {"demo": {"root": str(repo)}}}
-            for source in ("registry", "local"):
-                with self.subTest(source=source):
-                    if source == "registry":
-                        config["repos"]["demo"]["queue"] = queue
-                    else:
-                        del config["repos"]["demo"]["queue"]
-                        (repo / ".factory" / "repo.json").write_text(
-                            json.dumps({"queue": queue}), encoding="utf-8"
-                        )
-                    user.write_text(json.dumps(config), encoding="utf-8")
-                    with self.assertRaisesRegex(ConfigError, r"defaults\.queue"):
-                        load_repo_config("demo", user_config_path=user)
-                    with self.assertRaisesRegex(ConfigError, r"defaults\.queue"):
-                        load_all_repo_configs(user_config_path=user)
-
-    def test_queue_config_phase_aware_defaults_overrides_and_misplaced_global_errors(self) -> None:
+    def test_queue_config_defaults_and_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             tb_repo = tmp_path / "traceboard"
@@ -1795,7 +1689,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             tb_repo.mkdir()
             ww_repo.mkdir()
 
-            # 1. Default example config exposes 6 / 2 / 2 / 60 and assigns heavy-web to both repos
             with mock.patch.dict(os.environ, {"HOME": str(tmp_path)}):
                 defaults_q, base_repos = load_all_repo_configs(
                     user_config_path=tmp_path / "missing.json",
@@ -1803,12 +1696,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 )
             self.assertEqual(defaults_q.max_concurrent_runs, 6)
             self.assertEqual(defaults_q.max_concurrent_runs_per_repo, 2)
-            self.assertEqual(defaults_q.max_concurrent_verifications, 2)
-            self.assertEqual(defaults_q.pre_verify_merge_wait_sec, 60)
             self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
             self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
 
-            # 2. Legacy user config with explicit max_concurrent_runs=2 preserves 2 and fills new defaults
             user_cfg_path = tmp_path / "user-repos.json"
             user_cfg_path.write_text(
                 json.dumps(
@@ -1829,26 +1719,14 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             )
             self.assertEqual(legacy_defaults_q.max_concurrent_runs, 2)
             self.assertEqual(legacy_defaults_q.max_concurrent_runs_per_repo, 2)
-            self.assertEqual(legacy_defaults_q.max_concurrent_verifications, 2)
-            self.assertEqual(legacy_defaults_q.pre_verify_merge_wait_sec, 60)
             self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_runs, 2)
             self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_runs_per_repo, 2)
-            self.assertEqual(legacy_repos["traceboard"].queue.max_concurrent_verifications, 2)
-            self.assertEqual(legacy_repos["traceboard"].queue.pre_verify_merge_wait_sec, 60)
 
-            # 3. repos.<name>.queue.max_concurrent_runs_per_repo=1 overrides default 2 for that repo only,
-            #    while global max_concurrent_runs on repo config always inherits defaults.queue
             user_cfg_path.write_text(
                 json.dumps(
                     {
                         "version": 1,
-                        "defaults": {
-                            "queue": {
-                                "max_concurrent_runs": 3,
-                                "max_concurrent_verifications": 1,
-                                "pre_verify_merge_wait_sec": 30,
-                            }
-                        },
+                        "defaults": {"queue": {"max_concurrent_runs": 3}},
                         "repos": {
                             "traceboard": {
                                 "root": str(tb_repo),
@@ -1869,13 +1747,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             )
             self.assertEqual(ov_defaults_q.max_concurrent_runs, 3)
             self.assertEqual(ov_defaults_q.max_concurrent_runs_per_repo, 2)
-            self.assertEqual(ov_defaults_q.max_concurrent_verifications, 1)
-            self.assertEqual(ov_defaults_q.pre_verify_merge_wait_sec, 30)
             self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs_per_repo, 1)
             self.assertEqual(ov_repos["winwin"].queue.max_concurrent_runs_per_repo, 2)
             self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs, 3)
-            self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_verifications, 1)
-            self.assertEqual(ov_repos["traceboard"].queue.pre_verify_merge_wait_sec, 30)
 
             single_tb = load_repo_config(
                 "traceboard",
@@ -1885,89 +1759,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(single_tb.queue.max_concurrent_runs, 3)
             self.assertEqual(single_tb.queue.max_concurrent_runs_per_repo, 1)
 
-            # 4. defaults.queue.pre_verify_merge_wait_sec=0 is accepted (disables wait)
-            user_cfg_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "defaults": {"queue": {"pre_verify_merge_wait_sec": 0}},
-                        "repos": {"traceboard": {"root": str(tb_repo)}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            zero_wait_q, zero_wait_repos = load_all_repo_configs(
-                user_config_path=user_cfg_path,
-                example_config_path=EXAMPLE_CONFIG_PATH,
-            )
-            self.assertEqual(zero_wait_q.pre_verify_merge_wait_sec, 0)
-            self.assertEqual(zero_wait_repos["traceboard"].queue.pre_verify_merge_wait_sec, 0)
-
-            # 5. Misplaced max_concurrent_verifications or pre_verify_merge_wait_sec in
-            #    repos.<name>.queue or <repo>/.factory/repo.json raises ConfigError mentioning defaults.queue
-            for misplaced_key, misplaced_val in (
-                ("max_concurrent_verifications", 1),
-                ("pre_verify_merge_wait_sec", 0),
-            ):
-                with self.subTest(source="user_repo_queue", key=misplaced_key):
-                    user_cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "version": 1,
-                                "repos": {
-                                    "traceboard": {
-                                        "root": str(tb_repo),
-                                        "queue": {misplaced_key: misplaced_val},
-                                    }
-                                },
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(ConfigError) as ctx_single:
-                        load_repo_config(
-                            "traceboard",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-                    self.assertIn("defaults.queue", str(ctx_single.exception))
-                    with self.assertRaises(ConfigError) as ctx_all:
-                        load_all_repo_configs(
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-                    self.assertIn("defaults.queue", str(ctx_all.exception))
-
-            user_cfg_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "repos": {"traceboard": {"root": str(tb_repo)}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (tb_repo / ".factory").mkdir()
-            repo_override_path = tb_repo / ".factory" / "repo.json"
-            for misplaced_key, misplaced_val in (
-                ("max_concurrent_verifications", 2),
-                ("pre_verify_merge_wait_sec", 15),
-            ):
-                with self.subTest(source="repo_override_json", key=misplaced_key):
-                    repo_override_path.write_text(
-                        json.dumps({"queue": {misplaced_key: misplaced_val}}),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(ConfigError) as ctx_override:
-                        load_repo_config(
-                            "traceboard",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-                    self.assertIn("defaults.queue", str(ctx_override.exception))
-            repo_override_path.unlink()
-
-            # 6. Invalid types/ranges for new fields raise ConfigError
             for bad_pos in (True, False, 0, -1, "2", 1.5, None):
                 with self.subTest(field="max_concurrent_runs_per_repo", bad=bad_pos):
                     user_cfg_path.write_text(
@@ -1975,53 +1766,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             {
                                 "version": 1,
                                 "defaults": {"queue": {"max_concurrent_runs_per_repo": bad_pos}},
-                                "repos": {"traceboard": {"root": str(tb_repo)}},
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(ConfigError):
-                        load_repo_config(
-                            "traceboard",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-                    with self.assertRaises(ConfigError):
-                        load_all_repo_configs(
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-
-                with self.subTest(field="max_concurrent_verifications", bad=bad_pos):
-                    user_cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "version": 1,
-                                "defaults": {"queue": {"max_concurrent_verifications": bad_pos}},
-                                "repos": {"traceboard": {"root": str(tb_repo)}},
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(ConfigError):
-                        load_repo_config(
-                            "traceboard",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-                    with self.assertRaises(ConfigError):
-                        load_all_repo_configs(
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-
-            for bad_nonneg in (True, False, -1, "60", 1.5, None):
-                with self.subTest(field="pre_verify_merge_wait_sec", bad=bad_nonneg):
-                    user_cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "version": 1,
-                                "defaults": {"queue": {"pre_verify_merge_wait_sec": bad_nonneg}},
                                 "repos": {"traceboard": {"root": str(tb_repo)}},
                             }
                         ),
@@ -2449,7 +2193,7 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             self.assertEqual(defaults_q.max_concurrent_runs, 3)
             self.assertEqual(sorted(repos.keys()), ["only-repo"])
 
-    def test_discover_runs_populates_repo_identity_worktree_branch_and_phase_wait(self) -> None:
+    def test_discover_runs_populates_repo_identity_worktree_and_branch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             queue_dir = tmp_path / "queue"
@@ -2491,13 +2235,6 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
                 ),
             }
 
-            wait_state = PhaseWaitState(
-                kind="verify_slot",
-                started_at="2026-12-29T00:00:00Z",
-                holders=["run-other"],
-                resource_key="verify-slot",
-                reason="waiting for verify slot",
-            )
             run_main_dir = repo_a / ".factory" / "runs" / "run-main"
             RunStore(run_main_dir).save_state(
                 RunState(
@@ -2506,7 +2243,6 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
                     state=State.VERIFYING,
                     worktree_path=str(wt_a_link),
                     branch=None,
-                    phase_wait=wait_state,
                 )
             )
             run_sym_dir = repo_a_link / ".factory" / "runs" / "run-sym"
@@ -2542,7 +2278,6 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             self.assertEqual(snap_main.max_concurrent_runs_per_repo, 2)
             self.assertEqual(snap_main.worktree_path, str(wt_a.resolve()))
             self.assertEqual(snap_main.branch, "factory/feat-a")
-            self.assertEqual(snap_main.phase_wait, wait_state)
             self.assertEqual(snap_sym.branch, "factory/explicit-b")
 
             self.assertFalse(snap_nongit.repo_identity_resolved)

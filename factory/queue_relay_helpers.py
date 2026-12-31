@@ -13,21 +13,17 @@ from typing import Any
 
 from factory import queue_store as _qst
 from factory import watchdog
-from factory.concurrency_models import PhaseLockSnapshot
 from factory.execution import Observation, describe_execution
 from factory.execution_probe import read_observation
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
 from factory.navigation import TargetProof, navigation
-from factory.operation_locks import probe_operation_locks
 from factory.paseo_observation import observe_target
-from factory.phase_locks import PhaseLockManager
 from factory.progress import build_progress, render_progress_tables
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot, QueueValidationError
 from factory.queue_policy import (
     CapacityTracker,
     RepoPolicyEntry,
     detect_workspace_conflicts,
-    effective_repo_key,
 )
 from factory.queue_store import QueueStore, resolve_queue_dir
 from factory.repo_identity import (
@@ -38,13 +34,13 @@ from factory.repo_identity import (
 from factory.repo_registry import ConfigError, load_all_repo_configs, load_repo_config
 from factory.review_budget import build_review_budget_summary
 from factory.runner.paseo import PaseoRunner
-from factory.states import TERMINAL_STATES, State
+from factory.states import State
 from factory.store import RunStore, StoreCorruptionError
 
 __all__ = [
     "assert_external_worktree_available", "assert_external_worktree_available_locked",
     "assert_foreground_admission_allowed", "build_candidate_snapshot",
-    "build_run_status_payload", "claim_external_worktree_lock", "collect_phase_resources",
+    "build_run_status_payload", "claim_external_worktree_lock",
     "collect_registered_repo_policies", "is_run_actively_locked", "load_queue_context",
     "load_run_status", "mark_live_supervisors", "upsert_registry_preserving_dispatch",
     "utc_now_iso",
@@ -158,7 +154,7 @@ def build_candidate_snapshot(
         escalation_reason=state.escalation.reason if state.escalation else None,
         repo_identity=repo_id, repo_identity_resolved=id_ok,
         max_concurrent_runs_per_repo=max_per_repo, worktree_path=wt_real,
-        branch=branch, phase_wait=state.phase_wait,
+        branch=branch,
     )
 
 
@@ -279,7 +275,6 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
         tracker = CapacityTracker.from_runs(
             snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
             registered_policies=collect_registered_repo_policies(repo_configs), exclude_run_ids=exclude_ids,
-            group_policies=defaults_queue.group_policies,
         )
         intake = store.load_intake() if store.intake_path.is_file() else None
         cand = build_candidate_snapshot(
@@ -299,39 +294,6 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
             upsert_registry_preserving_dispatch(qstore, run_id=state.run_id, repo_name=state.repo_name, run_dir=resolved_dir)
             qstore.mark_dispatched(state.run_id, my_pid, utc_now_iso())
     return qstore.queue_dir
-
-
-def collect_phase_resources(qstore: QueueStore, defaults_queue: QueueConfig, snapshots: Sequence[QueueRunSnapshot]) -> dict[str, Any]:
-    """Probe live verify slots, per-repo merge locks, and runs currently waiting on phase locks."""
-    mgr = PhaseLockManager(qstore.queue_dir)
-    verify_limit = defaults_queue.max_concurrent_verifications
-    group_waiting: list[dict[str, Any]] = []
-    verify_waiting: list[dict[str, Any]] = []
-    merge_waiting: list[dict[str, Any]] = []
-    pre_verify_waiting: list[dict[str, Any]] = []
-    for snap in snapshots:
-        if snap.corrupt_error is not None or snap.state in TERMINAL_STATES or snap.phase_wait is None:
-            continue
-        item = {
-            "run_id": snap.run_id, "repo": snap.repo_name, "repo_identity": effective_repo_key(snap),
-            "started_at": snap.phase_wait.started_at, "holders": list(snap.phase_wait.holders),
-            "resource_key": snap.phase_wait.resource_key,
-            "group": snap.phase_wait.group, "operation": snap.phase_wait.operation,
-        }
-        if snap.phase_wait.kind == "WAITING_GROUP_LOCK":
-            group_waiting.append(item)
-        elif snap.phase_wait.kind == "WAITING_VERIFY_SLOT":
-            verify_waiting.append(item)
-        elif snap.phase_wait.kind == "WAITING_MERGE_LOCK":
-            merge_waiting.append(item)
-        elif snap.phase_wait.kind == "PRE_VERIFY_MERGE_WAIT":
-            pre_verify_waiting.append(item)
-    return PhaseLockSnapshot(
-        group_active=probe_operation_locks(mgr), group_waiting=group_waiting,
-        verify_limit=verify_limit, verify_active=mgr.probe_verify_slots(verify_limit),
-        verify_waiting=verify_waiting, merge_active=mgr.probe_all_merge_locks(),
-        merge_waiting=merge_waiting, pre_verify_merge_waiting=pre_verify_waiting,
-    ).to_dict()
 
 
 def workspace_status(state: RunState) -> dict[str, Any] | None:
@@ -376,8 +338,6 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None, *
         "pr_url": st.pr_url, "head_sha": st.head_sha, "depends_on": st.depends_on,
         "queued_at": st.queued_at, "queue_block_reason": st.queue_block_reason,
         "resume_target_state": st.resume_target_state.value if st.resume_target_state else None,
-        "phase_wait": st.phase_wait.to_dict() if st.phase_wait else None,
-        "concurrency_metrics": st.concurrency_metrics.to_public_dict(),
         "budgets": st.budgets.to_dict(),
         "review_budget": build_review_budget_summary(st, repo_cfg),
         "escalation": esc, "active_agent": act, "paseo_workspace": workspace_status(st),

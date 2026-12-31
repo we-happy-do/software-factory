@@ -146,9 +146,6 @@ def _dispatch_locked(
     plan = _qs.evaluate_queue_and_plan(
         snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
         max_concurrent_runs_per_repo=defaults_queue.max_concurrent_runs_per_repo,
-        max_concurrent_verifications=defaults_queue.max_concurrent_verifications,
-        pre_verify_merge_wait_sec=defaults_queue.pre_verify_merge_wait_sec,
-        group_policies=defaults_queue.group_policies,
         registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
         ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids,
     )
@@ -220,7 +217,6 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
             tracker = CapacityTracker.from_runs(
                 snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
                 registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
-                group_policies=defaults_queue.group_policies,
             )
             for item in direct_recovery:
                 if item.merged_deps and _qs.trace_dependency_blockers(item.merged_deps, runs_by_id, self_run_id=item.state.run_id, ambiguous_ids=ambiguous_ids)[0] is not None:
@@ -317,7 +313,6 @@ def handle_resume_dispatch(paused_state: RunState, resumed_state: RunState, run_
             [s for s in snapshots if s.run_id != resumed_state.run_id],
             max_concurrent_runs=defaults_queue.max_concurrent_runs,
             registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
-            group_policies=defaults_queue.group_policies,
         )
         cand = _qrh.build_candidate_snapshot(store, resumed_state, repo_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo)
         dep_reason, dep_blockers, _ = _qs.trace_dependency_blockers(resumed_state.depends_on, by_id, self_run_id=resumed_state.run_id, ambiguous_ids=ambiguous_ids)
@@ -421,12 +416,8 @@ def get_queue_status(*, repo_filter: str | None = None, config_path: Path | None
         status = _qs.build_queue_status(
             snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
             max_concurrent_runs_per_repo=defaults_queue.max_concurrent_runs_per_repo,
-            max_concurrent_verifications=defaults_queue.max_concurrent_verifications,
-            pre_verify_merge_wait_sec=defaults_queue.pre_verify_merge_wait_sec,
-            group_policies=defaults_queue.group_policies,
             repo_filter=repo_filter, ambiguous_ids=ambiguous_ids,
             registered_policies=_qrh.collect_registered_repo_policies(repo_configs),
-            phase_resources=_qrh.collect_phase_resources(qstore, defaults_queue, snapshots),
         )
         return {"ok": True, **status.to_dict()}
 

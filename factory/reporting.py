@@ -50,23 +50,6 @@ def write_report(path: Path, content: str) -> Path:
     return path
 
 
-def _render_concurrency_metrics_lines(state: RunState) -> list[str]:
-    m = state.concurrency_metrics.to_public_dict()
-    return [
-        "## 并发与返工统计",
-        f"- `queued_wait_sec`: {m['queued_wait_sec']}s",
-        f"- `pre_verify_merge_wait_sec`: {m['pre_verify_merge_wait_sec']}s"
-        f" (waited={m['pre_verify_merge_waited']}, reason={m['pre_verify_merge_wait_reason'] or 'none'})",
-        f"- `group_lock_wait_sec`: {m['group_lock_wait_sec']}s",
-        f"- `verify_slot_wait_sec`: {m['verify_slot_wait_sec']}s",
-        f"- `merge_lock_wait_sec`: {m['merge_lock_wait_sec']}s",
-        f"- `auto_rebase_count`: {m['auto_rebase_count']}",
-        f"- `baseline_reverify_count`: {m['baseline_reverify_count']}",
-        f"- `baseline_rereview_count`: {m['baseline_rereview_count']}",
-        f"- `conflict_escalation_count`: {m['conflict_escalation_count']}",
-    ]
-
-
 def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) -> list[str]:
     rb = build_review_budget_summary(state, repo_cfg)
     pending = rb["pending_compensation"]
@@ -148,8 +131,6 @@ def render_delivery_report(
         "",
         "## 状态迁移轨迹",
         *[_format_history_line(i, e) for i, e in enumerate(state.history, 1)],
-        "",
-        *_render_concurrency_metrics_lines(state),
     ]
     return "\n".join(lines) + "\n"
 
@@ -188,8 +169,6 @@ def render_escalation_report(
         *[f"- {act}" for act in rendered_actions],
         "",
         *_render_review_budget_lines(state, repo_cfg),
-        "",
-        *_render_concurrency_metrics_lines(state),
     ]
     return "\n".join(lines) + "\n"
 
