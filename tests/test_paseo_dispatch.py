@@ -504,3 +504,134 @@ class DispatchTests(unittest.TestCase):
                         ref, obs = _reconcile(state, runner, settled=True)
                     self.assertEqual(ref.agent_id, aid)
                     self.assertEqual(obs.status, "idle")
+
+    def test_reconcile_drops_unused_stopping_parameter(self):
+        import inspect
+
+        from factory.engine_dispatch import _reconcile
+
+        self.assertNotIn("stopping", inspect.signature(_reconcile).parameters)
+
+    def test_stop_strategies_preserve_id_change_and_status_set_differences(self):
+        from factory.engine_cleanup import _stop_owned
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            cfg = RepoConfig("repo", tmp)
+            runner = PaseoRunner(launch_lock_dir=root, sleep_fn=lambda _: None)
+            aid = "agent-stop-1"
+            dispatch_id = "tok-stop-1"
+            labels = {
+                "factory_run": "rid-stop",
+                "factory_stage": "implementing",
+                "factory_round": "1",
+                "factory_dispatch": dispatch_id,
+            }
+
+            def make_state(*, protected: bool = False) -> RunState:
+                binding = PaseoWorkspace(
+                    "rid-stop", runner.target_key(), tmp, str(wt), "Task", "bound",
+                    "proj-1", "ws-1", "ws-1", agent_ids=[aid], dispatch_tokens={aid: dispatch_id},
+                )
+                active = ActiveAgentRef(
+                    aid, State.IMPLEMENTING, None, 1, "codex", str(root / "r.json"),
+                    "2026-12-30T00:00:00Z", dispatch_token=dispatch_id,
+                )
+                return RunState(
+                    "rid-stop", "repo", State.IMPLEMENTING, worktree_path=str(wt),
+                    branch="factory/rid-stop", active_agent=active, paseo_workspace=binding,
+                    origin_agent_id=aid if protected else None,
+                )
+
+            def obs(agent_id: str, status: str) -> tuple[ActiveAgentRef, AgentStatus]:
+                ref = ActiveAgentRef(agent_id, State.IMPLEMENTING, None, 1, "codex", str(root / "r.json"))
+                return ref, AgentStatus(agent_id, status, raw={"Id": agent_id, "Cwd": str(wt)})
+
+            engine = FactoryEngine(RunStore(root / "rid-stop"), cfg, runner, None)
+
+            # 1. Agent ID changes during stop: _stop preserves active_agent best-effort, _stop_owned raises.
+            state_stage = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", side_effect=[obs(aid, "running"), obs("agent-other", "closed")]),
+                patch.object(runner, "stop") as mock_stop,
+            ):
+                engine._stop(state_stage, aid)
+            mock_stop.assert_called_once_with(aid)
+            self.assertIsNotNone(state_stage.active_agent)
+
+            state_abort = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_cleanup.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", side_effect=[obs(aid, "running"), obs("agent-other", "closed")]),
+                patch.object(runner, "stop") as mock_stop,
+                self.assertRaisesRegex(ValueError, "Agent changed during stop"),
+            ):
+                _stop_owned(state_abort, cfg, runner)
+            mock_stop.assert_called_once_with(aid)
+            self.assertIsNotNone(state_abort.active_agent)
+
+            # 2. Settled status set difference: "stopped" is settled for stage _stop, rejected by cleanup _stop_owned.
+            state_stage = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", side_effect=[obs(aid, "running"), obs(aid, "stopped")]),
+                patch.object(runner, "stop") as mock_stop,
+            ):
+                engine._stop(state_stage, aid)
+            mock_stop.assert_called_once_with(aid)
+            self.assertIsNone(state_stage.active_agent)
+
+            state_abort = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_cleanup.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", side_effect=[obs(aid, "running"), obs(aid, "stopped")]),
+                patch.object(runner, "stop") as mock_stop,
+                self.assertRaisesRegex(ValueError, "Unconfirmed stop"),
+            ):
+                _stop_owned(state_abort, cfg, runner)
+            mock_stop.assert_called_once_with(aid)
+            self.assertIsNotNone(state_abort.active_agent)
+
+            # 3. Running status set difference: "queued" does not trigger runner.stop in _stop_owned and fails confirmation.
+            state_abort = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_cleanup.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", return_value=obs(aid, "queued")),
+                patch.object(runner, "stop") as mock_stop,
+                self.assertRaisesRegex(ValueError, "Unconfirmed stop"),
+            ):
+                _stop_owned(state_abort, cfg, runner)
+            mock_stop.assert_not_called()
+            self.assertIsNotNone(state_abort.active_agent)
+
+            # 4. Expected ID mismatch before stop in stage _stop never calls runner.stop and keeps active_agent.
+            state_stage = make_state()
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_dispatch._reconcile", return_value=obs("agent-other", "running")),
+                patch.object(runner, "stop") as mock_stop,
+            ):
+                engine._stop(state_stage, aid)
+            mock_stop.assert_not_called()
+            self.assertIsNotNone(state_stage.active_agent)
+
+            # 5. Protected bound agent is rejected by _reconcile in _stop_owned without stopping.
+            state_protected = make_state(protected=True)
+            row = Agent(aid, "ws-1", str(wt), "running", dict(labels))
+            with (
+                patch("factory.engine_dispatch.verify_binding"),
+                patch("factory.engine_cleanup.verify_binding"),
+                patch.object(runner, "list_agents", return_value=[row]),
+                patch.object(runner, "stop") as mock_stop,
+                self.assertRaises(RunnerError) as ctx_prot,
+            ):
+                _stop_owned(state_protected, cfg, runner)
+            self.assertEqual(ctx_prot.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+            mock_stop.assert_not_called()
+            self.assertIsNotNone(state_protected.active_agent)
