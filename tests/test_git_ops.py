@@ -1167,9 +1167,11 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                         )
                 return real_run_git(cwd, args, timeout_sec=timeout_sec)
 
+            from types import SimpleNamespace
+
             with (
                 mock.patch.object(repo_identity, "_run_git", side_effect=_flaky_run_git),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=sleeps.append)),
             ):
                 included, base_sha, base_ref = fetch_and_check_base_included(wt, "main")
             self.assertTrue(included)
@@ -1196,7 +1198,7 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(repo_identity, "_run_git", side_effect=_auth_fail),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=auth_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=auth_sleeps.append)),
                 self.assertRaises(RuntimeError) as ctx,
             ):
                 fetch_and_check_base_included(wt, "main")
@@ -1229,9 +1231,11 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                         )
                 return real_subproc_run(cmd, *args, **kwargs)
 
+            from types import SimpleNamespace
+
             with (
                 mock.patch.object(git_ops.subprocess, "run", side_effect=_prep_run),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=prep_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=prep_sleeps.append)),
             ):
                 ws = prepare_worktree(repo, "run-retry-ops", "retry-ops", "main")
             self.assertEqual(prep_fetch_calls, 2)
@@ -1260,7 +1264,7 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(git_ops.subprocess, "run", side_effect=_push_run),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=push_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=push_sleeps.append)),
             ):
                 push_branch(wt, ws.branch)
             self.assertEqual(push_calls, 3)
@@ -1284,7 +1288,7 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(git_ops.subprocess, "run", side_effect=_nff_run),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=nff_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=nff_sleeps.append)),
                 self.assertRaises(GitError) as ctx,
             ):
                 push_branch(wt, ws.branch)
@@ -1311,7 +1315,7 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(git_ops.subprocess, "run", side_effect=_base_fetch_run),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=base_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=base_sleeps.append)),
             ):
                 target_ref, target_sha = git_ops._fetch_target_base(wt, "main")
             self.assertEqual(target_ref, "origin/main")
@@ -1343,9 +1347,11 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                         )
                 return real_run_git(repo_root, args, timeout_sec)
 
+            from types import SimpleNamespace
+
             with (
                 mock.patch.object(queue_store, "_run_git", side_effect=_flaky_pull),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=sleeps.append)),
             ):
                 ok, _detail = queue_store.fast_forward_main_repo(repo, "main")
             self.assertTrue(ok)
@@ -1370,7 +1376,7 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(queue_store, "_run_git", side_effect=_non_net_pull),
-                mock.patch.object(repo_identity.time, "sleep", side_effect=non_net_sleeps.append),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=non_net_sleeps.append)),
             ):
                 ok_fail, detail_fail = queue_store.fast_forward_main_repo(repo, "main")
             self.assertFalse(ok_fail)
@@ -1378,6 +1384,84 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             self.assertEqual(non_net_calls, 1)
             self.assertEqual(non_net_sleeps, [])
 
+    def test_delete_merged_branch_does_not_retry_transient_push_delete_error(self) -> None:
+        from types import SimpleNamespace
+
+        from factory import git_ops, repo_identity
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            ws = prepare_worktree(repo, "run-del-noretry", "del-noretry", "main")
+            wt = ws.worktree_path
+            (wt / "f.txt").write_text("x\n", encoding="utf-8")
+            head = commit_changes(wt, "main", "feat: del noretry")
+            push_branch(wt, ws.branch)
+            cleanup_worktree(repo, wt, created_by_factory=True, expected_branch=ws.branch)
+
+            real_subproc_run = subprocess.run
+            delete_calls = 0
+            sleeps: list[float] = []
+
+            def _flaky_delete(cmd, *args, **kwargs):
+                nonlocal delete_calls
+                if isinstance(cmd, list) and "push" in cmd and "--delete" in cmd:
+                    delete_calls += 1
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=128,
+                        stdout=b"",
+                        stderr=b"fatal: TLS connect error: unexpected eof while reading\n",
+                    )
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(git_ops.subprocess, "run", side_effect=_flaky_delete),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=sleeps.append)),
+                self.assertRaises(GitError),
+            ):
+                delete_merged_branch(repo, ws.branch, expected_head=head)
+            self.assertEqual(delete_calls, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_fast_forward_main_repo_aborts_retry_when_branch_changes_during_backoff(self) -> None:
+        from types import SimpleNamespace
+
+        from factory import queue_store, repo_identity
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, repo = _init_repo_with_origin(tmp)
+            real_run_git = queue_store._run_git
+            pull_calls = 0
+            sleeps: list[float] = []
+
+            def _flaky_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+                nonlocal pull_calls
+                if args and args[0] == "pull":
+                    pull_calls += 1
+                    return subprocess.CompletedProcess(
+                        args=["git", *args],
+                        returncode=128,
+                        stdout="",
+                        stderr="fatal: TLS connect error: unexpected eof while reading\n",
+                    )
+                return real_run_git(repo_root, args, timeout_sec)
+
+            def _switch_branch_on_sleep(delay: float) -> None:
+                sleeps.append(delay)
+                if len(sleeps) == 1:
+                    _git(repo, "checkout", "-b", "other-branch")
+
+            with (
+                mock.patch.object(queue_store, "_run_git", side_effect=_flaky_pull),
+                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=_switch_branch_on_sleep)),
+            ):
+                ok, detail = queue_store.fast_forward_main_repo(repo, "main")
+            self.assertFalse(ok)
+            self.assertIn("skipped: current branch 'other-branch' != 'main'", detail)
+            self.assertEqual(pull_calls, 1)
+            self.assertEqual(sleeps, [1.0])
 
 
 if __name__ == "__main__":

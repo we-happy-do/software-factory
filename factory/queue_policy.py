@@ -135,12 +135,14 @@ class CapacityTracker:
         worktree_owners: dict[str, list[str]],
         branch_owners: dict[tuple[str, str], list[str]],
         exclude_run_ids: frozenset[str] = frozenset(),
+        repo_caps: dict[str, int] | None = None,
     ) -> None:
         self.max_concurrent_runs = max_concurrent_runs
         self.running_runs = list(running_runs)
         self.initial_used_weight = sum(max(1, r.weight) for r in self.running_runs)
         self.sim_used_weight = self.initial_used_weight
         self._exclude_run_ids = frozenset(exclude_run_ids)
+        self._repo_caps: dict[str, int] = dict(repo_caps or {})
 
         self._initial_repo_active: dict[str, list[str]] = {}
         self._repo_active: dict[str, list[str]] = {}
@@ -179,6 +181,13 @@ class CapacityTracker:
             )
         excl_set = set(exclude_run_ids)
         wt_owners, br_owners = detect_workspace_conflicts(runs)
+        repo_caps: dict[str, int] = {}
+        for r in runs:
+            if r.corrupt_error is not None or r.state in TERMINAL_STATES:
+                continue
+            rkey = effective_repo_key(r)
+            rcap = effective_per_repo_cap(r)
+            repo_caps[rkey] = min(repo_caps[rkey], rcap) if rkey in repo_caps else rcap
         running_runs = sorted(
             (r for r in runs if is_running_slot(r) and r.run_id not in excl_set),
             key=fifo_key,
@@ -189,6 +198,7 @@ class CapacityTracker:
             worktree_owners=wt_owners,
             branch_owners=br_owners,
             exclude_run_ids=frozenset(excl_set),
+            repo_caps=repo_caps,
         )
 
     def check_admission(
@@ -221,7 +231,8 @@ class CapacityTracker:
             if br_blockers:
                 return False, "BRANCH_CONFLICT", br_blockers
 
-        cap = effective_per_repo_cap(cand)
+        cand_cap = effective_per_repo_cap(cand)
+        cap = min(self._repo_caps[repo_key], cand_cap) if repo_key in self._repo_caps else cand_cap
         active_in_repo = self._repo_active.get(repo_key, [])
         if len(active_in_repo) >= cap:
             return False, "REPO_BUSY", list(active_in_repo)
@@ -267,7 +278,8 @@ class CapacityTracker:
         def _ensure(item: QueueRunSnapshot) -> dict[str, Any]:
             key = effective_repo_key(item)
             resolved = is_repo_identity_resolved(item)
-            cap = effective_per_repo_cap(item)
+            item_cap = effective_per_repo_cap(item)
+            cap = min(self._repo_caps[key], item_cap) if key in self._repo_caps else item_cap
             slot = meta.get(key)
             if slot is None:
                 active = list(self._initial_repo_active.get(key, []))
@@ -281,6 +293,8 @@ class CapacityTracker:
                     "max_concurrent_runs_per_repo": cap,
                 }
                 meta[key] = slot
+            else:
+                slot["max_concurrent_runs_per_repo"] = min(slot["max_concurrent_runs_per_repo"], cap)
             slot["repos"].add(item.repo_name)
             return slot
 

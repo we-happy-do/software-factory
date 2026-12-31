@@ -885,6 +885,53 @@ class TestQueueScheduler(unittest.TestCase):
         self.assertEqual(plan.dispatch_run_ids, ["run-alias-a"])
         self.assertEqual(plan.blocked_reasons["run-alias-b"], "REPO_BUSY")
 
+    def test_same_canonical_repo_uses_minimum_cap_regardless_of_snapshot_order(self) -> None:
+        from factory.queue_policy import CapacityTracker
+
+        r_low = _snap(
+            "run-cap-low",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=1,
+            queued_at="2026-12-29T00:00:01Z",
+        )
+        r_high = _snap(
+            "run-cap-high",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=3,
+            queued_at="2026-12-29T00:00:02Z",
+        )
+        for ordered in ([r_low, r_high], [r_high, r_low]):
+            plan = evaluate_queue_and_plan(ordered, max_concurrent_runs=4)
+            self.assertEqual(plan.dispatch_run_ids, ["run-cap-low"])
+            self.assertEqual(plan.blocked_reasons["run-cap-high"], "REPO_BUSY")
+            self.assertEqual(plan.status.repo_usage["/git/shared.git"]["max_concurrent_runs_per_repo"], 1)
+
+        # Candidate not in snapshots with lower cap than active snapshot must also be capped
+        running = _snap(
+            "run-active",
+            repo="repo-a",
+            state=State.IMPLEMENTING,
+            is_locked=True,
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=3,
+        )
+        cand_lower = _snap(
+            "run-cand-lower",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=1,
+        )
+        tracker = CapacityTracker.from_runs([running], max_concurrent_runs=4)
+        eligible, reason, _ = tracker.check_admission(cand_lower, dep_reason=None, dep_blockers=[])
+        self.assertFalse(eligible)
+        self.assertEqual(reason, "REPO_BUSY")
+
 
 if __name__ == "__main__":
     unittest.main()

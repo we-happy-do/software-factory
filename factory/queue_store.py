@@ -251,19 +251,28 @@ def fast_forward_main_repo(
                 return _finish(False, "skipped: not a git repo")
             if _run_git(root, ["remote", "get-url", "origin"], timeout_sec).returncode != 0:
                 return _finish(False, "skipped: no origin remote")
-            branch_proc = _run_git(root, ["symbolic-ref", "--short", "HEAD"], timeout_sec)
-            if branch_proc.returncode != 0:
-                return _finish(False, "skipped: current branch is detached HEAD")
-            current_branch = branch_proc.stdout.strip()
-            if current_branch != base_branch:
-                return _finish(False, f"skipped: current branch {current_branch!r} != {base_branch!r}")
-            status_proc = _run_git(root, ["status", "--porcelain"], timeout_sec)
-            if status_proc.returncode != 0 or status_proc.stdout.strip():
-                return _finish(False, "skipped: dirty working tree")
 
-            pull_proc = run_git_network_with_retry(
-                lambda: _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
-            )
+            skip_reason: str | None = None
+
+            def _pull_if_clean_base() -> subprocess.CompletedProcess[str]:
+                nonlocal skip_reason
+                branch_proc = _run_git(root, ["symbolic-ref", "--short", "HEAD"], timeout_sec)
+                if branch_proc.returncode != 0:
+                    skip_reason = "skipped: current branch is detached HEAD"
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+                current_branch = branch_proc.stdout.strip()
+                if current_branch != base_branch:
+                    skip_reason = f"skipped: current branch {current_branch!r} != {base_branch!r}"
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+                status_proc = _run_git(root, ["status", "--porcelain"], timeout_sec)
+                if status_proc.returncode != 0 or status_proc.stdout.strip():
+                    skip_reason = "skipped: dirty working tree"
+                    return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+                return _run_git(root, ["pull", "--ff-only", "origin", base_branch], timeout_sec)
+
+            pull_proc = run_git_network_with_retry(_pull_if_clean_base)
+            if skip_reason is not None:
+                return _finish(False, skip_reason)
         combined = "\n".join(
             part.strip() for part in (pull_proc.stdout, pull_proc.stderr) if part and part.strip()
         )

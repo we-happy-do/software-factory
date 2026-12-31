@@ -46,7 +46,7 @@ def _run_git_bytes(cwd: Path | None, args: Sequence[str], *, check: bool = True,
     try:
         proc = (
             run_git_network_with_retry(lambda: subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec))
-            if args and args[0] in {"fetch", "push"}
+            if args and (args[0] == "fetch" or (args[0] == "push" and "--delete" not in args and "-d" not in args))
             else subprocess.run(cmd, capture_output=True, env=env, check=False, timeout=timeout_sec)
         )
     except subprocess.TimeoutExpired as exc:

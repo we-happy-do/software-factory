@@ -2656,6 +2656,59 @@ class TestQueueRelayE2E(unittest.TestCase):
             self.assertEqual(ctx_amb.exception.code, "AMBIGUOUS_RUN_ID")
             self.assertEqual(qstore.load_registry()[run_id].run_dir, str(dir_a.resolve()))
 
+    def test_init_existing_worktree_holds_scheduler_lock_until_state_saved_and_unlocks_before_deps(self) -> None:
+        import fcntl
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="factory-wt-init-lock-") as tmp_str:
+            tmp = Path(tmp_str)
+            repo_a, _ = _init_git_repo(tmp / "repo-a")
+            wt_ext = tmp / "ext-wt"
+            _run_git(repo_a, "worktree", "add", "-b", "feat/ext-locked", str(wt_ext), "main")
+            cfg_path = _write_multi_repo_config(
+                tmp, {"repo-a": {"root": str(repo_a)}}, max_concurrent_runs=4
+            )
+            design_p = tmp / "design.md"
+            design_p.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+
+            rc_up, out_up = _invoke_cli(
+                ["init", "--repo", "repo-a", "--title", "Upstream", "--design", str(design_p), "--config", str(cfg_path)],
+                env_overrides={},
+            )
+            self.assertEqual(rc_up, 0, out_up)
+            up_id = str(out_up["run_id"])
+
+            from factory.queue_relay_helpers import load_queue_context
+
+            _, _, qstore = load_queue_context(cfg_path)
+            lock_held_on_save: list[bool] = []
+            orig_save_state = RunStore.save_state
+
+            def _probe_save_state(self_store: RunStore, state: object) -> None:
+                fd = os.open(qstore.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_held_on_save.append(False)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except BlockingIOError:
+                        lock_held_on_save.append(True)
+                finally:
+                    os.close(fd)
+                orig_save_state(self_store, state)
+
+            with mock.patch.object(RunStore, "save_state", _probe_save_state):
+                rc, out = _invoke_cli(
+                    [
+                        "init", "--repo", "repo-a", "--title", "Ext locked",
+                        "--design", str(design_p), "--use-existing-worktree", str(wt_ext),
+                        "--after", up_id, "--config", str(cfg_path),
+                    ],
+                    env_overrides={},
+                )
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(lock_held_on_save, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

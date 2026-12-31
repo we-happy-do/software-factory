@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,6 +133,7 @@ def assert_external_worktree_available(
     config_path: Path | None,
     self_run_dir: Path | None = None,
     self_run_id: str = "",
+    acquire_lock: bool = True,
 ) -> None:
     """Reject duplicate claim of an external worktree or branch owned by a non-terminal run."""
     del self_run_id
@@ -142,7 +143,7 @@ def assert_external_worktree_available(
     known_roots = {Path(rc.root).expanduser().resolve() for rc in scan_configs.values() if rc.root}
     if resolved_root not in known_roots:
         scan_configs[f"__target__:{resolved_root.name}"] = RepoConfig(name=resolved_root.name, root=str(resolved_root))
-    with qstore.acquire_scheduler_lock():
+    with (qstore.acquire_scheduler_lock() if acquire_lock else nullcontext()):
         snapshots, _ = qstore.discover_runs(
             scan_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
         )
