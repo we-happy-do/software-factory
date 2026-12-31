@@ -194,7 +194,17 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 
 获得用户明确决策后，按实际暂停场景组合标志并加 `--detach` 唤醒后台：
 
-- **`WAITING_HUMAN`**（如确认 CSR 分诊表或澄清需求歧义）：使用 `--decision-file` 或 `--note` 原位恢复（不扣减 `review_rounds`）。
+- **`WAITING_HUMAN`**（如确认 CSR 分诊表、局部审查震荡早停或澄清需求歧义）：
+  - 使用 `--decision-file` 或 `--note` 原位恢复（普通 `WAITING_HUMAN` 不扣减 `review_rounds`；局部审查震荡早停后传 `--note` 会直接进入 `RESOLVING` 定向整改并沿用 `review_rounds` 预算检查，避免同提交重复审查误触 `NO_PROGRESS`）。
+  - 若暂停源于 `REVIEWING` / `RESOLVING` 的有效非 `P0` 阻塞结果（含震荡早停、预算耗尽或 `NO_PROGRESS`），人工核实后可通过 `--accept-review` 配合非空 `--note` 或 `--decision-file` 明确接受当前提交的审查结果并进入 `CI_WAITING`（与 `--reverify`、`--extra-rounds` 互斥，严禁豁免 `P0` 或证据不全的审查；若后续 CI 修复或变基产生新提交将自动失效并重新审查）：
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli resume \
+  --run <run_dir> \
+  --accept-review \
+  --note "<concise acceptance reason>" \
+  --detach
+```
 - **`ESCALATED`（`BUDGET_EXHAUSTED` vs `NO_PROGRESS` 与 `--extra-rounds`）**：
   - **严格区分两类熔断**：`BUDGET_EXHAUSTED` 表示对应正交预算（`dev_fix_rounds` / `review_rounds` / `local_fix_rounds` / `ci_fix_rounds` / `rebase_rounds`）耗尽；`NO_PROGRESS` 表示工作区树无实质改动、`RESOLVING` 返回 `no_actionable_changes`，或同一 `head_sha` 连续两轮 `REVIEWING` 产出完全相同的非空阻塞指纹。
   - **`--extra-rounds` 前置条件**：**仅在核对 `<run_dir>/escalation-report.md` 与证据日志确认存在真实收敛进展，且获得用户明确授权后**，才执行追加预算恢复（`BUDGET_EXHAUSTED` 未传 `--extra-rounds` 时内核默认 `+1` 轮）：

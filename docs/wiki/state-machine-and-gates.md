@@ -49,6 +49,7 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
 
 - **代码树停滞**：`IMPLEMENTING` 重试、`RESOLVING(status="resolved")`、`LOCAL_FIXING` 或 `CI_FIXING` 完成后，若工作区内容树指纹（含暂存与未暂存）与进入前一致，立即熔断 `ESCALATED (NO_PROGRESS)`；`RESOLVING(status="no_actionable_changes")` 同样直接熔断。
 - **审查指纹停滞**：`RESOLVING(status="dismissed_only")` 允许无改码直通 `REVIEWING`；但若连续两轮 `REVIEWING` 针对同一 `head_sha` 产出完全相同的非空 `open_blocking_fps`，立即熔断 `ESCALATED (NO_PROGRESS)`。
+- **局部审查震荡早停**：若相邻两轮不同 `head_sha` 的有效审查结果均存在阻塞、无 `P0`、明细与阻塞数/指纹完全一致、全部集中在同一规范化文件、阻塞总数未下降，且同一类别内既有旧指纹消失又有新指纹出现，内核在扣减下一轮 `review_rounds` 预算前直接进入 `WAITING_HUMAN (NEEDS_HUMAN)`，在 `reason` 中展示文件、类别、两轮 SHA 及 ID/标题演变对比，并给出两条恢复路径：`resume --note "<指导>" --detach`（直接进入 `RESOLVING` 定向整改并沿用 `review_rounds` 预算检查，避免原地重复审查误触 `NO_PROGRESS`）或 `resume --accept-review --note "<接受原因>" --detach`（或 `--decision-file`）。
 
 **合入冲突动态检视额度补偿（`factory/review_budget.py`）**：
 
@@ -73,7 +74,8 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
 
 - **单运行排他锁与崩溃恢复**：后台引擎持有 `<run_dir>/worker.lock` 的非阻塞 `fcntl.flock`；若进程被 `SIGKILL`，内核自动释放文件锁，重跑 `run` 不会死锁。`state.json` 截断或损坏时抛出 `StoreCorruptionError` fail-closed，绝不覆盖历史。
 - **精确 `resume` 路由（`machine.apply_resume`）**：
-  - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`。
+  - `WAITING_HUMAN`：传 `--decision-file` 或 `--note` 原位重入 `paused_from_state`，将人工决策注入下一阶段 `brief.md`，不扣 `review_rounds`（若为局部审查震荡早停，则直接路由至 `RESOLVING` 并沿用 `review_rounds` 预算检查）。
+  - `resume --accept-review`（人工接受当前非 `P0` 审查结果）：仅允许 `WAITING_HUMAN` / `ESCALATED` 中由 `REVIEWING` 或 `RESOLVING` 有效阻塞结果引起的暂停；要求已有 PR、非空理由（`--note` 或非空 `--decision-file`）、无 `active_agent` / `pending_dispatch`，与 `--reverify` / `--extra-rounds` 互斥，且当前 `head_sha` 必须等于非空 `last_review_head_sha` 并具备完整非 `P0` 阻塞明细（拒绝 `P0`、未知严重度、无关故障及证据不全，禁止用当前 SHA 补写缺失依据）。校验通过后仅将 `last_review_merge_allowed` 置真并进入 `CI_WAITING`，在 `history` 与 `delivery-report.md` 明示接受原因、SHA 与豁免指纹（保留 CSR 原始评分及发现）；Gate 2 与远端 CI/印章/工作区/红线/基线检查不变，后续 CI 修复或变基产生新提交后自动失效并重新审查。
   - `ESCALATED`（`BUDGET_EXHAUSTED` 与 `NO_PROGRESS` 区分及 `--extra-rounds`）：`BUDGET_EXHAUSTED` 表示对应正交预算耗尽，未传 `--extra-rounds` 时内核默认追加 `+1` 轮（或按 `--extra-rounds N` 追加对应阶段预算）；`NO_PROGRESS` 表示工作区树无实质改动、`no_actionable_changes` 或同一 `head_sha` 连续两轮产出相同阻塞指纹。`--extra-rounds N` 仅应在核对 `<run_dir>/escalation-report.md` 与证据日志确认存在真实收敛进展并获用户明确授权后使用；`NO_PROGRESS` 严禁盲目加轮次，需先查因、提供 `--note`/`--decision-file` 指导或线下修复，必要时 `abort` 拆分。
   - `ESCALATED`（棘轮拦截）：需在用户明确批准后显式传 `--allow-ratchet-once`，由内核计算当前变更指纹并授予单次豁免。
   - `MERGE_CONFLICT` 手工恢复与 `--reverify` 路由：**`resume --reverify` 复验本身不会代为解决冲突**。标准恢复清单为：① 只读核对 `<run_dir>/escalation-report.md`、冲突日志（如 `*-rebase-conflict.log`）、目标基线分支（`origin/<base_branch>`）与远端 HEAD；② 由人工在目标 worktree 完成冲突解决、清理冲突标记并确认代码与提交状态符合预期；③ 执行 `resume --run <run_dir> --reverify --detach`。`--reverify` 要求工作区已完成初始化（`worktree_path` 与 `branch` 非空，不可用于 `WORKSPACE_READY` 失败前）：已有 PR（`pr_number` 非空）路由至 `REVERIFYING`（其中 `MERGING` / `MERGE_CONFLICT` 恢复后置 `reverify_origin=MERGING_REBASE`，执行追加提交、全量 `verify` 印章、门禁、`--force-with-lease` 推送并重入 `REVIEWING`）；开 PR 前（`pr_number` 为空）路由至 `VERIFYING`（`COMMIT_AND_VERIFY` 子步）。

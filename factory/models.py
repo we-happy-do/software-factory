@@ -18,9 +18,7 @@ _STATE_VALUES: frozenset[str] = frozenset(s.value for s in State)
 _TERMINAL_STATE_VALUES: frozenset[str] = frozenset(s.value for s in TERMINAL_STATES)
 _VERIFY_SUBSTEP_VALUES: frozenset[str] = frozenset(s.value for s in VerifySubstep)
 
-VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
-    {"conversation", "github_issue", "scheduled_audit", "custom"}
-)
+VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset({"conversation", "github_issue", "scheduled_audit", "custom"})
 MANAGEMENT_MODES = ("conversation", "project")
 VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
@@ -94,15 +92,10 @@ class IntakeSpec(SerializableModel):
             raise ValueError(f"Unsupported IntakeSpec.risk_tier: {self.risk_tier!r}")
         if not self.design.spec_path.strip():
             raise ValueError("IntakeSpec.design.spec_path must be non-empty")
-        if (
-            self.overrides.merge_method is not None
-            and self.overrides.merge_method not in VALID_MERGE_METHODS
-        ):
+        if self.overrides.merge_method is not None and self.overrides.merge_method not in VALID_MERGE_METHODS:
             raise ValueError(f"Unsupported merge_method: {self.overrides.merge_method!r}")
         if self.overrides.csr_auto_resolve is not None and not isinstance(self.overrides.csr_auto_resolve, bool):
-            raise ValueError(
-                f"IntakeSpec.overrides.csr_auto_resolve must be a bool or None, got {self.overrides.csr_auto_resolve!r}"
-            )
+            raise ValueError(f"IntakeSpec.overrides.csr_auto_resolve must be a bool or None, got {self.overrides.csr_auto_resolve!r}")
         if self.overrides.management_mode is not None and self.overrides.management_mode not in MANAGEMENT_MODES:
             raise ValueError("Invalid overrides.management_mode")
         archive = self.overrides.archive_agent_on_done
@@ -325,6 +318,7 @@ class RunState(SerializableModel):
     ui_snapshot: dict[str, str] = field(default_factory=dict)
     last_review_head_sha: str | None = None
     last_review_blocking_fps: list[str] = field(default_factory=list)
+    last_review_blocking_details: list[dict[str, Any]] = field(default_factory=list)
     last_review_merge_allowed: bool = False
     allowed_ratchet_fingerprint: str | None = None
     pending_human_decision: str | None = None
@@ -423,6 +417,7 @@ class CSRReviewOutcome(SerializableModel):
     merge_allowed: bool
     score: int | None = None
     open_blocking_fps: list[str] = field(default_factory=list)
+    open_blocking_details: list[dict[str, Any]] = field(default_factory=list)
     blocking_count: int = 0
     csr_run_dir: str = ""
     final_json_path: str = ""

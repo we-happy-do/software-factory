@@ -60,9 +60,9 @@ def _apply_refs(nxt: RunState, *, head_sha: str | None = None, tree_sha: str | N
         nxt.last_stage_tree_fp = tree_fp
 
 
-def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str]) -> RunState:
+def _pause_for_human(state: RunState, reason: str, evidence_paths: list[str], actions: list[str], **record_extra: Any) -> RunState:
     keep = state.state in {State.REVERIFYING, State.LOCAL_FIXING} and state.reverify_origin == ReverifyOrigin.MERGING_REBASE
-    nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", keep_pending_compensation=keep, reason=reason)
+    nxt = _transition(state, State.WAITING_HUMAN, "waiting_human", keep_pending_compensation=keep, reason=reason, **record_extra)
     nxt.escalation = EscalationInfo(code="NEEDS_HUMAN", reason=reason, paused_from_state=state.state, evidence_paths=list(evidence_paths), suggested_actions=list(actions))
     return nxt
 
@@ -246,27 +246,34 @@ def on_review_done(state: RunState, outcome: models.CSRReviewOutcome | None, rep
     if outcome.final_json_path and outcome.final_json_path not in paths:
         paths.append(outcome.final_json_path)
 
-    fps = sorted(set(outcome.open_blocking_fps))
+    fps, details = sorted(set(outcome.open_blocking_fps)), ([] if outcome.merge_allowed else (rb.normalize_blocking_details(outcome.open_blocking_fps, outcome.open_blocking_details, expected_count=outcome.blocking_count) or []))
     if outcome.merge_allowed:
         # Passing review NEVER checks or increments review_rounds (post-CI/rebase re-review safe).
         nxt = _transition(state, State.CI_WAITING, "review_passed", score=outcome.score)
-        nxt.head_sha = nxt.last_review_head_sha = sha
-        nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.last_error_summary, nxt.csr_post_push_resolve, nxt.pending_human_decision = fps, True, None, None, None
+        rb.sync_review_snapshot(nxt, head_sha=sha, fps=fps, details=details, merge_allowed=True)
+        nxt.last_error_summary = nxt.csr_post_push_resolve = nxt.pending_human_decision = None
         return nxt
 
     if state.last_review_head_sha is not None and sha == state.last_review_head_sha and fps and fps == state.last_review_blocking_fps:
-        return escalate(state, "NO_PROGRESS", "Consecutive CSR reviews produced identical (head_sha, open_blocking_fps)", paths)
+        esc = escalate(state, "NO_PROGRESS", "Consecutive CSR reviews produced identical (head_sha, open_blocking_fps)", paths)
+        rb.sync_review_snapshot(esc, head_sha=sha, fps=fps, details=details, merge_allowed=False)
+        return esc
+
+    if (osc := rb.detect_review_oscillation(state, outcome)) is not None:
+        paused = _pause_for_human(state, osc[0], paths, osc[1], review_oscillation=True)
+        rb.sync_review_snapshot(paused, head_sha=sha, fps=fps, details=details, merge_allowed=False)
+        return paused
 
     max_reviews = rb.effective_budget_limit(state, repo_cfg, "review_rounds", "max_review_rounds")
     if state.budgets.review_rounds >= max_reviews:
         esc = escalate(state, "BUDGET_EXHAUSTED", f"review_rounds budget exhausted ({state.budgets.review_rounds}/{max_reviews})", paths, suggested_actions=_RESUME_EXTRA_HINT)
-        esc.last_review_merge_allowed = False
+        rb.sync_review_snapshot(esc, head_sha=sha, fps=fps, details=details, merge_allowed=False)
         return esc
 
     nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count)
     nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
-    nxt.head_sha = nxt.last_review_head_sha = sha
-    nxt.last_review_blocking_fps, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve, nxt.pending_human_decision = fps, False, None, None
+    rb.sync_review_snapshot(nxt, head_sha=sha, fps=fps, details=details, merge_allowed=False)
+    nxt.csr_post_push_resolve = nxt.pending_human_decision = None
     return nxt
 
 
@@ -410,16 +417,25 @@ def apply_resume(
     state: RunState, repo_cfg: RepoConfig, *, decision_note: str | None = None,
     decision_file: str | None = None, extra_rounds: int = 0,
     allow_ratchet_fp: str | None = None, reverify: bool = False,
+    accept_review: bool = False,
 ) -> RunState:
     """Resume a WAITING_HUMAN or ESCALATED run according to Spec §6.6."""
     if state.state not in PAUSED_STATES:
         raise ValueError(f"Cannot resume run in non-paused state {state.state.value}")
     if extra_rounds < 0:
         raise ValueError(f"extra_rounds must be >= 0, got {extra_rounds}")
+    if accept_review:
+        accept_reason, sha, waived_fps = rb.validate_accept_review(state, decision_note=decision_note, decision_file=decision_file, extra_rounds=extra_rounds, reverify=reverify)
+        nxt = _transition(state, State.CI_WAITING, "resume", accept_review=True, accept_review_reason=accept_reason, head_sha=sha, waived_blocking_fps=waived_fps)
+        nxt.escalation = nxt.last_error_summary = nxt.csr_post_push_resolve = nxt.pending_human_decision = None
+        nxt.resume_target_state = nxt.queued_at = nxt.queue_block_reason = None
+        nxt.last_review_merge_allowed = True
+        return nxt
     if state.escalation is None and not reverify:
         raise ValueError("Paused run is missing escalation.paused_from_state")
 
     esc = state.escalation
+    osc_resume = not reverify and rb.is_review_oscillation_pause(state)
     if reverify:
         if state.active_agent or state.pending_dispatch:
             raise ValueError("Cannot --reverify with an unfinished dispatch")
@@ -428,6 +444,8 @@ def apply_resume(
         if missing_ws or src_state in {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED, State.WORKSPACE_READY}:
             raise ValueError("Cannot resume with --reverify before workspace initialization completes (worktree_path and branch required)")
         target = State.REVERIFYING if state.pr_number is not None else State.VERIFYING
+    elif osc_resume:
+        target = State.RESOLVING
     else:
         target = esc.paused_from_state if esc else State.REVERIFYING
         if target == State.QUEUED and state.resume_target_state is not None:
@@ -435,7 +453,13 @@ def apply_resume(
     if not state.dispatch_matches(target):
         raise ValueError("Resume conflicts with unfinished dispatch")
     granted_key, granted_rounds = None, 0
-    if state.state == State.ESCALATED and esc is not None:
+    if osc_resume:
+        if extra_rounds > 0:
+            granted_key, granted_rounds = "review_rounds", extra_rounds
+        eff_limit = rb.effective_budget_limit(state, repo_cfg, "review_rounds", "max_review_rounds") + granted_rounds
+        if state.budgets.review_rounds >= eff_limit:
+            raise ValueError(f"review_rounds budget exhausted ({state.budgets.review_rounds}/{eff_limit}); pass --extra-rounds or --accept-review")
+    elif state.state == State.ESCALATED and esc is not None:
         if esc.code == "BUDGET_EXHAUSTED":
             granted_key, granted_rounds = rb.infer_budget_key(state, esc, target=target), (extra_rounds if extra_rounds > 0 else 1)
         elif extra_rounds > 0:
@@ -457,6 +481,8 @@ def apply_resume(
         parts.append(f"decision_file: {decision_file.strip()}")
     if parts:
         nxt.pending_human_decision = "\n".join(parts)
+    if osc_resume:
+        nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
     if target == State.REVERIFYING:
         if reverify and esc is not None and (esc.paused_from_state == State.MERGING or esc.code == "MERGE_CONFLICT"):
             nxt.reverify_origin = ReverifyOrigin.MERGING_REBASE
@@ -469,5 +495,5 @@ def apply_resume(
     if granted_key is not None and granted_rounds > 0:
         setattr(nxt.extra_budgets, granted_key, getattr(nxt.extra_budgets, granted_key) + granted_rounds)
     if state.state == State.ESCALATED and target == State.REVIEWING:
-        nxt.last_review_head_sha, nxt.last_review_blocking_fps = None, []
+        nxt.last_review_head_sha, nxt.last_review_blocking_fps, nxt.last_review_blocking_details = None, [], []
     return nxt

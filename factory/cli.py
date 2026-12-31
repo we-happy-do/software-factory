@@ -377,12 +377,18 @@ def _cmd_status(args: argparse.Namespace) -> dict[str, Any]:
 def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
     _resolve_caller_agent_id(args)
     cfg_path, store = _resolve_config_path(args.config), RunStore(Path(args.run).expanduser().resolve())
-    decision_file_str: str | None = None
+    decision_file_str, decision_note = None, args.note
     if args.decision_file:
         dec = Path(args.decision_file).expanduser().resolve()
         if not dec.is_file():
             raise _CliError("DECISION_FILE_NOT_FOUND", f"Decision file not found: {dec}")
         decision_file_str = str(dec)
+        if args.accept_review:
+            dec_text = dec.read_text(encoding="utf-8").strip()
+            if not dec_text and not (decision_note and decision_note.strip()):
+                raise _CliError("EMPTY_DECISION_FILE", f"Decision file is empty: {dec}")
+            if dec_text and not (decision_note and decision_note.strip()):
+                decision_note = dec_text
     with store.acquire_lock():
         intake, paused_state = store.load_intake(), store.load_state()
         repo_cfg = _load_run_repo_config(intake, cfg_path)
@@ -397,7 +403,7 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
             if hit is None:
                 raise _CliError("NO_RATCHET_VIOLATION", "No ratchet modification detected in worktree")
             allow_ratchet_fp = hit.fingerprint
-        resumed = machine.apply_resume(paused_state, repo_cfg, decision_note=args.note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify)
+        resumed = machine.apply_resume(paused_state, repo_cfg, decision_note=decision_note, decision_file=decision_file_str, extra_rounds=args.extra_rounds, allow_ratchet_fp=allow_ratchet_fp, reverify=args.reverify, accept_review=args.accept_review)
         resumed.caller_agent_id = _resolve_caller_agent_id(args, default=resumed.caller_agent_id)
         if resumed.caller_agent_id != paused_state.caller_agent_id:
             resumed.protected_agent_ids = sorted({
