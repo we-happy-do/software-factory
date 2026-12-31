@@ -40,7 +40,7 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段
 | 预算计数器 | 默认上限 | 扣减与重置规则 |
 | :--- | :---: | :--- |
 | `dev_fix_rounds` | `2` | 仅在 `VERIFYING` 失败回退 `IMPLEMENTING` 时扣减 |
-| `review_rounds` | `3` | **仅在 `REVIEWING` 判定 `merge_allowed == False` 时扣减**；`CI_FIXING` 或自动 rebase 后的复审通过直接放行，不会误熔断 |
+| `review_rounds` | `2` | **仅在 `REVIEWING` 判定 `merge_allowed == False` 时扣减**；`CI_FIXING` 或自动 rebase 后的复审通过直接放行，不会误熔断 |
 | `local_fix_rounds` | `2` | `REVERIFYING(origin=RESOLVING)` 本地失败转 `LOCAL_FIXING` 时扣减；每次进入新一轮 `RESOLVING` 自动归零 |
 | `ci_fix_rounds` | `2` | `CI_WAITING` 失败或 `REVERIFYING(origin=CI_FIXING)` 失败转 `CI_FIXING` 时扣减 |
 | `rebase_rounds` | `2` | `MERGING` 遇无冲突 `BEHIND` 自动 `rebase` 进入 `REVERIFYING(MERGING_REBASE)` 时扣减 |
@@ -95,7 +95,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 `notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
 
-用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、五项额度、必要告警和只读要求。五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前三轮均进入整改，第四轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第五轮审查，审查返工为 3 / 4。第五轮通过时仍为 3 / 4。
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、五项额度、必要告警和只读要求。五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前两轮均进入整改，第三轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第四轮审查，审查返工为 2 / 3。第四轮通过时仍为 2 / 3。
 
 变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
 
@@ -116,7 +116,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 0 / 3 |
+| 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
@@ -153,7 +153,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 1 / 3 |
+| 审查返工 | 1 / 2 |
 | 本地修复 | 1 / 2 |
 | CI 修复 | 1 / 2 |
 | 变基 | 0 / 2 |

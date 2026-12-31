@@ -139,36 +139,36 @@ class ProgressTests(unittest.TestCase):
 
     def test_review_budget_stop_preserves_blocked_round_after_resume(self):
         state = self.start_review()
-        for _ in range(3):
+        for _ in range(2):
             state = self.review(state, passed=False)
             state = machine.on_resolve_done(state, CSRResolveOutcome("dismissed_only"), "old-tree", self.cfg)
         paused = self.review(state, passed=False)
         stopped = build_progress(paused, self.cfg)
-        self.assertIn("第四轮审查", stopped.summary)
+        self.assertIn("第三轮审查", stopped.summary)
         self.assertIn("BUDGET_EXHAUSTED", stopped.summary)
-        self.assertNotIn("第五轮审查", str(stopped.rows))
-        self.assertEqual(stopped.quotas[1], ("审查返工", 3, 3))
+        self.assertNotIn("第四轮审查", str(stopped.rows))
+        self.assertEqual(stopped.quotas[1], ("审查返工", 2, 2))
 
         resumed = machine.apply_resume(paused, self.cfg, extra_rounds=1)
         active = build_progress(resumed, self.cfg)
-        self.assertIn("第五轮审查", active.summary)
-        self.assertIn("🔄", dict(active.rows)["第五轮审查"])
-        self.assertEqual(active.quotas[1], ("审查返工", 3, 4))
+        self.assertIn("第四轮审查", active.summary)
+        self.assertIn("🔄", dict(active.rows)["第四轮审查"])
+        self.assertEqual(active.quotas[1], ("审查返工", 2, 3))
 
         conflict = machine.escalate(resumed, "MERGE_CONFLICT", "preflight conflict", [])
         retry = machine.apply_resume(conflict, self.cfg)
         final = self.review(retry, score=96)
         passed = build_progress(final, self.cfg)
         msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), final, Path("/tmp"))
-        for part in ("第五轮审查 | ✅ 通过，评分 96", "审查返工 | 3 / 4", "人工追加 +1"):
+        for part in ("第四轮审查 | ✅ 通过，评分 96", "审查返工 | 2 / 3", "人工追加 +1"):
             self.assertIn(part, msg)
-        self.assertIn("第五轮审查", passed.summary)
-        self.assertIn("✅ 通过，评分 96", dict(passed.rows)["第五轮审查"])
-        self.assertNotIn("第六轮审查", str(passed.rows))
-        self.assertEqual(passed.quotas[1], ("审查返工", 3, 4))
+        self.assertIn("第四轮审查", passed.summary)
+        self.assertIn("✅ 通过，评分 96", dict(passed.rows)["第四轮审查"])
+        self.assertNotIn("第五轮审查", str(passed.rows))
+        self.assertEqual(passed.quotas[1], ("审查返工", 2, 3))
         for view in (stopped, active, passed):
-            self.assertEqual([name for name, _ in view.rows].count("第四轮审查"), 1)
-            self.assertIn("BUDGET_EXHAUSTED", dict(view.rows)["第四轮审查"])
+            self.assertEqual([name for name, _ in view.rows].count("第三轮审查"), 1)
+            self.assertIn("BUDGET_EXHAUSTED", dict(view.rows)["第三轮审查"])
 
     def test_repeated_blockers_end_a_review_without_consuming_rework(self):
         outcome = CSRReviewOutcome("old", False, open_blocking_fps=["same"])
@@ -178,7 +178,7 @@ class ProgressTests(unittest.TestCase):
         resumed = build_progress(machine.apply_resume(paused, self.cfg), self.cfg)
         self.assertIn("第三轮审查", resumed.summary)
         self.assertIn("NO_PROGRESS", dict(resumed.rows)["第二轮审查"])
-        self.assertEqual(resumed.quotas[1], ("审查返工", 1, 3))
+        self.assertEqual(resumed.quotas[1], ("审查返工", 1, 2))
 
     def test_review_cycles(self):
         state = self.review(self.start_review(), passed=False)
@@ -192,7 +192,7 @@ class ProgressTests(unittest.TestCase):
         state = self.review(state, score=96)
         view = build_progress(state, self.cfg)
         self.assertIn("第二轮审查", dict(view.rows))
-        self.assertEqual(view.quotas[1], ("审查返工", 1, 3))
+        self.assertEqual(view.quotas[1], ("审查返工", 1, 2))
         for text in ("96", "2 个阻塞", "驳回"):
             self.assertIn(text, str(view.rows))
         for text in ("96/5", "已修改", "第三轮审查"):

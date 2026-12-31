@@ -162,7 +162,7 @@ class TestReporting(unittest.TestCase):
                             self.assertEqual(line.count("|"), 3)
                     for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
                         self.assertNotIn(part, msg.lower())
-                    for part in ("审查返工 | 0 / 6", "人工追加 +2", "冲突补偿 +1", "待结算", "主体", "定位"):
+                    for part in ("审查返工 | 0 / 5", "人工追加 +2", "冲突补偿 +1", "待结算", "主体", "定位"):
                         self.assertIn(part, msg)
                     if stage in (State.ESCALATED, State.WAITING_HUMAN):
                         self.assertIn("所需决定", msg)
@@ -269,7 +269,7 @@ class TestReporting(unittest.TestCase):
                         self.assertIn(field, first)
                 for header in ("环节 | 当前进展", "轮次额度 | 已用 / 有效上限"):
                     self.assertEqual(msg.count(f"| {header} |\n| --- | --- |"), 1)
-                for line in ("开发返工 | 0 / 2", "审查返工 | 1 / 3", "本地修复 | 0 / 2",
+                for line in ("开发返工 | 0 / 2", "审查返工 | 1 / 2", "本地修复 | 0 / 2",
                              "CI 修复 | 0 / 2", "变基 | 0 / 2"):
                     self.assertIn(f"| {line} |", msg.splitlines())
                 if report:
@@ -701,7 +701,7 @@ class TestReporting(unittest.TestCase):
         escalation_default = render_escalation_report(intake, state, Path("/tmp/run-rb"))
         self.assertIn("## 检视额度明细", delivery_default)
         self.assertIn("## 检视额度明细", escalation_default)
-        self.assertIn("`base_limit`: 3", delivery_default)
+        self.assertIn("`base_limit`: 2", delivery_default)
 
         # finalize_run_reports_and_notify passes custom repo_cfg into written reports
         with tempfile.TemporaryDirectory() as tmp:

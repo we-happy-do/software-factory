@@ -46,7 +46,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 | :--- | :--- | :--- |
 | `implementing` | `test-driven-development` | 顶层会话按冻结设计自主决定是否先用 `writing-plans` 拆步，遵循 TDD 与刚刚好原则完成代码、单测、按需同步 `docs/wiki/` 并跑 `check`；失败在 `dev_fix_rounds` 内自动返工；禁 `git commit`/`git push`/`finishing-a-development-branch` |
 | `verifying_visual` | `verification-before-completion` | 初复验共用只读巡检，按仓库计划检查实际 PNG 的区域、状态与可读性，返回逐图事实与逐项覆盖，见[定向协议](./ui-evidence.md) |
-| `reviewing` | `csr-swarm-review` | 顶层会话运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path`；确需人工决策时可返回 `status: "needs_human"` 转入 `WAITING_HUMAN` |
+| `reviewing` | `csr-swarm-review` | 顶层会话调用 `code-swarm-review preflight --intent-file <design.md>` 注入冻结设计稿并运行 CSR 图增强两阶段审查，输出 `csr_run_dir`、`final_json_path`、`publish_json_path`；确需人工决策时可返回 `status: "needs_human"` 转入 `WAITING_HUMAN` |
 | `resolving` | `csr-pr-comment-resolver`, `receiving-code-review`, `test-driven-development` | 受 `csr.auto_resolve`（默认 `true`）控制：为 `true` 时授权无头全自主分诊（`autonomous_triage=true`），跳过 Step 2 人工确认停顿并保留审计分诊报告落盘与 `P0`/需求歧义 `needs_human` 安全阀；为 `false` 时回退半自动人工确认（需确认写 `status: "needs_human"`）；仅在工作区改码并可填 `csr_post_push_resolve` |
 | `local_fixing` / `ci_fixing` | `systematic-debugging`, `verification-before-completion` | 消费本地验证或 CI 失败日志尾部定位根因、补回归测试并本地复现；禁提交推送 |
 
@@ -63,7 +63,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 ## 4. 外循环输入契约、三层配置合并与工作区引导
 
 - **`IntakeSpec v1` 外循环解耦契约**：落盘于 `<target_repo>/.factory/runs/<run-id>/intake.json`（`schema_version: 1`），通过 `source.type`（`conversation` / `github_issue` / `scheduled_audit` / `custom`，首期唯一生产源为 `conversation`）将需求提出方与执行内核彻底解耦；`overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
-- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。模板默认配置中：`default_thinking` 为 `"medium"`、`provider_modes.codex` 为 `"auto-review"`、`stage_timeout_sec` 为 `1800`、`stage_overrides.implementing` 默认覆盖为 `{"timeout_sec": 5400}`（其余阶段覆盖为空对象 `{}`），且 `defaults.csr.max_review_rounds` 为 `3`、`defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。超时优先级遵循**阶段级覆盖优先于全局默认值**：仅修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`（例如仅调高全局值时 `implementing` 仍保持模板 `5400`）；更高层（用户配置或仓级 `.factory/repo.json`）显式声明的阶段级值继续优先覆盖模板；若要在更高层清除某阶段的专属超时并回退至合并后的全局 `stage_timeout_sec`，需显式设置 `stage_overrides.<stage>.timeout_sec: null`。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`provider_modes`（要求不含空白的 mode ID，拒绝如 `"Full Access"` 的展示名）、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`thinking`、不含空白的 mode ID `mode` 与正整数或 `null` 的 `timeout_sec`，拒绝 `0`、负数、`bool`、浮点、非整数及空白串）及 `stage_timeout_sec`（正整数，拒绝 `0`、负数、`bool` 及非整数），任意层出现非法配置均立即以 `ConfigError` 拦截。
+- **三层深度合并与严格配置校验（`factory/repo_registry.py`）**：`config/repos.example.json`（参见 [repos.example.json](../../config/repos.example.json)）→ 用户配置 `~/.config/software-factory/repos.json`（或 `--config`）→ 目标仓可选 `.factory/repo.json`。模板默认配置中：`default_thinking` 为 `"medium"`、`provider_modes.codex` 为 `"auto-review"`、`stage_timeout_sec` 为 `1800`、`stage_overrides.implementing` 默认覆盖为 `{"timeout_sec": 5400}`（其余阶段覆盖为空对象 `{}`），且 `defaults.csr.max_review_rounds` 为 `2`、`defaults.csr.auto_resolve` 默认为 `true`（经三层合并扁平化为 `RepoConfig.csr_auto_resolve` 布尔值）。超时优先级遵循**阶段级覆盖优先于全局默认值**：仅修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`（例如仅调高全局值时 `implementing` 仍保持模板 `5400`）；更高层（用户配置或仓级 `.factory/repo.json`）显式声明的阶段级值继续优先覆盖模板；若要在更高层清除某阶段的专属超时并回退至合并后的全局 `stage_timeout_sec`，需显式设置 `stage_overrides.<stage>.timeout_sec: null`。加载阶段通过 L0 `RunnerConfig.validate()` 严格校验 `default_thinking`、`default_model`、`provider_modes`（要求不含空白的 mode ID，拒绝如 `"Full Access"` 的展示名）、`stage_overrides`（含非空白阶段键、字符串类型的 `provider`/`model`/`thinking`、不含空白的 mode ID `mode` 与正整数或 `null` 的 `timeout_sec`，拒绝 `0`、负数、`bool`、浮点、非整数及空白串）及 `stage_timeout_sec`（正整数，拒绝 `0`、负数、`bool` 及非整数），任意层出现非法配置均立即以 `ConfigError` 拦截。
 - **跨仓队列**　`defaults.queue.max_concurrent_runs` 默认总权重 6，`weight` 默认 1，空载允许单个超重任务启动。默认 `max_concurrent_runs_per_repo=2` 可按仓覆盖，同规范仓 `MERGING` 串行上限 1。`auto_pull_on_merge` 默认开启，仅对干净默认分支主仓执行 `git pull --ff-only`。队列目录优先级为 `FACTORY_QUEUE_DIR` > `defaults.queue.state_dir` > 非默认 `--config` 同级 `.factory-queue` > `~/.config/software-factory/queue`。
   - 注册仓或未注册路径仓可设置 `queue.concurrency_group`（未分组默认为 `null`），同组任务在调度层全程互斥（`CONCURRENCY_GROUP_BUSY`）。历史 `repos.json` 中的旧并发字段（如 `max_concurrent_verifications`、`pre_verify_merge_wait_sec`、`group_policies`）自动宽容忽略。
   - `queue status` 的 `queued[].blocking_reason` 解释待派发的 `QUEUED` 阻塞原因。
@@ -125,7 +125,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 0 / 3 |
+| 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
@@ -162,7 +162,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 1 / 3 |
+| 审查返工 | 1 / 2 |
 | 本地修复 | 1 / 2 |
 | CI 修复 | 1 / 2 |
 | 变基 | 0 / 2 |

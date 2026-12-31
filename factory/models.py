@@ -124,7 +124,7 @@ class IntakeSpec(SerializableModel):
 @dataclass
 class BudgetsConfig(SerializableModel):
     max_dev_fix_rounds: int = 2
-    max_review_rounds: int = 3
+    max_review_rounds: int = 2
     max_conflict_review_compensations: int = 3
     max_local_fix_rounds: int = 2
     max_ci_fix_rounds: int = 2

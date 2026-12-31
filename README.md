@@ -115,7 +115,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 0 / 3 |
+| 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
 | 变基 | 0 / 2 |
@@ -152,7 +152,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-r
 | 轮次额度 | 已用 / 有效上限 |
 | --- | --- |
 | 开发返工 | 0 / 2 |
-| 审查返工 | 1 / 3 |
+| 审查返工 | 1 / 2 |
 | 本地修复 | 1 / 2 |
 | CI 修复 | 1 / 2 |
 | 变基 | 0 / 2 |
