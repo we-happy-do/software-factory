@@ -10,7 +10,7 @@ from typing import Any
 
 from factory import git_ops, repo_registry, watchdog
 from factory.caller_title import sync_caller_title
-from factory.engine_dispatch import _reconcile, _utc_now_iso
+from factory.engine_dispatch import _utc_now_iso, stop_bound_agent
 from factory.engine_helpers import slugify_run_id
 from factory.engine_workspace import verify_binding
 from factory.machine import on_aborted
@@ -59,25 +59,12 @@ def _check_run(store: RunStore, state: RunState, cfg: RepoConfig, runner: AgentR
 def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     if not state.active_agent and not state.pending_dispatch:
         return
-    binding = state.paseo_workspace
-    if not binding or not isinstance(runner, PaseoRunner):
+    if not state.paseo_workspace or not isinstance(runner, PaseoRunner):
         raise ValueError("Missing Paseo ownership")
-    verify_binding(state, cfg, runner)
-    active, inspected = _reconcile(state, runner, stopping=True)
-    aid = active.agent_id
-    if state.protects(aid):
-        state.active_agent = state.pending_dispatch = None
-        return
-    if inspected.status.lower() in {"initializing", "running"}:
-        runner.stop(aid)
-        stopped, inspected = _reconcile(state, runner, stopping=True)
-        if stopped.agent_id != aid:
-            raise ValueError("Agent changed during stop")
-    if inspected.status.lower() not in _SETTLED:
-        raise ValueError("Unconfirmed stop")
+    aid = stop_bound_agent(state, cfg, runner, stop_if={"initializing", "running"}, settled=_SETTLED)
     if state.pending_dispatch:
-        binding.agent_ids.append(aid)
-        binding.dispatch_tokens[aid] = state.pending_dispatch.token
+        state.paseo_workspace.agent_ids.append(aid)
+        state.paseo_workspace.dispatch_tokens[aid] = state.pending_dispatch.token
     state.active_agent = state.pending_dispatch = None
 
 

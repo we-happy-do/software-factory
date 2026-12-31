@@ -99,8 +99,7 @@ def _has_valid_result_json(result_path: str) -> bool:
         return False
 
 
-def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, stopping: bool = False) -> tuple[ActiveAgentRef, AgentStatus]:
-    del stopping
+def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False) -> tuple[ActiveAgentRef, AgentStatus]:
     active, pending, binding = state.active_agent, state.pending_dispatch, state.paseo_workspace
     if not binding or not binding.workspace_id or bool(active) == bool(pending):
         raise _uncertain(state)
@@ -144,6 +143,25 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
         return active, inspected
     except RunnerError:
         raise _uncertain(state) from None
+
+
+def stop_bound_agent(
+    state: RunState, cfg: RepoConfig, runner: PaseoRunner, *,
+    settled: set[str], expected_id: str | None = None, stop_if: set[str] | None = None,
+) -> str:
+    verify_binding(state, cfg, runner)
+    active, inspected = _reconcile(state, runner)
+    aid = active.agent_id
+    if expected_id is not None and aid != expected_id:
+        raise ValueError("Unexpected active agent")
+    if stop_if is None or inspected.status.lower() in stop_if:
+        runner.stop(aid)
+        stopped, inspected = _reconcile(state, runner)
+        if stopped.agent_id != aid:
+            raise ValueError("Agent changed during stop")
+    if inspected.status.lower() not in settled:
+        raise ValueError("Unconfirmed stop")
+    return aid
 
 
 def recover_dispatch(state: RunState, runner: AgentRunner) -> ActiveAgentRef | None:
@@ -311,17 +329,11 @@ class StageDispatcher:
             return
         try:
             if isinstance(self.runner, PaseoRunner):
-                verify_binding(state, self.repo_cfg, self.runner)
-                ref, _ = _reconcile(state, self.runner, stopping=True)
-                if not ref or ref.agent_id != aid:
-                    return
-            self.runner.stop(aid)
-            if isinstance(self.runner, PaseoRunner):
-                stopped, check = _reconcile(state, self.runner, stopping=True)
-                if stopped.agent_id != aid or check.status.lower() not in _SETTLED:
-                    return
+                stop_bound_agent(state, self.repo_cfg, self.runner, expected_id=aid, settled=_SETTLED)
+            else:
+                self.runner.stop(aid)
             state.active_agent = None
-        except RunnerError:
+        except (RunnerError, ValueError):
             pass
 
     def _dispatch_stage_agent(
