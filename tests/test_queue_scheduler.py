@@ -932,6 +932,31 @@ class TestQueueScheduler(unittest.TestCase):
         self.assertFalse(eligible)
         self.assertEqual(reason, "REPO_BUSY")
 
+    def test_dispatch_plan_derives_from_single_queued_views_without_duplicate_helpers(self) -> None:
+        from dataclasses import fields as dc_fields
+
+        from factory import queue_scheduler
+        from factory.queue_models import DispatchPlan
+
+        self.assertEqual([f.name for f in dc_fields(DispatchPlan)], ["status"])
+        self.assertFalse(hasattr(queue_scheduler, "_trace_dependency_blockers"))
+
+        runs = [
+            _snap("Q1", repo="repo-a", queued_at="2026-12-29T00:00:01Z"),
+            _snap("Q2", repo="repo-b", queued_at="2026-12-29T00:00:02Z"),
+            _snap("Q3", repo="repo-c", queued_at="2026-12-29T00:00:03Z"),
+        ]
+        plan = evaluate_queue_and_plan(runs, max_concurrent_runs=2)
+        self.assertEqual(plan.dispatch_run_ids, [q.run_id for q in plan.status.queued if q.eligible])
+        self.assertEqual(
+            plan.blocked_reasons,
+            {q.run_id: q.blocking_reason for q in plan.status.queued if not q.eligible and q.blocking_reason},
+        )
+        encoded = plan.to_dict()
+        self.assertEqual(encoded["dispatch_run_ids"], ["Q1", "Q2"])
+        self.assertEqual(encoded["blocked_reasons"], {"Q3": "CONCURRENCY_LIMIT"})
+        self.assertEqual(DispatchPlan.from_dict(encoded), plan)
+
 
 if __name__ == "__main__":
     unittest.main()

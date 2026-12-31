@@ -118,6 +118,23 @@ class QueueStatusSnapshot(SerializableModel):
 
 @dataclass
 class DispatchPlan(SerializableModel):
-    dispatch_run_ids: list[str]
-    blocked_reasons: dict[str, str]
     status: QueueStatusSnapshot
+
+    @property
+    def dispatch_run_ids(self) -> list[str]:
+        return [item.run_id for item in self.status.queued if item.eligible]
+
+    @property
+    def blocked_reasons(self) -> dict[str, str]:
+        return {
+            item.run_id: item.blocking_reason
+            for item in self.status.queued
+            if not item.eligible and item.blocking_reason is not None
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dispatch_run_ids": self.dispatch_run_ids,
+            "blocked_reasons": self.blocked_reasons,
+            "status": self.status.to_dict(),
+        }

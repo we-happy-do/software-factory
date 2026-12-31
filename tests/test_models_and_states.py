@@ -447,6 +447,20 @@ class TestModelsAndProtocols(unittest.TestCase):
             queued_at="2026-12-29T01:10:00+08:00",
             run_dir="/tmp/traceboard/.factory/runs/r2",
         )
+        eligible_item = QueueItemView(
+            run_id="r3",
+            repo="winwin",
+            state="QUEUED",
+            depends_on=[],
+            weight=1,
+            concurrency_group=None,
+            eligible=True,
+            blocking_reason=None,
+            blocking_runs=[],
+            root_blockers=[],
+            queued_at="2026-12-29T01:11:00+08:00",
+            run_dir="/tmp/winwin/.factory/runs/r3",
+        )
         paused_blocker = PausedOrFailedBlockerView(
             run_id="r0",
             repo="code-swarm-review",
@@ -459,10 +473,10 @@ class TestModelsAndProtocols(unittest.TestCase):
             max_concurrent_runs=3,
             used_weight=1,
             running_count=1,
-            queued_count=1,
+            queued_count=2,
             blocked_count=1,
             running=[{"run_id": "r-active", "repo": "winwin", "state": "IMPLEMENTING", "weight": 1}],
-            queued=[item],
+            queued=[item, eligible_item],
             paused_or_failed_blockers=[paused_blocker],
         )
         queue_models = [
@@ -504,15 +518,14 @@ class TestModelsAndProtocols(unittest.TestCase):
             item,
             paused_blocker,
             status,
-            DispatchPlan(
-                dispatch_run_ids=["r3"],
-                blocked_reasons={"r2": "blocked by r0"},
-                status=status,
-            ),
+            DispatchPlan(status=status),
         ]
         for model in queue_models:
             with self.subTest(cls=type(model).__name__):
                 encoded = json.loads(json.dumps(model.to_dict()))
+                if isinstance(model, DispatchPlan):
+                    self.assertEqual(encoded["dispatch_run_ids"], ["r3"])
+                    self.assertEqual(encoded["blocked_reasons"], {"r2": "blocked by r0"})
                 self.assertEqual(type(model).from_dict(encoded), model)
 
         # RepoConfig carries QueueConfig with defaults and custom overrides
