@@ -40,12 +40,6 @@ STAGE_LABELS = {
     State.MERGED: "最终合入",
     State.ABORTED: "交付",
 }
-WAIT_LABELS = {
-    "WAITING_GROUP_LOCK": "操作组锁",
-    "WAITING_VERIFY_SLOT": "验证槽",
-    "WAITING_MERGE_LOCK": "合入锁",
-    "PRE_VERIFY_MERGE_WAIT": "同仓合入",
-}
 # Stages already traversed are only added by their recorded completion edge.
 _COMPLETED_EDGES = {
     ("freeze_design", State.DESIGNING, State.DESIGN_FROZEN): ("设计", "✅ 已冻结"),
@@ -294,12 +288,7 @@ def _current(st: RunState, timeline: _Timeline, confidence: str) -> tuple[str, s
         detail = "⏳ 排队等待" if stage == state else "⏳ 排队等待恢复"
         return label, detail, f"{label} · {detail}", stage
     label = _stage_label(stage, timeline, st)
-    if st.phase_wait:
-        kind = WAIT_LABELS.get(st.phase_wait.kind, display_text(st.phase_wait.kind, 40))
-        verb = "等待资源" if confidence == "confirmed" else "上次等待资源"
-        detail = f"⏳ {verb}（{kind}）"
-    else:
-        detail = {"confirmed": "🔄 进行中", "last_seen": "🔄 当时进入"}.get(confidence, "🔄 已进入")
+    detail = {"confirmed": "🔄 进行中", "last_seen": "🔄 当时进入"}.get(confidence, "🔄 已进入")
     summary = f"{label} · {detail}"
     if timeline.rows and st.history:
         edge = st.history[-1]

@@ -72,22 +72,6 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(row["pending"], not leased)
             self.assertEqual(row["execution"]["confidence"], "confirmed" if leased else "last_seen")
 
-    def test_live_wait_with_lease(self):
-        from factory.concurrency_models import PhaseWaitState
-        from factory.execution_probe import ExecutionProbe
-
-        wait = PhaseWaitState("WAITING_GROUP_LOCK")
-        path = self.create("one", "q", State.QUEUED, phase_wait=wait)
-        self.queue.save_registry([QueueRegistryEntry("q", "one", str(path),
-                                                     dispatched_pid=os.getpid(), dispatched_at="recent")])
-        store = RunStore(path)
-        with store.acquire_lock():
-            ExecutionProbe(store).record(store.load_state(), wait.kind)
-            row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
-            self.assertEqual(row["execution"]["actor"], "resource")
-        row = next(r for r in self.overview()["runs"] if r["run_id"] == "q")
-        self.assertIn("租约", row["execution"]["action"])
-
     def test_parent_components(self):
         data = json.loads(self.cfg.read_text())
         data["repos"]["one"]["root"] = str(self.base / "two/../one")

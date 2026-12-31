@@ -39,7 +39,7 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
         _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
-    nxt.state, nxt.phase_wait = dst, None
+    nxt.state = dst
     code = str(extra.get("code", ""))
     uncertain = state.pending_dispatch or code.startswith("PASEO_") or code in {"WORKER_CRASHED", "WORKER_DEAD", "RUNTIME_ERROR", "RUNNER_UNAVAILABLE"}
     if event != "resume" and not (dst == State.ESCALATED and uncertain):
@@ -91,7 +91,6 @@ def _finish_fix(state: RunState, *, expected: State, origin: ReverifyOrigin, tre
     nxt = _transition(state, State.REVERIFYING, event, keep_pending_compensation=(origin == ReverifyOrigin.MERGING_REBASE))
     nxt.reverify_origin, nxt.last_stage_tree_fp = origin, tree_fp
     nxt.last_error_summary = nxt.pending_human_decision = None
-    nxt.concurrency_metrics.awaiting_baseline_rereview = False
     return nxt
 
 
@@ -220,7 +219,7 @@ def on_verifying_step_done(
         return nxt
 
     nxt = copy.deepcopy(state)
-    nxt.active_agent = nxt.phase_wait = None
+    nxt.active_agent = None
     if substep in {VerifySubstep.AUDIT_AND_WIKI, VerifySubstep.CAPTURE_AND_CHECK_UI}:
         nxt.pending_human_decision = None
     if commit_message is not None:
@@ -309,7 +308,6 @@ def on_resolve_done(state: RunState, outcome: models.CSRResolveOutcome, tree_fp:
         nxt = _transition(state, State.REVERIFYING, "resolve_applied")
         nxt.reverify_origin, nxt.last_stage_tree_fp = ReverifyOrigin.RESOLVING, tree_fp
         nxt.csr_post_push_resolve, nxt.pending_human_decision, nxt.last_error_summary = outcome.csr_post_push_resolve, None, None
-        nxt.concurrency_metrics.awaiting_baseline_rereview = False
         return nxt
     raise ValueError(f"Unsupported CSRResolveOutcome.status: {outcome.status!r}")
 
@@ -335,7 +333,7 @@ def on_reverify_done(
     if passed:
         assert_transition(state.state, State.REVIEWING)
         nxt = copy.deepcopy(state)
-        nxt.state, nxt.active_agent, nxt.phase_wait = State.REVIEWING, None, None
+        nxt.state, nxt.active_agent = State.REVIEWING, None
         if nxt.ui_checkpoint:
             nxt.ui_checkpoint["closed"] = True
         _, comp_extra = rb.settle_conflict_review_compensation(nxt, repo_cfg=repo_cfg, new_head_sha=head_sha)

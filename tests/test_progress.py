@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from factory import machine, progress
-from factory.concurrency_models import PhaseWaitState
 from factory.models import (
     ActiveAgentRef,
     BudgetsConfig,
@@ -32,14 +31,11 @@ class ProgressTests(unittest.TestCase):
     def test_missing_and_stale_verification_evidence(self):
         from factory.execution import Observation, describe_execution
         st = RunState("run", "test", state=State.REVERIFYING)
-        for wait, obs, expected in (
-            (False, Observation(), "🔄 已进入"),
-            (False, Observation("alive", "verify", fresh=True, consistent=True), "🔄 进行中"),
-            (True, Observation(), "⏳ 上次等待资源（验证槽）"),
-            (True, Observation("alive", "WAITING_VERIFY_SLOT", fresh=True, consistent=True), "⏳ 等待资源（验证槽）"),
+        for obs, expected in (
+            (Observation(), "🔄 已进入"),
+            (Observation("alive", "verify", fresh=True, consistent=True), "🔄 进行中"),
         ):
-            with self.subTest(wait=wait, obs=obs):
-                st.phase_wait = PhaseWaitState("WAITING_VERIFY_SLOT") if wait else None
+            with self.subTest(obs=obs):
                 status = build_run_status_payload(st, self.cfg, obs=obs)
                 msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"),
                                                      execution=describe_execution(st, obs))
@@ -375,8 +371,6 @@ class ProgressTests(unittest.TestCase):
                 self.assertIn(stage, dict(view.rows))
                 self.assertIn("复验失败", str(view.rows))
 
-        state.phase_wait = PhaseWaitState(kind="WAITING_VERIFY_SLOT")
-        self.assertIn("验证槽", str(build_progress(state, self.cfg).rows))
         paused = machine.escalate(state, "FAIL", "stop", [])
         self.assertNotIn("🔄", str(build_progress(paused, self.cfg).rows))
         state = self.review(self.start_review())

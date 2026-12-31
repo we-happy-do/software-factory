@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
-from factory.engine_concurrency import hold_operation
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
@@ -259,18 +258,17 @@ def check_ui(ctx: StageContext, state: RunState) -> dict[str, Any] | RunState:
             log_name = f"ui-{cp['cycle']}.log"
             out_dir = ctx.repo_cfg.ui_evidence.output_dir if ctx.repo_cfg.ui_evidence else None
             sync_err: str | None = None
-            with hold_operation(ctx, wt, state, "ui_evidence") as fds:
-                _clear_ui_dir_pngs(ui_dir, ctx.store.run_dir)
-                before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
-                ok, err, log_p = run_cmd(
-                    ctx, wt, "ui_evidence", log_name, state=state, guard_fds=fds,
-                    env_overrides={"FACTORY_UI_OUTPUT_DIR": str(ui_dir.resolve())},
-                )
-                if ok:
-                    try:
-                        _sync_output_dir_pngs(wt, out_dir, ui_dir, before)
-                    except OSError as exc:
-                        sync_err = f"UI 截图同步失败: {exc}"
+            _clear_ui_dir_pngs(ui_dir, ctx.store.run_dir)
+            before = _snapshot_output_dir_pngs(wt, out_dir, ui_dir)
+            ok, err, log_p = run_cmd(
+                ctx, wt, "ui_evidence", log_name, state=state,
+                env_overrides={"FACTORY_UI_OUTPUT_DIR": str(ui_dir.resolve())},
+            )
+            if ok:
+                try:
+                    _sync_output_dir_pngs(wt, out_dir, ui_dir, before)
+                except OSError as exc:
+                    sync_err = f"UI 截图同步失败: {exc}"
             dirty = _check_clean_worktree(wt, cp["head_sha"])
             ev = [log_p] if log_p else []
             if not ok:

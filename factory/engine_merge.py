@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from factory import git_ops, machine
 from factory import review_budget as rb
 from factory.engine_cleanup import finish_cleanup
-from factory.engine_concurrency import (
-    hold_merge_lock,
-    record_auto_rebase,
-    record_conflict_escalation,
-)
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
@@ -23,7 +19,7 @@ from factory.engine_helpers import (
 from factory.engine_helpers import run_gates_and_redlines as _run_gates_and_redlines
 from factory.execution_probe import operation
 from factory.models import RunState
-from factory.repo_identity import fetch_and_check_base_included
+from factory.repo_identity import fetch_and_check_base_included, resolve_repo_identity
 from factory.scm.base import SCMError
 from factory.states import State
 
@@ -45,7 +41,6 @@ def _validate_pr_merge_snapshot(
     if check_conflict:
         mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
         if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-            record_conflict_escalation(state, key=f"merging_pr:{pr.number}:{local_head}")
             return machine.escalate(
                 state,
                 "MERGE_CONFLICT",
@@ -149,31 +144,22 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
                         msg = f"Rebase onto {base!r} left no net changes relative to base branch"
                         log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", msg)
                         return machine.escalate(state, "PRE_VERIFY_REBASE_NO_CHANGES", msg, [str(log_p)])
-                    record_auto_rebase(state, old_sha=local_head, new_sha=target_sha, kind="merging_rebase")
-                    nxt = machine.on_merge_behind_rebased(
+                    return machine.on_merge_behind_rebased(
                         state, repo_cfg=ctx.repo_cfg, head_sha=target_sha,
                         tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
                     )
-                    if nxt.state == State.REVERIFYING:
-                        nxt.concurrency_metrics.awaiting_baseline_rereview = True
-                    return nxt
                 files_desc = ", ".join(conflicted)
                 detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
-            record_conflict_escalation(state, key=f"merging_rebase:{local_head}:{base_sha}")
             log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
             return machine.on_merge_behind_rebased(
                 state, repo_cfg=ctx.repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),
                 conflict=True, failure_summary=detail, evidence_paths=[str(log_p)],
             )
         head_after = git_ops.current_head_sha(wt)
-        record_auto_rebase(state, old_sha=local_head, new_sha=head_after, kind="merging_rebase")
-        nxt = machine.on_merge_behind_rebased(
+        return machine.on_merge_behind_rebased(
             state, repo_cfg=ctx.repo_cfg, head_sha=head_after,
             tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
         )
-        if nxt.state == State.REVERIFYING:
-            nxt.concurrency_metrics.awaiting_baseline_rereview = True
-        return nxt
 
     if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=True)) is not None:
         return err_st
@@ -206,11 +192,22 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
     wt, base = wt_path(state), base_branch_for(state, ctx.repo_cfg)
     if state.pr_number is None:
         return machine.escalate(state, "MERGE_GATE_MISSING_PR", "MERGING missing pr_number", [])
-    try:
-        with hold_merge_lock(ctx, wt, base, state), operation(ctx.probe, state, "merge"):
-            result = _execute_merging_under_lock(ctx, wt, base, state)
-    except ValueError as exc:
-        return machine.escalate(state, "MERGE_LOCK_IDENTITY_UNRESOLVED", str(exc), [])
+    repo_id, err = resolve_repo_identity(wt)
+    if repo_id is None:
+        return machine.escalate(
+            state, "MERGE_LOCK_IDENTITY_UNRESOLVED",
+            err or f"Unable to resolve canonical repo identity for {wt}", [],
+        )
+    lock_cm = (
+        ctx.phase_locks.acquire_merge_lock(
+            repo_id, run_id=state.run_id, repo_name=state.repo_name, base_branch=base,
+            clock_fn=ctx.clock_fn, sleep_fn=ctx.sleep_fn,
+        )
+        if ctx.phase_locks is not None
+        else nullcontext()
+    )
+    with lock_cm, operation(ctx.probe, state, "merge"):
+        result = _execute_merging_under_lock(ctx, wt, base, state)
     if result.state != State.MERGED:
         return result
     return finish_cleanup(ctx.store, ctx.repo_cfg, result, ctx.runner)

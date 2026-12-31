@@ -8,32 +8,15 @@ from typing import Any
 
 from factory.models import QueueConfig
 
-_GLOBAL_ONLY_NEW_QUEUE_KEYS: tuple[str, ...] = (
-    "max_concurrent_verifications",
-    "pre_verify_merge_wait_sec",
-    "group_policies",
-)
 _POSITIVE_INT_QUEUE_KEYS: tuple[str, ...] = (
     "max_concurrent_runs",
     "max_concurrent_runs_per_repo",
-    "max_concurrent_verifications",
     "weight",
 )
 
 
 class ConfigError(ValueError):
     """Raised when repository configuration is missing, malformed, or violates security rules."""
-
-
-def _reject_misplaced_global_queue_keys(raw_queue: Any, label: str, source: str) -> None:
-    if not isinstance(raw_queue, Mapping):
-        return
-    for key in _GLOBAL_ONLY_NEW_QUEUE_KEYS:
-        if key in raw_queue:
-            raise ConfigError(
-                f"Invalid queue.{key} in {source} for {label!r}: "
-                f"{key!r} is global-only and must be configured under defaults.queue"
-            )
 
 
 def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]:
@@ -46,12 +29,6 @@ def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]
                 raise ConfigError(
                     f"Invalid queue.{int_field} for {label!r}: expected int >= 1, got {val!r}"
                 )
-    if "pre_verify_merge_wait_sec" in raw_queue:
-        val = raw_queue["pre_verify_merge_wait_sec"]
-        if isinstance(val, bool) or not isinstance(val, int):
-            raise ConfigError(
-                f"Invalid queue.pre_verify_merge_wait_sec for {label!r}: expected int >= 0, got {val!r}"
-            )
     if "concurrency_group" in raw_queue and raw_queue["concurrency_group"] is not None:
         val = raw_queue["concurrency_group"]
         if not isinstance(val, str):
@@ -69,19 +46,6 @@ def _validate_raw_queue_mapping(raw_queue: Any, label: str) -> Mapping[str, Any]
             raise ConfigError(
                 f"Invalid queue.state_dir for {label!r}: expected string or null, got {type(val).__name__}"
             )
-    if "group_policies" in raw_queue:
-        policies = raw_queue["group_policies"]
-        if not isinstance(policies, Mapping):
-            raise ConfigError(f"Invalid queue.group_policies for {label!r}: expected a JSON object")
-        for group, scope in policies.items():
-            if not isinstance(group, str) or not group or group != group.strip():
-                raise ConfigError(
-                    f"Invalid queue.group_policies for {label!r}: expected a non-empty group name without surrounding whitespace"
-                )
-            if not isinstance(scope, str) or scope not in ("run", "operation"):
-                raise ConfigError(
-                    f"Invalid queue.group_policies for {label!r}: expected 'run' or 'operation' for group {group!r}"
-                )
     return raw_queue
 
 
@@ -92,15 +56,6 @@ def _validate_queue_config(qcfg: QueueConfig, label: str) -> None:
             raise ConfigError(
                 f"Invalid queue.{int_field} for {label!r}: expected int >= 1, got {val!r}"
             )
-    if (
-        isinstance(qcfg.pre_verify_merge_wait_sec, bool)
-        or not isinstance(qcfg.pre_verify_merge_wait_sec, int)
-        or qcfg.pre_verify_merge_wait_sec < 0
-    ):
-        raise ConfigError(
-            f"Invalid queue.pre_verify_merge_wait_sec for {label!r}: "
-            f"expected int >= 0, got {qcfg.pre_verify_merge_wait_sec!r}"
-        )
     if qcfg.concurrency_group is not None:
         if not isinstance(qcfg.concurrency_group, str) or not qcfg.concurrency_group.strip():
             raise ConfigError(

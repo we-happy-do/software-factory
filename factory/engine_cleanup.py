@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, repo_registry, watchdog
-from factory.engine_concurrency import finalize_interrupted_phase_wait
 from factory.engine_dispatch import _reconcile, _utc_now_iso
 from factory.engine_helpers import slugify_run_id
 from factory.engine_workspace import verify_cleanup_binding
@@ -210,9 +209,6 @@ def abort_locked(
             _stop_unbound(state, runner)
     except Exception as exc:
         failure = exc
-    finalize_interrupted_phase_wait(
-        state, now_iso=_utc_now_iso(), max_pre_verify_wait_sec=cfg.queue.pre_verify_merge_wait_sec,
-    )
     aborted = on_aborted(state, reason=reason)
     if failure:
         aborted.active_agent = state.active_agent

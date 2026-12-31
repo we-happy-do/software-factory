@@ -1,6 +1,5 @@
 import json
 import multiprocessing
-import os
 import subprocess
 import sys
 import tempfile
@@ -11,28 +10,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from factory.cmd_runner import run_logged_command
-from factory.engine_concurrency import hold_verify_slot
 from factory.engine_helpers import run_cmd
 from factory.engine_stages import handle_ci_waiting
 from factory.models import ActiveAgentRef, AgentStatus, CIStatus, RepoConfig, RunState
-from factory.phase_locks import PhaseLockManager
 from factory.queue_relay_helpers import load_run_status
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
 
 
-def worker(root, channel, guarded):
+def worker(root, channel):
     from factory.execution_probe import ExecutionProbe
 
     store = RunStore(root)
     st = store.load_state()
     with store.acquire_lock():
         probe = ExecutionProbe(store)
-
-        def wait(_):
-            channel.send("waiting")
-            channel.recv()
-
         cmd = [sys.executable, "-c", """
 import os, time
 from pathlib import Path
@@ -44,13 +36,9 @@ while not Path("gate").exists():
     time.sleep(.01)
 """]
         cfg = RepoConfig(name="test", root=str(root), commands={"verify": cmd})
-        cfg.queue.max_concurrent_verifications = 1
-        ctx = SimpleNamespace(store=store, repo_cfg=cfg, probe=probe, sleep_fn=wait,
-                              phase_locks=PhaseLockManager(root / "locks"),
+        ctx = SimpleNamespace(store=store, repo_cfg=cfg, probe=probe,
                               save_state=store.save_state, clock_fn=time.monotonic)
-        with hold_verify_slot(ctx, root, st), open(os.devnull) as fd:
-            ok, _, _ = run_cmd(ctx, root, "verify", "test.log", state=st,
-                               guard_fds=(fd.fileno(),) if guarded else ())
+        ok, _, _ = run_cmd(ctx, root, "verify", "test.log", state=st)
         channel.send(ok)
         channel.recv()
 
@@ -77,8 +65,7 @@ class ExecutionProbeTests(unittest.TestCase):
         self.assertTrue(result.timed_out)
         self.assertFalse((self.root / "late").exists())
 
-    def test_setup_after_group_wait(self):
-        from contextlib import contextmanager
+    def test_setup_records_probe_action(self):
         from unittest.mock import patch
 
         from factory.engine_stages import handle_workspace_ready
@@ -91,20 +78,12 @@ class ExecutionProbeTests(unittest.TestCase):
         cfg = RepoConfig(name="test", root=str(repo), workspace_setup=[["true"]])
         ctx = SimpleNamespace(store=store, intake=store.load_intake(), repo_cfg=cfg, probe=ExecutionProbe(store),
                               save_state=store.save_state, sync_skills_script=None)
-
-        @contextmanager
-        def after_wait(*_):
-            ctx.probe.clear()
-            yield ()
-
         seen = []
 
         def install(*args, **kwargs):
             seen.append(read_observation(store, st).action)
 
-        with store.acquire_lock(), patch("factory.engine_stages.hold_operation", after_wait), patch(
-            "factory.git_ops._run_setup_command", install
-        ):
+        with store.acquire_lock(), patch("factory.git_ops._run_setup_command", install):
             handle_workspace_ready(ctx, st)
         self.assertEqual(seen, ["setup"])
 
@@ -113,66 +92,52 @@ class ExecutionProbeTests(unittest.TestCase):
         self.assertIn("execution", status)
         self.assertEqual(status["management_mode"], "conversation")
 
-    def test_guarded_verify_is_live_only_with_child(self):
+    def test_verify_is_live_only_with_child(self):
         gate = self.root / "gate"
-        for guarded in (True, False):
-            gate.unlink(missing_ok=True)
-            parent, child = multiprocessing.Pipe()
-            proc = multiprocessing.get_context("spawn").Process(target=worker, args=(self.root, child, guarded))
-            locks = PhaseLockManager(self.root / "locks")
-            try:
-                with locks.acquire_verify_slot(1, run_id="other", repo_name="repo", repo_identity="repo"):
-                    proc.start()
-                    child.close()
-                    self.assertTrue(parent.poll(5))
-                    self.assertEqual(parent.recv(), "waiting")
-                    self.assertEqual(self.status()["actor"], "resource")
-                parent.send(True)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    if (self.root / "pid").is_file() and (self.root / "pid").read_text() and self.status()["actor"] == "factory":
-                        break
-                    time.sleep(.01)
-                live = self.status()
-                self.assertEqual(live["actor"], "factory")
-                self.assertIn("全量验证", live["action"])
-                path = self.root / "execution.json"
-                data = json.loads(path.read_text())
-                self.assertEqual(data["child"]["pid"], int((self.root / "pid").read_text()))
-                data["child"]["starttime"] += 1
-                self.store.write_json_atomic(path, data)
-                self.assertNotEqual(self.status()["confidence"], "confirmed")
-                data["child"]["starttime"] -= 1
-                self.store.write_json_atomic(path, data)
-                if guarded:
-                    proc.kill()
-                else:
-                    gate.touch()
-                    self.assertTrue(parent.poll(5))
-                    self.assertTrue(parent.recv())
-                    self.assertNotEqual(self.status()["confidence"], "confirmed")
-                    parent.send(True)
-            finally:
-                gate.touch()
-                parent.close()
-                proc.join(2)
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join()
-            with self.store.acquire_lock():
-                self.assertNotEqual(self.status()["confidence"], "confirmed")
-            if guarded:
-                (self.root / "pid").unlink()
+        gate.unlink(missing_ok=True)
+        parent, child = multiprocessing.Pipe()
+        proc = multiprocessing.get_context("spawn").Process(target=worker, args=(self.root, child))
+        try:
+            proc.start()
+            child.close()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if (self.root / "pid").is_file() and (self.root / "pid").read_text() and self.status()["actor"] == "factory":
+                    break
+                time.sleep(.01)
+            live = self.status()
+            self.assertEqual(live["actor"], "factory")
+            self.assertIn("全量验证", live["action"])
+            path = self.root / "execution.json"
+            data = json.loads(path.read_text())
+            self.assertEqual(data["child"]["pid"], int((self.root / "pid").read_text()))
+            data["child"]["starttime"] += 1
+            self.store.write_json_atomic(path, data)
+            self.assertNotEqual(self.status()["confidence"], "confirmed")
+            data["child"]["starttime"] -= 1
+            self.store.write_json_atomic(path, data)
+            gate.touch()
+            self.assertTrue(parent.poll(5))
+            self.assertTrue(parent.recv())
+            self.assertNotEqual(self.status()["confidence"], "confirmed")
+            parent.send(True)
+        finally:
+            gate.touch()
+            parent.close()
+            proc.join(2)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        with self.store.acquire_lock():
+            self.assertNotEqual(self.status()["confidence"], "confirmed")
 
     def test_missing_command_never_reports_running(self):
-        with open(os.devnull) as fd:
-            for fds in ((), (fd.fileno(),)):
-                started = []
-                result = run_logged_command(["/nonexistent/command"], self.root, self.root / "log",
-                                            guard_fds=fds, on_started=started.append)
-                self.assertEqual(result.returncode, 127)
-                self.assertFalse(started)
-                self.assertNotIn("正在执行全量验证", self.status()["action"])
+        started = []
+        result = run_logged_command(["/nonexistent/command"], self.root, self.root / "log",
+                                    on_started=started.append)
+        self.assertEqual(result.returncode, 127)
+        self.assertFalse(started)
+        self.assertNotIn("正在执行全量验证", self.status()["action"])
         ctx = SimpleNamespace(repo_cfg=RepoConfig(name="test", root=str(self.root), commands={}))
         self.assertTrue(run_cmd(ctx, self.root, "verify", "test.log")[0])
         self.assertNotIn("正在执行全量验证", self.status()["action"])
@@ -244,24 +209,6 @@ class ExecutionProbeTests(unittest.TestCase):
             self.assertEqual(status["management_mode"], "project")
             self.assertNotEqual(status["execution"]["confidence"], "confirmed")
             self.assertIsNone(self.store.load_state().management_mode)
-
-    def test_optional_pipe_failure_does_not_cancel_verify(self):
-        from unittest.mock import patch
-
-        pipe = os.pipe
-        calls = 0
-
-        def allocate():
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise OSError("optional pipe unavailable")
-            return pipe()
-
-        with open(os.devnull) as fd, patch("factory.cmd_runner.os.pipe", allocate):
-            result = run_logged_command([sys.executable, "-c", "print(123)"], self.root, self.root / "log",
-                                        guard_fds=(fd.fileno(),), on_started=lambda _: None)
-        self.assertEqual(result.returncode, 0)
 
     def test_github_pending_requires_actual_pr_head(self):
         from unittest.mock import patch
@@ -347,23 +294,6 @@ class ExecutionProbeTests(unittest.TestCase):
                 patch("factory.execution_probe.datetime", Clock), patch.object(engine, "_save_state", slow_save), \
                 self.assertRaises(InterruptedError):
             engine._dispatch_stage_agent(SimpleNamespace(overrides=IntakeOverrides()), st, State.PLANNING, None, 1)
-
-    def test_guard_starts_with_only_enough_fds_for_original_pipes(self):
-        script = """
-import os, resource, sys
-from pathlib import Path
-from factory.cmd_runner import run_logged_command
-root = Path(sys.argv[1])
-with open(os.devnull) as fd:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (11, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
-    for observed in (False, True):
-        cmd = [sys.executable, "-c", "print(42)"]
-        result = run_logged_command(cmd, root, root / "log", guard_fds=(fd.fileno(),),
-                                    on_started=(lambda pid: None) if observed else None)
-        print(result.returncode)
-"""
-        result = subprocess.run([sys.executable, "-c", script, str(self.root)], capture_output=True, text=True, check=True)
-        self.assertEqual(result.stdout.splitlines(), ["0", "0"])
 
     def test_slow_required_checks_do_not_refresh_pr_receipt(self):
         from unittest.mock import patch

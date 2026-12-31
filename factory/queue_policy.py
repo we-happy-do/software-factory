@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from factory.models import group_scope
 from factory.queue_models import QueueRunSnapshot, QueueValidationError
 from factory.states import ACTIVE_STATES, TERMINAL_STATES, State
 
@@ -230,7 +229,6 @@ class CapacityTracker:
         branch_owners: dict[tuple[str, str], list[str]],
         registered_policies: tuple[RepoPolicyEntry, ...] = (),
         exclude_run_ids: frozenset[str] = frozenset(),
-        group_policies: Mapping[str, str] | None = None,
     ) -> None:
         self.max_concurrent_runs = max_concurrent_runs
         self.running_runs = list(running_runs)
@@ -239,7 +237,6 @@ class CapacityTracker:
         self.config_conflicts = dict(config_conflicts)
         self.registered_policies = registered_policies
         self._exclude_run_ids = frozenset(exclude_run_ids)
-        self._group_policies = dict(group_policies or {})
 
         self._initial_repo_active: dict[str, list[str]] = {}
         self._repo_active: dict[str, list[str]] = {}
@@ -258,8 +255,7 @@ class CapacityTracker:
         }
 
     def _run_group(self, snap: QueueRunSnapshot) -> str | None:
-        group = _norm_group(snap.concurrency_group)
-        return group if group_scope(group, self._group_policies) == "run" else None
+        return _norm_group(snap.concurrency_group)
 
     @classmethod
     def from_runs(
@@ -269,7 +265,6 @@ class CapacityTracker:
         max_concurrent_runs: int,
         registered_policies: Sequence[RepoPolicyEntry] = (),
         exclude_run_ids: Sequence[str] | set[str] | frozenset[str] = (),
-        group_policies: Mapping[str, str] | None = None,
     ) -> CapacityTracker:
         if (
             isinstance(max_concurrent_runs, bool)
@@ -294,7 +289,6 @@ class CapacityTracker:
             branch_owners=br_owners,
             registered_policies=tuple(registered_policies),
             exclude_run_ids=frozenset(excl_set),
-            group_policies=group_policies,
         )
 
     def check_admission(

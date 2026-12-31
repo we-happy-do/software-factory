@@ -14,13 +14,6 @@ from factory.csr_bridge import (
     parse_csr_resolve_result,
 )
 from factory.engine_cleanup import abort_locked
-from factory.engine_concurrency import (
-    finalize_interrupted_phase_wait,
-    record_baseline_rereview,
-    record_conflict_escalation,
-    record_queued_wait,
-    resolve_engine_phase_locks,
-)
 from factory.engine_dispatch import StageDispatcher, _utc_now_iso
 from factory.engine_helpers import check_pr_before_review
 from factory.engine_stages import (
@@ -54,6 +47,7 @@ from factory.models import (
 from factory.phase_locks import PhaseLockManager
 from factory.progress_dispatch import ProgressDispatch
 from factory.queue_scheduler import activate_queued_resume
+from factory.queue_store import resolve_queue_dir
 from factory.reporting import finalize_run_reports_and_notify, log_notify_error
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
@@ -84,7 +78,9 @@ class FactoryEngine(StageDispatcher):
         self.clock_fn = clock_fn
         self.probe = ExecutionProbe(store)
         self.queue_dir = queue_dir
-        self.phase_locks = resolve_engine_phase_locks(repo_cfg, queue_dir=queue_dir, phase_locks=phase_locks)
+        self.phase_locks = phase_locks if phase_locks is not None else PhaseLockManager(
+            queue_dir if queue_dir is not None else resolve_queue_dir(repo_cfg.queue)
+        )
 
     def _run_stage_result(
         self, intake: IntakeSpec, state: RunState, stage: State, **kw: Any
@@ -142,8 +138,6 @@ class FactoryEngine(StageDispatcher):
             with operation(self.probe, state, "pre_review"):
                 guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
             if guard_esc is not None:
-                if guard_esc.escalation and guard_esc.escalation.code == "MERGE_CONFLICT":
-                    record_conflict_escalation(guard_esc, key=f"pre_review:{state.pr_number}:{state.head_sha or ''}")
                 return guard_esc
 
         def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path | None, str | None]:
@@ -167,16 +161,10 @@ class FactoryEngine(StageDispatcher):
             )
             return outcome, final_p, None
 
-        rereview_cb = (
-            (lambda: record_baseline_rereview(state, head_sha=state.head_sha or current_head_sha(wt)))
-            if state.concurrency_metrics.awaiting_baseline_rereview
-            else None
-        )
         res = self._dispatch_stage_agent(
             intake, state, State.REVIEWING, None, round_num,
             human_decision=state.pending_human_decision,
             validator=_validate_review, validation_error_code="CSR_VERIFICATION_FAILED",
-            on_launch=rereview_cb,
         )
         if isinstance(res, RunState):
             return res
@@ -224,7 +212,6 @@ class FactoryEngine(StageDispatcher):
         if blocked:
             return blocked
         if st == State.QUEUED:
-            record_queued_wait(state, now_iso=_utc_now_iso())
             return (
                 activate_queued_resume(state)
                 if state.resume_target_state is not None
@@ -267,11 +254,6 @@ class FactoryEngine(StageDispatcher):
             self.probe.clear()
             intake = self.store.load_intake()
             state = self.store.load_state()
-            if state.phase_wait and state.phase_wait.kind in {"WAITING_GROUP_LOCK", "WAITING_VERIFY_SLOT"}:
-                finalize_interrupted_phase_wait(
-                    state, now_iso=_utc_now_iso(), max_pre_verify_wait_sec=self.repo_cfg.queue.pre_verify_merge_wait_sec,
-                )
-                self._save_state(state)
             if state.state in {State.INTAKE, State.DESIGNING}:
                 raise ValueError(f"FactoryEngine cannot run in foreground state {state.state.value}")
             ctx = StageContext(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from factory.models import RunState
-from factory.progress import STAGE_LABELS, WAIT_LABELS, display_text
+from factory.progress import STAGE_LABELS, display_text
 from factory.states import PAUSED_STATES, ReverifyOrigin, State, VerifySubstep
 
 
@@ -168,8 +168,6 @@ def describe_execution(st: RunState, obs: Observation) -> ExecutionView:
         return view("unknown", "派发记录冲突", "unknown")
     live = obs.worker == "alive" and obs.consistent and obs.fresh
     if stage == State.QUEUED:
-        if live and st.phase_wait and obs.action == st.phase_wait.kind and obs.action in WAIT_LABELS:
-            return view("resource", f"等待{WAIT_LABELS[obs.action]}")
         if live and obs.action == "setup":
             return view("factory", "正在准备工作区")
         if obs.fresh and obs.consistent and obs.queue_reason:
@@ -181,12 +179,6 @@ def describe_execution(st: RunState, obs: Observation) -> ExecutionView:
         return view("human", "前台设计")
     expected = _expected(st)
     unknown = view("unknown", f"预期：{expected}", "unknown")
-    wait = st.phase_wait
-    if wait and wait.kind in WAIT_LABELS:
-        label = WAIT_LABELS[wait.kind]
-        if live and obs.action == wait.kind:
-            return view("resource", f"等待{label}")
-        return view("unknown", f"上次等待{label}", "last_seen")
     if (active or pending) and not _matches(st):
         return unknown
     if not live:

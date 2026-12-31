@@ -3,7 +3,6 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 
-from factory.concurrency_models import PhaseWaitState
 from factory.execution import Observation, describe_execution
 from factory.models import ActiveAgentRef, EscalationInfo, PendingDispatch, RunState
 from factory.states import ReverifyOrigin, State, VerifySubstep
@@ -40,21 +39,12 @@ class ExecutionTests(unittest.TestCase):
             v = describe_execution(RunState("r", "repo", stage), Observation())
             self.assertEqual((v.actor, v.action, v.confidence), expected, stage)
 
-    def test_wait_beats_reverify_and_stale_agent(self):
+    def test_reverify_and_stale_agent(self):
         st = RunState("r", "repo", State.REVERIFYING, reverify_origin=ReverifyOrigin.MERGING_REBASE,
                       active_agent=ActiveAgentRef("old", State.REVERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI))
         v = describe_execution(st, Observation())
         self.assertEqual(v.confidence, "unknown")
         self.assertIn("变基", v.action)
-        for kind, label in (("WAITING_GROUP_LOCK", "操作组锁"), ("WAITING_VERIFY_SLOT", "验证槽"),
-                            ("WAITING_MERGE_LOCK", "合入锁"), ("PRE_VERIFY_MERGE_WAIT", "同仓合入")):
-            waiting = replace(st, phase_wait=PhaseWaitState(kind))
-            obs = Observation("alive", kind, fresh=True, consistent=True)
-            view = describe_execution(waiting, obs)
-            self.assertEqual((view.actor, view.agent_id), ("resource", None))
-            self.assertIn(label, view.action)
-            lost = describe_execution(waiting, replace(obs, worker="dead"))
-            self.assertEqual((lost.actor, lost.confidence), ("unknown", "last_seen"))
         st.ui_checkpoint = dict(stage="REVERIFYING", phase="reviewing", sequence=2,
                                 run_id="r", origin="MERGING_REBASE")
         self.assertIsNone(describe_execution(st, LIVE).agent_id)

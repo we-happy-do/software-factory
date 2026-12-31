@@ -208,6 +208,41 @@ class TestAuditRegressions(unittest.TestCase):
                     break
             self.assertFalse(alive, f"Grandchild pid {gpid} survived command timeout")
 
+    def test_run_logged_command_kills_background_descendants_on_normal_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            for expected_rc in (0, 7):
+                with self.subTest(expected_rc=expected_rc):
+                    pid_file = tmp_p / f"bg-{expected_rc}.pid"
+                    marker_file = tmp_p / f"bg-{expected_rc}.stale"
+                    script = (
+                        '(sleep 0.4; echo stale > "$2") >/dev/null 2>&1 & '
+                        'p=$!; printf "%s\\n" "$p" > "$1.tmp" && mv "$1.tmp" "$1"; '
+                        f'echo leader-done; exit {expected_rc}'
+                    )
+                    res = run_logged_command(
+                        ["sh", "-c", script, "_", str(pid_file), str(marker_file)],
+                        cwd=tmp_p,
+                        log_path=tmp_p / f"normal-{expected_rc}.log",
+                        timeout_sec=5,
+                    )
+                    self.assertFalse(res.timed_out)
+                    self.assertEqual(res.returncode, expected_rc)
+                    self.assertIn("leader-done", res.tail)
+                    self.assertTrue(pid_file.is_file())
+                    gpid = int(pid_file.read_text(encoding="utf-8").strip())
+                    alive = True
+                    for _ in range(20):
+                        try:
+                            os.kill(gpid, 0)
+                            time.sleep(0.05)
+                        except ProcessLookupError:
+                            alive = False
+                            break
+                    self.assertFalse(alive, f"Background pid {gpid} survived normal exit")
+                    time.sleep(0.5)
+                    self.assertFalse(marker_file.exists(), "Background descendant wrote after command exit")
+
     def test_f002_missing_command_and_engine_runtime_errors_escalate_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)

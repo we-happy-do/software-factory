@@ -25,7 +25,6 @@ MODULE_LAYERS: dict[str, str] = {
     # L0: Root package, pure domain models, state enum/transitions, Runner & SCM Protocols
     "factory": "L0",
     "factory.model_base": "L0",
-    "factory.concurrency_models": "L0",
     "factory.models": "L0",
     "factory.runner_config": "L0",
     "factory.queue_models": "L0",
@@ -40,11 +39,9 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.registry_queue": "L1",
     "factory.repo_identity": "L1",
     "factory.phase_locks": "L1",
-    "factory.operation_locks": "L1",
     "factory.paseo_locks": "L1",
     "factory.git_ops": "L1",
     "factory.cmd_runner": "L1",
-    "factory.command_guard": "L1",
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
@@ -65,7 +62,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.scm.github": "L3",
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
-    "factory.engine_concurrency": "L4",
     "factory.paseo_observation": "L4",
     "factory.execution_probe": "L4",
     "factory.overview": "L4",
@@ -750,19 +746,14 @@ class TestArchitectureGuards(unittest.TestCase):
         for qkey in (
             "max_concurrent_runs",
             "max_concurrent_runs_per_repo",
-            "max_concurrent_verifications",
-            "pre_verify_merge_wait_sec",
             "weight",
             "concurrency_group",
             "auto_pull_on_merge",
-            "group_policies",
         ):
             self.assertIn(qkey, defaults_queue, f"[ARCH-008] defaults.queue 缺少字段 `{qkey}`。")
         for qkey, expected_val in (
             ("max_concurrent_runs", 6),
             ("max_concurrent_runs_per_repo", 2),
-            ("max_concurrent_verifications", 2),
-            ("pre_verify_merge_wait_sec", 60),
         ):
             qval = defaults_queue.get(qkey)
             self.assertFalse(
@@ -774,11 +765,6 @@ class TestArchitectureGuards(unittest.TestCase):
                 expected_val,
                 f"[ARCH-008] defaults.queue.{qkey} 默认须为 {expected_val}。",
             )
-        self.assertEqual(
-            defaults_queue["group_policies"],
-            {"heavy-web": "operation"},
-            "[ARCH-008] defaults.queue.group_policies 须将 heavy-web 配置为 operation。",
-        )
 
         defaults_notifications = defaults["notifications"]
         self.assertIsInstance(

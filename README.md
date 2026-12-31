@@ -8,7 +8,7 @@
 
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
 - **后台顶层编排**：按 16 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
-- **跨仓 DAG 队列、阶段感知并发与零守护进程接力**：支持 `--after <run_id>` 声明前置依赖、全局并发权重配额（`max_concurrent_runs=6`）、同规范仓库双并发（`max_concurrent_runs_per_repo=2`）、全局重验证槽上限（`max_concurrent_verifications=2`）、验证前同仓合入等待（`pre_verify_merge_wait_sec=60`）、同仓 `MERGING` 严格单并发串行、`heavy-web` 按操作互斥、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
+- **跨仓 DAG 队列、同仓串行合入与零守护进程接力**：支持 `--after <run_id>` 声明前置依赖、全局并发权重配额（`max_concurrent_runs=6`）、同规范仓库双并发（`max_concurrent_runs_per_repo=2`）、并发组全程互斥（`concurrency_group`）、同仓 `MERGING` 严格单并发串行、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
 - **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
 核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
@@ -36,13 +36,10 @@ python3 scripts/install_hooks.py
 
 显式要求 UI 或变更命中路径规则时，业务仓按本次需求选择场景和视口，工厂逐图验收，仅按批准清单交付。旧截图命令须先接入定向协议 v1，缺少能力时会停止交付。默认关闭 PR 嵌入，仍执行本地验收。配置、补拍与恢复示例见[业务仓定向 UI 视觉验收与交付](./docs/wiki/ui-evidence.md)。
 
-#### 阶段感知并发配置、升级与仓库标识边界
+#### 跨仓并发配置、同仓串行合入与仓库标识边界
 
-- **默认配额**　`defaults.queue.max_concurrent_runs` 限制运行中任务的权重总和，默认 6。每项 `weight` 默认为 1。空载时允许单个超重任务启动。同规范仓库默认最多 2 个任务，全局默认 2 个验证槽，同仓合入一次 1 个。初验前最多等当前同仓合入 60 秒。
-- **组策略**　CodeLens 与 TraceBoard 若都只设置 `queue.concurrency_group="heavy-web"`，容量允许时可并行开发、审查和等待 CI。默认 `operation` 策略让同组工厂配置的每条 `workspace_setup`、`commands.verify`（含复验和重试）和 `commands.ui_evidence` 共用一个名额。Agent 自行执行的命令不受此锁限制。其他命名组默认 `run`，全程互斥。未分组不占组名额。策略覆盖仅允许写入 `defaults.queue.group_policies`。
-- **迁移**　升级或回退前先排空旧 worker，同一队列目录的所有入口统一切换版本和全局策略。显式上限 2 或 4 继续生效，删除旧上限或显式设为 6 才会放宽。回退 B+ 可合并 `{"defaults":{"queue":{"max_concurrent_runs":4,"group_policies":{"heavy-web":"run"}}}}`。
-- **排查等待**　用 `queue status` 查 `queued[].blocking_reason`，如 `CONCURRENCY_GROUP_BUSY` 表示全程组忙。已有 worker 时用 `status --run <run_dir>` 查看 `phase_wait`，结合 `phase_resources.group_active` 和 `group_waiting` 确认操作及持有者。等待期间仍占任务权重。
-- **退出保护**　Linux 下，按操作加锁的命令由独立保护进程持锁。worker 被强杀或包装脚本提前退出时，保护进程终止并回收留在原命令进程组的后代，再释放锁。主动创建新会话或脱离原组的进程不受此保护，非 Linux 平台不保证回收全部同组后代。
+- **默认配额**　`defaults.queue.max_concurrent_runs` 限制运行中任务的权重总和，默认 6。每项 `weight` 默认为 1，空载时允许单个超重任务启动。同规范仓库默认最多 2 个任务（`max_concurrent_runs_per_repo=2`），同仓 `MERGING` 阶段由 `fcntl.flock` 严格串行（1 个）。
+- **并发组与排查**　相同 `queue.concurrency_group` 的任务在调度层全程互斥（`CONCURRENCY_GROUP_BUSY`），未分组不占组名额；用 `queue status` 查 `queued[].blocking_reason` 与 `repo_usage`。历史 `repos.json` / `state.json` 中的旧并发字段自动宽容忽略。
 - **规范仓库标识边界**：同仓配额与同仓 `MERGING` 串行锁基于规范化 Git `--git-common-dir` 识别，天然覆盖同一本地 clone 下的所有 worktree、符号链接与配置别名（别名间配置冲突直接报 `REPO_CONFIG_CONFLICT`）；不同本地 clone 或不同宿主机之间**不共享**同仓配额与合入锁。
 
 ### 标准调用入口

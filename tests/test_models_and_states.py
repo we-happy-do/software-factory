@@ -7,12 +7,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from factory import models
-from factory.concurrency_models import (
-    ConcurrencyMetrics,
-    PhaseLockSnapshot,
-    PhaseWaitState,
-)
 from factory.models import (
     VALID_PASEO_NOTIFY_EVENTS,
     ActiveAgentRef,
@@ -858,110 +852,25 @@ class TestModelsAndProtocols(unittest.TestCase):
         )
         self.assertIsNone(legacy_spec.origin_agent_id)
 
-    def test_group_policy_defaults_and_legacy(self) -> None:
-        self.assertEqual(QueueConfig().max_concurrent_runs, 6)
-        self.assertEqual(QueueConfig().group_policies, {"heavy-web": "operation"})
-        self.assertIsNot(QueueConfig().group_policies, QueueConfig().group_policies)
-        self.assertEqual(
-            [QueueConfig.from_dict({"max_concurrent_runs": n}).max_concurrent_runs for n in (2, 4)],
-            [2, 4],
-        )
-
-    def test_group_scope_uses_overrides_and_builtin_fallbacks(self) -> None:
-        self.assertTrue(hasattr(models, "group_scope"))
-        for group, policies, expected in (
-            ("heavy-web", None, "operation"),
-            ("db", None, "run"),
-            (None, None, None),
-            ("  ", {}, None),
-            ("heavy-web", {}, "operation"),
-            ("heavy-web", {"db": "operation"}, "operation"),
-            (" heavy-web ", {"heavy-web": "run"}, "run"),
-            ("db", {"db": "operation"}, "operation"),
-        ):
-            with self.subTest(group=group, policies=policies):
-                self.assertEqual(models.group_scope(group, policies), expected)
-
-    def test_queue_config_new_defaults_and_run_state_concurrency_backcompat(self) -> None:
+    def test_queue_config_defaults_and_legacy_backcompat(self) -> None:
         q = QueueConfig()
         self.assertEqual(q.max_concurrent_runs, 6)
         self.assertEqual(q.max_concurrent_runs_per_repo, 2)
-        self.assertEqual(q.max_concurrent_verifications, 2)
-        self.assertEqual(q.pre_verify_merge_wait_sec, 60)
         self.assertEqual(q.weight, 1)
         self.assertIsNone(q.concurrency_group)
         self.assertTrue(q.auto_pull_on_merge)
         self.assertIsNone(q.state_dir)
 
-        # RF-5: Explicit legacy QueueConfig preserves max_concurrent_runs=2
         legacy_q = QueueConfig.from_dict({"max_concurrent_runs": 2})
         self.assertEqual(legacy_q.max_concurrent_runs, 2)
         self.assertEqual(legacy_q.max_concurrent_runs_per_repo, 2)
-        self.assertEqual(legacy_q.max_concurrent_verifications, 2)
-        self.assertEqual(legacy_q.pre_verify_merge_wait_sec, 60)
 
-        # RF-5: Legacy state.json missing phase_wait and concurrency_metrics loads cleanly
         legacy = {"run_id": "r-old", "repo_name": "demo", "state": "IMPLEMENTING"}
         loaded = RunState.from_dict(legacy)
-        self.assertIsNone(loaded.phase_wait)
-        self.assertEqual(loaded.concurrency_metrics, ConcurrencyMetrics())
-        self.assertFalse(loaded.concurrency_metrics.pre_verify_merge_waited)
-        self.assertEqual(loaded.concurrency_metrics.auto_rebase_count, 0)
+        self.assertEqual(loaded.run_id, "r-old")
+        self.assertEqual(loaded.state, State.IMPLEMENTING)
 
-        old_slot = RunState.from_dict({
-            **legacy, "phase_wait": {"kind": "WAITING_VERIFY_SLOT"},
-            "concurrency_metrics": {"verify_slot_wait_sec": 7},
-        })
-        restored_slot = RunState.from_dict(old_slot.to_dict())
-        self.assertIsNone(restored_slot.phase_wait.group)
-        self.assertIsNone(restored_slot.phase_wait.operation)
-        self.assertEqual(restored_slot.concurrency_metrics.to_public_dict()["group_lock_wait_sec"], 0.0)
-        self.assertEqual(restored_slot.concurrency_metrics.verify_slot_wait_sec, 7)
-
-        # Round-trip with populated PhaseWaitState and ConcurrencyMetrics
-        loaded.phase_wait = PhaseWaitState(
-            kind="WAITING_VERIFY_SLOT",
-            started_at="2026-12-29T10:00:00Z",
-            holders=["r-1", "r-2"],
-            resource_key="global_verify",
-            reason="waiting_for_verify_slot",
-        )
-        loaded.concurrency_metrics.queued_wait_sec = 1.23456
-        loaded.concurrency_metrics.pre_verify_merge_wait_sec = 5.6789
-        loaded.concurrency_metrics.pre_verify_merge_waited = True
-        loaded.concurrency_metrics.pre_verify_merge_wait_reason = "holder_released"
-        loaded.concurrency_metrics.pre_verify_merge_wait_completed = True
-        loaded.concurrency_metrics.verify_slot_wait_sec = 12.5
-        loaded.concurrency_metrics.merge_lock_wait_sec = 3.14159
-        loaded.concurrency_metrics.baseline_reverify_count = 1
-        loaded.concurrency_metrics.awaiting_baseline_rereview = True
-        loaded.concurrency_metrics.counted_event_keys = ["evt-1"]
-        restored = RunState.from_dict(loaded.to_dict())
-        self.assertEqual(restored.phase_wait, loaded.phase_wait)
-        self.assertEqual(restored.concurrency_metrics, loaded.concurrency_metrics)
-        pub = restored.concurrency_metrics.to_public_dict()
-        self.assertNotIn("counted_event_keys", pub)
-        self.assertNotIn("awaiting_baseline_rereview", pub)
-        self.assertEqual(pub["queued_wait_sec"], 1.235)
-        self.assertEqual(pub["pre_verify_merge_wait_sec"], 5.679)
-        self.assertEqual(pub["verify_slot_wait_sec"], 12.5)
-        self.assertEqual(pub["merge_lock_wait_sec"], 3.142)
-        self.assertEqual(pub["baseline_reverify_count"], 1)
-
-    def test_phase_lock_snapshot_and_queue_model_extensions(self) -> None:
-        lock_snap = PhaseLockSnapshot(
-            verify_limit=2,
-            verify_active=[{"run_id": "r-1"}],
-            verify_waiting=[{"run_id": "r-3"}],
-            merge_active=[{"run_id": "r-2", "repo_identity": "/repo/.git"}],
-            merge_waiting=[],
-            pre_verify_merge_waiting=[{"run_id": "r-4"}],
-        )
-        self.assertEqual(
-            PhaseLockSnapshot.from_dict(json.loads(json.dumps(lock_snap.to_dict()))),
-            lock_snap,
-        )
-
+    def test_queue_model_round_trips(self) -> None:
         run_snap = QueueRunSnapshot(
             run_id="r-1",
             repo_name="demo",
@@ -972,7 +881,6 @@ class TestModelsAndProtocols(unittest.TestCase):
             max_concurrent_runs_per_repo=2,
             worktree_path="/tmp/demo/.worktrees/wt-1",
             branch="factory/r-1",
-            phase_wait=PhaseWaitState(kind="WAITING_VERIFY_SLOT", holders=["r-0"]),
         )
         self.assertEqual(
             QueueRunSnapshot.from_dict(json.loads(json.dumps(run_snap.to_dict()))),
@@ -1009,10 +917,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             queued=[item],
             paused_or_failed_blockers=[],
             max_concurrent_runs_per_repo=2,
-            max_concurrent_verifications=2,
-            pre_verify_merge_wait_sec=60,
             repo_usage={"/tmp/demo/.git": {"active": 1, "limit": 2}},
-            phase_resources=lock_snap.to_dict(),
             config_conflicts=[{"code": "REPO_CONFIG_CONFLICT", "repo_identity": "/tmp/demo/.git"}],
         )
         self.assertEqual(

@@ -141,10 +141,10 @@ def _list_untracked_files(worktree: Path) -> list[str]:
     return sorted(f for f in files if f)
 
 
-def _run_setup_command(cmd: list[str], worktree: Path, log_dir: Path | None, name: str, *, guard_fds: tuple[int, ...] = ()) -> None:
+def _run_setup_command(cmd: list[str], worktree: Path, log_dir: Path | None, name: str) -> None:
     logs = contextlib.nullcontext(log_dir) if log_dir is not None else tempfile.TemporaryDirectory(prefix="factory-setup-log-")
     with logs as directory:
-        res = run_logged_command(cmd, worktree, Path(directory) / name, guard_fds=guard_fds)
+        res = run_logged_command(cmd, worktree, Path(directory) / name)
     if res.returncode != 0:
         raise GitError(f"Workspace setup command {cmd!r} failed (rc={res.returncode}): {res.tail}")
 
@@ -153,7 +153,6 @@ def prepare_worktree(
     repo_root: Path, run_id: str, slug: str, base_branch: str, *, existing_worktree: Path | None = None,
     sync_skills_script: Path | None = None, workspace_setup: Sequence[Sequence[str]] = (),
     log_dir: Path | None = None, on_worktree: Callable[[WorkspaceResult], None] | None = None,
-    setup_guard: Callable[[Path], contextlib.AbstractContextManager[tuple[int, ...]]] | None = None,
 ) -> WorkspaceResult:
     """Create or attach to a target repository worktree and run setup hooks."""
     resolved_root, clean_slug = Path(repo_root).expanduser().resolve(), slug.strip().strip("/")
@@ -189,8 +188,7 @@ def prepare_worktree(
         sync_cmd = [str(script), "--repo", str(wt)] if os.access(script, os.X_OK) else ["bash", str(script), "--repo", str(wt)]
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
-        with setup_guard(wt) if setup_guard and raw_cmd else contextlib.nullcontext(()) as fds:
-            _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
+        _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log")
     return workspace
 
 
