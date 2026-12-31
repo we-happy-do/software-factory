@@ -105,14 +105,18 @@ class TestWorkspaceCLI(unittest.TestCase):
         self.reply = json.dumps([AGENT])
         agent = self.runner.list_agents()[0]
         self.assertEqual(
-            (agent.cwd, agent.waiting_on, agent.background_work),
-            (str(Path.home() / "wt"), 2, {"count": 1}),
+            (agent.cwd, agent.waiting_on, agent.background_work, agent.created_at),
+            (str(Path.home() / "wt"), 2, {"count": 1}, None),
         )
+        self.reply = json.dumps([dict(AGENT, createdAt="2026-12-31T08:00:00Z")])
+        agent_with_created = self.runner.list_agents()[0]
+        self.assertEqual(agent_with_created.created_at, "2026-12-31T08:00:00Z")
         self.assertEqual(
             self.calls,
             [
                 ["project", "ls", "--json"],
                 ["workspace", "ls", "--background", "--json"],
+                ["ls", "--global", "--all", "--json"],
                 ["ls", "--global", "--all", "--json"],
             ],
         )
@@ -132,6 +136,9 @@ class TestWorkspaceCLI(unittest.TestCase):
                 self.runner.list_projects()
             self.assertEqual(caught.exception.code, "PASEO_UNSUPPORTED")
         self.reply = json.dumps([dict(AGENT, id=AGENT["shortId"])])
+        with self.assertRaises(RunnerError):
+            self.runner.list_agents()
+        self.reply = json.dumps([dict(AGENT, createdAt="")])
         with self.assertRaises(RunnerError):
             self.runner.list_agents()
         self.reply = json.dumps([dict(WORKSPACE, background=0)])

@@ -1884,38 +1884,41 @@ sys.exit(int(step.get("returncode", 0)))
         self.assertNotIn("PASEO_WORKSPACE_ID", recorded_fail[0])
 
 
-class TestPaseoUpdateAgentName(unittest.TestCase):
-    def test_update_agent_name_invokes_paseo_agent_update_with_json(self) -> None:
+class TestPaseoRenameWorkspace(unittest.TestCase):
+    def test_rename_workspace_invokes_paseo_workspace_rename_with_json(self) -> None:
         runner = PaseoRunner(host="remote", home="/home/test")
         with patch(
             "factory.runner.paseo.subprocess.run",
-            return_value=_completed(stdout='{"id":"agt-1","name":"🔄 My Task"}'),
+            return_value=_completed(stdout='{"workspaceId":"ws-1","name":"🔄 My Workspace"}'),
         ) as mock_run:
-            runner.update_agent_name(" agt-1 ", "🔄 My Task")
+            runner.rename_workspace(" ws-1 ", "🔄 My Workspace")
         cmd = mock_run.call_args.args[0]
         self.assertEqual(
             cmd,
-            ["paseo", "agent", "update", "agt-1", "--name", "🔄 My Task", "--json", "--host", "remote", "--home", "/home/test"],
+            ["paseo", "workspace", "rename", "ws-1", "🔄 My Workspace", "--json", "--host", "remote", "--home", "/home/test"],
         )
         self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
 
-    def test_update_agent_name_rejects_empty_args(self) -> None:
+    def test_rename_workspace_rejects_empty_or_invalid_args(self) -> None:
         runner = PaseoRunner()
-        for agent_id, name in (("", "valid"), ("   ", "valid"), ("agt-1", ""), ("agt-1", "   ")):
-            with self.subTest(agent_id=agent_id, name=name), self.assertRaises(RunnerError) as ctx:
-                runner.update_agent_name(agent_id, name)
-            self.assertEqual(ctx.exception.code, "INVALID_UPDATE_ARGS")
+        for workspace_id, title in (("", "valid"), ("   ", "valid"), ("ws-1", ""), ("ws-1", "   ")):
+            with self.subTest(workspace_id=workspace_id, title=title), self.assertRaises(RunnerError) as ctx:
+                runner.rename_workspace(workspace_id, title)
+            self.assertEqual(ctx.exception.code, "INVALID_RENAME_ARGS")
+        with self.assertRaises(RunnerError) as ctx_bad_id:
+            runner.rename_workspace("--bad-flag", "valid")
+        self.assertEqual(ctx_bad_id.exception.code, "PASEO_UNSUPPORTED")
 
-    def test_update_agent_name_propagates_cli_error_and_timeout(self) -> None:
+    def test_rename_workspace_propagates_cli_error_and_timeout(self) -> None:
         runner = PaseoRunner()
         with (
             patch(
                 "factory.runner.paseo.subprocess.run",
-                return_value=_completed(returncode=1, stderr="agent not found"),
+                return_value=_completed(returncode=1, stderr="workspace not found"),
             ),
             self.assertRaises(RunnerError) as ctx,
         ):
-            runner.update_agent_name("agt-missing", "🔄 Task")
+            runner.rename_workspace("ws-missing", "🔄 Workspace")
         self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
 
         with (
@@ -1925,7 +1928,7 @@ class TestPaseoUpdateAgentName(unittest.TestCase):
             ),
             self.assertRaises(RunnerError) as ctx_timeout,
         ):
-            runner.update_agent_name("agt-slow", "🔄 Task")
+            runner.rename_workspace("ws-slow", "🔄 Workspace")
         self.assertEqual(ctx_timeout.exception.code, "RUNNER_UNAVAILABLE")
 
 
