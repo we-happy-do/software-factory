@@ -705,6 +705,41 @@ class TestSyncCallerTitle(unittest.TestCase):
         self.assertEqual(runner.titles["ws-old"], "Old Workspace")
         self.assertEqual(runner.titles["ws-new"], "🔄 New Workspace")
 
+    def test_sync_and_transition_derive_caller_and_state_from_state_or_store(self) -> None:
+        store_a, st_a = _write_managed_run(
+            self.repo_a, "repo-a", "run-a", State.IMPLEMENTING, caller_agent_id="caller-new"
+        )
+        runner = _FakeWorkspaceRunner(
+            {"ws-old": "⏸️ Old Workspace", "ws-new": "New Workspace"},
+            agents=[
+                _make_agent("caller-old", "ws-old"),
+                _make_agent("caller-new", "ws-new"),
+            ],
+        )
+        # Derive caller_agent_id directly from current_state without repeating it.
+        self.assertTrue(
+            sync_caller_title(
+                repo_cfg=self.cfg_a,
+                runner=runner,
+                current_state=st_a,
+                store=store_a,
+                config_path=self.config_path,
+            )
+        )
+        self.assertEqual(runner.titles["ws-new"], "🔄 New Workspace")
+
+        # Derive both current_state and new_caller_agent_id directly from store.
+        runner.titles["ws-new"] = "New Workspace"
+        sync_caller_title_transition(
+            "caller-old",
+            repo_cfg=self.cfg_a,
+            runner=runner,
+            store=store_a,
+            config_path=self.config_path,
+        )
+        self.assertEqual(runner.titles["ws-old"], "Old Workspace")
+        self.assertEqual(runner.titles["ws-new"], "🔄 New Workspace")
+
     def test_exclusive_lock_serializes_concurrent_syncs_for_same_workspace(self) -> None:
         store_a, st_a = _write_managed_run(
             self.repo_a, "repo-a", "run-a", State.IMPLEMENTING, caller_agent_id="caller-lock"

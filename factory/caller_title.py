@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 from collections.abc import Iterable
@@ -12,6 +11,7 @@ from typing import Any
 
 from factory import overview_store
 from factory.models import RepoConfig, RunState
+from factory.notify import log_notify_error
 from factory.paseo_locks import exclusive_lock
 from factory.runner import create_runner
 from factory.runner.paseo_payloads import Agent
@@ -34,6 +34,7 @@ _PRE_EXECUTION_STATES: frozenset[State] = frozenset(
 )
 _RUNNING_OR_QUEUED_STATES: frozenset[State] = ACTIVE_STATES - _PRE_EXECUTION_STATES
 _LOCK_DIR_ENV: str = "FACTORY_PASEO_LOCK_DIR"
+_UNSET: Any = object()
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -173,19 +174,6 @@ def _workspace_title_lock_path(workspace_id: str, runner: Any = None) -> Path:
     return _resolve_lock_dir(runner) / f"paseo-workspace-title-{digest}.lock"
 
 
-def _log_title_sync_error(store: RunStore | None, caller_id: str, exc: Exception) -> None:
-    if store is None:
-        return
-    with contextlib.suppress(Exception):
-        store.logs_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with (store.logs_dir / "notify.log").open("a", encoding="utf-8") as fh:
-            fh.write(
-                f"[{ts}] event=TITLE_SYNC caller_agent_id={caller_id} "
-                f"error={type(exc).__name__}: {exc}\n"
-            )
-
-
 def _is_stub_mode() -> bool:
     return os.environ.get("FACTORY_TEST_STUB_MODE", "").strip().lower() in {"1", "true", "yes"}
 
@@ -202,16 +190,14 @@ def _collect_caller_runs(
         str(current_run_dir.expanduser().resolve()) if current_run_dir is not None else None
     )
     for st, _intake, _cfg, run_dir_str in overview_store.iter_managed_runs(config_path, None):
-        if st is None:
+        if st is None or (st.caller_agent_id or "").strip() != caller:
             continue
         resolved_dir = str(Path(run_dir_str).expanduser().resolve())
-        if current_state is not None:
-            if current_run_key is not None and resolved_dir == current_run_key:
-                continue
-            if current_run_key is None and st.run_id == current_state.run_id:
-                continue
-        if (st.caller_agent_id or "").strip() == caller:
-            runs_by_key[resolved_dir] = st
+        if current_state is not None and (
+            resolved_dir == current_run_key if current_run_key is not None else st.run_id == current_state.run_id
+        ):
+            continue
+        runs_by_key[resolved_dir] = st
 
     if current_state is not None and (current_state.caller_agent_id or "").strip() == caller:
         runs_by_key[current_run_key or f"__current__:{current_state.run_id}"] = current_state
@@ -220,7 +206,7 @@ def _collect_caller_runs(
 
 
 def sync_caller_title(
-    caller_agent_id: str | None,
+    caller_agent_id: str | None = _UNSET,
     *,
     repo_cfg: RepoConfig | None = None,
     runner: Any = None,
@@ -233,26 +219,27 @@ def sync_caller_title(
 
     Returns True only when an actual workspace rename succeeded; never raises.
     """
-    caller = (caller_agent_id or "").strip()
-    if not caller:
-        return False
     if repo_cfg is not None and not repo_cfg.sync_caller_title:
         return False
 
+    caller = "" if caller_agent_id is _UNSET else (caller_agent_id or "").strip()
     try:
+        state = current_state if current_state is not None else (store.load_state() if store is not None else None)
+        if caller_agent_id is _UNSET:
+            caller = (state.caller_agent_id or "").strip() if state is not None else ""
+        if not caller:
+            return False
+
         active_runner = runner
         if active_runner is None:
             if _is_stub_mode() or repo_cfg is None:
                 return False
             active_runner = create_runner(repo_cfg.runner.type)
 
-        list_agents_fn = getattr(active_runner, "list_agents", None)
-        list_workspaces_fn = getattr(active_runner, "list_workspaces", None)
-        rename_fn = getattr(active_runner, "rename_workspace", None)
-        if not callable(list_agents_fn) or not callable(list_workspaces_fn) or not callable(rename_fn):
+        if not all(callable(getattr(active_runner, m, None)) for m in ("list_agents", "list_workspaces", "rename_workspace")):
             return False
 
-        agents = list_agents_fn()
+        agents = active_runner.list_agents()
         caller_agent = next((a for a in agents if a.id == caller), None)
         if caller_agent is None or not caller_agent.workspace_id:
             return False
@@ -262,16 +249,10 @@ def sync_caller_title(
 
         run_dir = current_run_dir if current_run_dir is not None else (store.run_dir if store is not None else None)
         with exclusive_lock(_workspace_title_lock_path(workspace_id, active_runner)):
-            runs = _collect_caller_runs(
-                caller,
-                current_state=current_state,
-                current_run_dir=run_dir,
-                config_path=config_path,
-            )
-            prefix = select_status_prefix(runs, current_state=current_state)
-            workspaces = list_workspaces_fn()
+            runs = _collect_caller_runs(caller, current_state=state, current_run_dir=run_dir, config_path=config_path)
+            prefix = select_status_prefix(runs, current_state=state)
             workspace = next(
-                (ws for ws in workspaces if ws.id == workspace_id and not ws.background),
+                (ws for ws in active_runner.list_workspaces() if ws.id == workspace_id and not ws.background),
                 None,
             )
             if workspace is None:
@@ -279,16 +260,16 @@ def sync_caller_title(
             desired_title = compose_caller_title(workspace.title, prefix)
             if desired_title is None or desired_title == workspace.title:
                 return False
-            rename_fn(workspace_id, desired_title)
+            active_runner.rename_workspace(workspace_id, desired_title)
             return True
     except Exception as exc:
-        _log_title_sync_error(store, caller, exc)
+        log_notify_error(store, "TITLE_SYNC", caller, exc)
         return False
 
 
 def sync_caller_title_transition(
     old_caller_agent_id: str | None,
-    new_caller_agent_id: str | None,
+    new_caller_agent_id: str | None = _UNSET,
     *,
     repo_cfg: RepoConfig | None = None,
     runner: Any = None,
@@ -299,14 +280,17 @@ def sync_caller_title_transition(
 ) -> None:
     """Refresh workspace title(s) when a run's caller binding may have changed."""
     old_id = (old_caller_agent_id or "").strip()
-    new_id = (new_caller_agent_id or "").strip()
+    state = current_state
+    if state is None and store is not None:
+        try:
+            state = store.load_state()
+        except Exception as exc:
+            log_notify_error(store, "TITLE_SYNC", old_id, exc)
+            return
+    new_raw = (state.caller_agent_id if state is not None else None) if new_caller_agent_id is _UNSET else new_caller_agent_id
+    new_id = (new_raw or "").strip()
     for cid in dict.fromkeys(cid for cid in (old_id, new_id) if cid):
         sync_caller_title(
-            cid,
-            repo_cfg=repo_cfg,
-            runner=runner,
-            current_state=current_state,
-            current_run_dir=current_run_dir,
-            store=store,
-            config_path=config_path,
+            cid, repo_cfg=repo_cfg, runner=runner, current_state=state,
+            current_run_dir=current_run_dir, store=store, config_path=config_path,
         )

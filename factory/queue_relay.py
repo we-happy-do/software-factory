@@ -255,7 +255,6 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
             if cid and cid not in seen_callers:
                 seen_callers.add(cid)
                 sync_caller_title(
-                    cid,
                     repo_cfg=repo_configs.get(item.state.repo_name)
                     or RepoConfig(name=item.state.repo_name, root=item.intake.target_repo.root),
                     current_state=item.state,

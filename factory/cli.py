@@ -412,9 +412,7 @@ def _cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
         result.update(queue_relay.handle_resume_dispatch(paused_state, resumed, store.run_dir, config_path=cfg_path))
     caller_title.sync_caller_title_transition(
         paused_state.caller_agent_id,
-        resumed.caller_agent_id,
         repo_cfg=repo_cfg,
-        current_state=store.load_state(),
         store=store,
         config_path=cfg_path,
     )

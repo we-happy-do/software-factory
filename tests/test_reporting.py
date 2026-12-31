@@ -571,6 +571,12 @@ class TestReporting(unittest.TestCase):
                     )
                 )
 
+    def test_log_notify_error_shared_with_notify_module_and_ignores_none_store(self) -> None:
+        from factory import notify, reporting
+
+        self.assertIs(reporting.log_notify_error, notify.log_notify_error)
+        notify.log_notify_error(None, "TITLE_SYNC", "caller-1", RuntimeError("ignored"))
+
     def test_finalize_run_reports_and_notify_writes_reports_and_dispatches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             intake = _make_intake()

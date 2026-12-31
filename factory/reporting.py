@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import re
 import shlex
-from datetime import datetime, timezone
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from factory.caller_title import sync_caller_title
 from factory.execution import ExecutionView, describe_execution
 from factory.models import VALID_PASEO_NOTIFY_EVENTS, IntakeSpec, RepoConfig, RunState
-from factory.notify import send_desktop_notification
+from factory.notify import log_notify_error, send_desktop_notification
 from factory.progress import build_progress, display_text, render_progress_tables
 from factory.review_budget import (
     build_review_budget_summary,
@@ -30,24 +29,21 @@ _GUARDRAIL_FOOTER = (
     "严禁未经用户确认自动执行 `factory.cli resume`、`factory.cli abort` 或修改目标仓代码。"
 )
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def log_notify_error(store: RunStore, event: str, caller_id: str, exc: Exception) -> None:
-    with contextlib.suppress(Exception):
-        store.logs_dir.mkdir(parents=True, exist_ok=True)
-        with (store.logs_dir / "notify.log").open("a", encoding="utf-8") as fh:
-            fh.write(
-                f"[{_utc_now_iso()}] event={event} caller_agent_id={caller_id} "
-                f"error={type(exc).__name__}: {exc}\n"
-            )
-
 
 def write_report(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _format_conflict_comp(entry: dict[str, Any], *, bullet: bool) -> str:
+    granted = int(entry["review_budget_compensated"])
+    reason = entry.get("review_budget_compensation_reason") or "merging_conflict"
+    old_sha, new_sha = entry.get("invalidated_review_head_sha") or "", entry.get("new_head_sha") or ""
+    skip = "" if granted else f"skipped={entry.get('review_budget_compensation_skipped_reason') or 'skipped'}, "
+    if bullet:
+        return f"- 冲突补偿记录: `+{granted}` ({skip}{reason}, `{old_sha}` -> `{new_sha}`)"
+    return f"[conflict_compensation=+{granted}, {skip}reason={reason}, {old_sha}->{new_sha}]"
 
 
 def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) -> list[str]:
@@ -58,7 +54,7 @@ def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) ->
         if isinstance(pending, dict)
         else "none"
     )
-    lines = [
+    return [
         "## 检视额度明细",
         f"- `base_limit`: {rb['base_limit']}",
         f"- `used`: {rb['used']}",
@@ -66,32 +62,13 @@ def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) ->
         f"- `conflict_compensated`: {rb['conflict_compensated']} / `compensation_cap`: {rb['compensation_cap']}",
         f"- `effective_limit`: {rb['effective_limit']} | `remaining`: {rb['remaining']}",
         f"- `pending_compensation`: {pending_str}",
+        *[_format_conflict_comp(ev, bullet=True) for ev in extract_conflict_compensation_events(state.history)],
     ]
-    for ev in extract_conflict_compensation_events(state.history):
-        granted = ev["review_budget_compensated"]
-        reason = ev.get("review_budget_compensation_reason") or "merging_conflict"
-        old_sha = ev.get("invalidated_review_head_sha") or ""
-        new_sha = ev.get("new_head_sha") or ""
-        if granted:
-            lines.append(f"- 冲突补偿记录: `+{granted}` ({reason}, `{old_sha}` -> `{new_sha}`)")
-        else:
-            skip = ev.get("review_budget_compensation_skipped_reason") or "skipped"
-            lines.append(f"- 冲突补偿记录: `+0` (skipped={skip}, {reason}, `{old_sha}` -> `{new_sha}`)")
-    return lines
 
 
 def _format_history_line(idx: int, entry: dict[str, Any]) -> str:
     base = f"{idx}. `{entry.get('from')}` -> `{entry.get('to')}` ({entry.get('event')})"
-    if "review_budget_compensated" not in entry:
-        return base
-    granted = int(entry["review_budget_compensated"])
-    reason = entry.get("review_budget_compensation_reason") or "merging_conflict"
-    old_sha = entry.get("invalidated_review_head_sha") or ""
-    new_sha = entry.get("new_head_sha") or ""
-    if granted:
-        return f"{base} [conflict_compensation=+{granted}, reason={reason}, {old_sha}->{new_sha}]"
-    skip = entry.get("review_budget_compensation_skipped_reason") or "skipped"
-    return f"{base} [conflict_compensation=+0, skipped={skip}, reason={reason}, {old_sha}->{new_sha}]"
+    return f"{base} {_format_conflict_comp(entry, bullet=False)}" if "review_budget_compensated" in entry else base
 
 
 def _merge_sha(state: RunState) -> str:
@@ -317,8 +294,22 @@ def claim_notification(store: RunStore, st: RunState) -> bool:
     return True
 
 
-def send_callback(store: RunStore, runner: AgentRunner, caller: str, event: str, message: str) -> bool:
+def resolve_callback_caller(state: RunState, runner: AgentRunner) -> str | None:
+    caller = (state.caller_agent_id or "").strip()
+    return caller if caller and callable(getattr(runner, "send_message", None)) else None
+
+
+def render_and_send_callback(
+    store: RunStore, runner: AgentRunner, caller: str, event: str,
+    intake: IntakeSpec, state: RunState, repo_cfg: RepoConfig,
+    *, report_path: Path | None = None, is_cancelled: Callable[[], bool] | None = None,
+) -> bool:
     try:
+        message = render_paseo_callback_message(
+            event, intake, state, store.run_dir, report_path=report_path, repo_cfg=repo_cfg,
+        )
+        if is_cancelled is not None and is_cancelled():
+            return False
         sender = getattr(runner, "send_message", None)
         if not callable(sender):
             return False
@@ -342,65 +333,42 @@ def notify_paseo_caller(
     """Send a subscribed callback once, independently of ordinary progress delivery."""
     caller = ""
     try:
-        caller = (state.caller_agent_id or "").strip()
+        caller = resolve_callback_caller(state, runner) or ""
         if not caller or event == "HEARTBEAT" or event not in VALID_PASEO_NOTIFY_EVENTS:
             return False
-        if event not in repo_cfg.paseo_notify_events or not callable(getattr(runner, "send_message", None)):
+        if event not in repo_cfg.paseo_notify_events or not claim_notification(store, state):
             return False
-        if not claim_notification(store, state):
-            return False
-        message = render_paseo_callback_message(
-            event, intake, state, store.run_dir, report_path=report_path, repo_cfg=repo_cfg,
-        )
-        return send_callback(store, runner, caller, event, message)
     except Exception as exc:
         log_notify_error(store, event, caller, exc)
         return False
+    return render_and_send_callback(
+        store, runner, caller, event, intake, state, repo_cfg, report_path=report_path,
+    )
 
 
 def finalize_run_reports_and_notify(
-    store: RunStore,
-    repo_cfg: RepoConfig,
-    intake: IntakeSpec,
-    state: RunState,
-    runner: AgentRunner,
-    *,
-    config_path: Path | None = None,
+    store: RunStore, repo_cfg: RepoConfig, intake: IntakeSpec, state: RunState,
+    runner: AgentRunner, *, config_path: Path | None = None,
 ) -> None:
     """Write delivery/escalation reports and dispatch desktop + Paseo callbacks."""
     if state.state == State.MERGED:
         report_path = write_report(
-            store.run_dir / "delivery-report.md",
-            render_delivery_report(intake, state, repo_cfg=repo_cfg),
+            store.run_dir / "delivery-report.md", render_delivery_report(intake, state, repo_cfg=repo_cfg),
         )
-        send_desktop_notification(
-            f"[factory:{repo_cfg.name}] 已合入 PR #{state.pr_number}",
-            f"{intake.title} ({state.run_id})",
-            enabled=repo_cfg.desktop_notify,
-        )
+        title, body = f"[factory:{repo_cfg.name}] 已合入 PR #{state.pr_number}", f"{intake.title} ({state.run_id})"
     elif state.state in PAUSED_STATES:
         report_path = write_report(
             store.run_dir / "escalation-report.md",
             render_escalation_report(intake, state, store.run_dir, repo_cfg=repo_cfg),
         )
         esc = state.escalation
-        detail = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
-        send_desktop_notification(
-            f"[factory:{repo_cfg.name}] {state.state.value}",
-            detail,
-            enabled=repo_cfg.desktop_notify,
-        )
+        title = f"[factory:{repo_cfg.name}] {state.state.value}"
+        body = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
     else:
         return
+    send_desktop_notification(title, body, enabled=repo_cfg.desktop_notify)
     notify_paseo_caller(
         state.state.value, store=store, repo_cfg=repo_cfg, intake=intake,
         state=state, runner=runner, report_path=report_path,
     )
-    sync_caller_title(
-        state.caller_agent_id,
-        repo_cfg=repo_cfg,
-        runner=runner,
-        current_state=state,
-        store=store,
-        config_path=config_path,
-    )
+    sync_caller_title(repo_cfg=repo_cfg, runner=runner, current_state=state, store=store, config_path=config_path)
