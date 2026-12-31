@@ -12,7 +12,11 @@ from factory.model_base import (
     _require_non_negative_int,
 )
 from factory.runner_config import RunnerConfig
-from factory.states import ReverifyOrigin, State, VerifySubstep
+from factory.states import TERMINAL_STATES, ReverifyOrigin, State, VerifySubstep
+
+_STATE_VALUES: frozenset[str] = frozenset(s.value for s in State)
+_TERMINAL_STATE_VALUES: frozenset[str] = frozenset(s.value for s in TERMINAL_STATES)
+_VERIFY_SUBSTEP_VALUES: frozenset[str] = frozenset(s.value for s in VerifySubstep)
 
 VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset(
     {"conversation", "github_issue", "scheduled_audit", "custom"}
@@ -240,7 +244,7 @@ class ActiveAgentRef(SerializableModel):
 class EscalationInfo(SerializableModel):
     code: str
     reason: str
-    paused_from_state: State
+    paused_from_state: State | None = None
     evidence_paths: list[str] = field(default_factory=list)
     suggested_actions: list[str] = field(default_factory=list)
 
@@ -333,6 +337,23 @@ class RunState(SerializableModel):
 
     def protects(self, aid: str) -> bool:
         return aid in (self.origin_agent_id, self.caller_agent_id) or aid in self.protected_agent_ids
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunState:
+        if isinstance(data, Mapping) and data.get("state") in _TERMINAL_STATE_VALUES:
+            normalized = dict(data)
+            if isinstance(normalized.get("verify_substep"), str) and normalized["verify_substep"] not in _VERIFY_SUBSTEP_VALUES:
+                normalized["verify_substep"] = None
+            if isinstance(normalized.get("resume_target_state"), str) and normalized["resume_target_state"] not in _STATE_VALUES:
+                normalized["resume_target_state"] = None
+            esc = normalized.get("escalation")
+            if isinstance(esc, Mapping) and isinstance(esc.get("paused_from_state"), str) and esc["paused_from_state"] not in _STATE_VALUES:
+                normalized["escalation"] = {**esc, "paused_from_state": None}
+            return super().from_dict(normalized)
+        st = super().from_dict(data)
+        if st.escalation is not None and st.escalation.paused_from_state is None:
+            raise ValueError("Field 'escalation.paused_from_state' does not allow None for non-terminal state")
+        return st
 
     def dispatch_matches(self, stage: State | None) -> bool:
         """Match in-flight work to the stage and its UI checkpoint before resuming."""

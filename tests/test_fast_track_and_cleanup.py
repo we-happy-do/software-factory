@@ -25,8 +25,11 @@ from factory.models import (
     TargetRepoRef,
 )
 from factory.progress import _PROGRESS_EDGES, build_progress
+from factory.queue_relay_helpers import build_run_status_payload
 from factory.repo_registry import load_repo_config
+from factory.reporting import render_escalation_report
 from factory.states import ACTIVE_STATES, ALLOWED_TRANSITIONS, State, VerifySubstep
+from factory.store import RunStore, StoreCorruptionError
 from tests.test_engine_e2e import (
     StubRunner,
     StubSCM,
@@ -262,3 +265,101 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
             self.assertTrue(view.summary)
             exec_view = describe_execution(st)
             self.assertEqual(exec_view.actor, "terminal")
+
+    def test_historical_aborted_states_with_removed_enum_fields_load_and_render_while_active_stays_strict(self) -> None:
+        cfg = RepoConfig(name="demo", root="/tmp/demo")
+        intake = _make_intake("tier_a")
+
+        audit_aborted = {
+            "run_id": "20260101-000000-legacy-audit-aborted",
+            "repo_name": "demo",
+            "state": "ABORTED",
+            "verify_substep": "AUDIT_AND_WIKI",
+            "history": [
+                {"from": "VERIFYING", "to": "ABORTED", "event": "aborted", "reason": "user abort"},
+            ],
+        }
+        planning_paused_then_aborted = {
+            "run_id": "20260101-000000-legacy-planning-aborted",
+            "repo_name": "demo",
+            "state": "ABORTED",
+            "verify_substep": None,
+            "resume_target_state": "PLANNING",
+            "escalation": {
+                "code": "NEEDS_HUMAN",
+                "reason": "planning clarification",
+                "paused_from_state": "PLANNING",
+                "evidence_paths": [],
+                "suggested_actions": [],
+            },
+            "history": [
+                {"from": "PLANNING", "to": "WAITING_HUMAN", "event": "waiting_human"},
+                {"from": "WAITING_HUMAN", "to": "ABORTED", "event": "aborted", "reason": "user abort"},
+            ],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="sf-legacy-aborted-") as tmp:
+            for name, raw in (
+                ("audit-aborted", audit_aborted),
+                ("planning-aborted", planning_paused_then_aborted),
+            ):
+                run_dir = Path(tmp) / name
+                store = RunStore(run_dir)
+                store.ensure_layout()
+                store.write_json_atomic(store.state_path, raw)
+                loaded = store.load_state()
+                self.assertEqual(loaded.state, State.ABORTED)
+                self.assertIsNone(loaded.verify_substep)
+                self.assertIsNone(loaded.resume_target_state)
+                if loaded.escalation is not None:
+                    self.assertEqual(loaded.escalation.code, "NEEDS_HUMAN")
+                    self.assertIsNone(loaded.escalation.paused_from_state)
+                payload = build_run_status_payload(loaded, cfg)
+                self.assertEqual(payload["execution"]["actor"], "terminal")
+                self.assertTrue(payload["progress"]["summary"])
+                report = render_escalation_report(intake, loaded, run_dir, repo_cfg=cfg)
+                self.assertIn("ABORTED", report)
+
+            # Active and paused states must remain strict against removed/invalid enum values.
+            for bad_name, bad_raw in (
+                (
+                    "active-bad-substep",
+                    {
+                        "run_id": "20260101-000000-bad-active",
+                        "repo_name": "demo",
+                        "state": "VERIFYING",
+                        "verify_substep": "AUDIT_AND_WIKI",
+                    },
+                ),
+                (
+                    "paused-bad-escalation",
+                    {
+                        "run_id": "20260101-000000-bad-paused",
+                        "repo_name": "demo",
+                        "state": "WAITING_HUMAN",
+                        "escalation": {
+                            "code": "NEEDS_HUMAN",
+                            "reason": "clarify",
+                            "paused_from_state": "PLANNING",
+                        },
+                    },
+                ),
+                (
+                    "paused-null-escalation-state",
+                    {
+                        "run_id": "20260101-000000-bad-paused-none",
+                        "repo_name": "demo",
+                        "state": "WAITING_HUMAN",
+                        "escalation": {
+                            "code": "NEEDS_HUMAN",
+                            "reason": "clarify",
+                            "paused_from_state": None,
+                        },
+                    },
+                ),
+            ):
+                bad_store = RunStore(Path(tmp) / bad_name)
+                bad_store.ensure_layout()
+                bad_store.write_json_atomic(bad_store.state_path, bad_raw)
+                with self.assertRaises(StoreCorruptionError, msg=bad_name):
+                    bad_store.load_state()

@@ -251,7 +251,7 @@ def workspace_status(state: RunState) -> dict[str, Any] | None:
 def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -> dict[str, Any]:
     """Build single-run CLI status payload including phase_wait, concurrency metrics, and review_budget."""
     esc = (
-        {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions}
+        {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value if st.escalation.paused_from_state else None, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions}
         if st.escalation else None
     )
     act = (

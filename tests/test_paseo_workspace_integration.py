@@ -20,7 +20,7 @@ from factory.engine_cleanup import finish_cleanup
 from factory.models import AgentLaunchSpec, RepoConfig, RunnerConfig
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_helpers import parse_provider_inventory
-from factory.states import State
+from factory.states import State, VerifySubstep
 from factory.store import RunStore
 from tests.test_origin_agent_binding_e2e import (
     _VALID_DESIGN_MD,
@@ -741,7 +741,17 @@ class LiveTests(unittest.TestCase):
                 store.save_state(restored)
                 if store is b:
                     self.assertEqual(_dispatch(store, cfg, runner), evidence)
-                store.save_state(machine.on_implementing_done(store.load_state(), tree_fp="t2", status="completed"))
+                verifying = machine.on_implementing_done(store.load_state(), tree_fp="t2", status="completed")
+                verifying = machine.on_verifying_step_done(
+                    verifying, substep=VerifySubstep.COMMIT_AND_VERIFY, passed=True, repo_cfg=cfg
+                )
+                pr_opening = machine.on_verifying_step_done(
+                    verifying, substep=VerifySubstep.GATES, passed=True, repo_cfg=cfg
+                )
+                reviewing = machine.on_pr_opened(
+                    pr_opening, pr_number=1, pr_url="https://example.invalid/pr/1", head_sha="deadbeef"
+                )
+                store.save_state(reviewing)
                 second = _dispatch(store, cfg, runner)
                 status = _cli(config, "status", "--run", store.run_dir)
                 self.assertEqual(
@@ -754,7 +764,7 @@ class LiveTests(unittest.TestCase):
                 agents = [ag for ag in runner.list_agents() if ag.workspace_id == wid]
                 self.assertCountEqual([ag.id for ag in agents], [evidence[0], second[0]])
                 for stage, (aid, pwd, marker) in zip(
-                    ("IMPLEMENTING", "VERIFYING"), (evidence, second), strict=True
+                    ("IMPLEMENTING", "REVIEWING"), (evidence, second), strict=True
                 ):
                     (agent,) = [ag for ag in agents if ag.id == aid]
                     inspected = runner.inspect(aid)
