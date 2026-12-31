@@ -311,9 +311,12 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
                 self.assertEqual(loaded.state, State.ABORTED)
                 self.assertIsNone(loaded.verify_substep)
                 self.assertIsNone(loaded.resume_target_state)
-                if loaded.escalation is not None:
+                if raw.get("escalation") is not None:
+                    self.assertIsNotNone(loaded.escalation)
                     self.assertEqual(loaded.escalation.code, "NEEDS_HUMAN")
                     self.assertIsNone(loaded.escalation.paused_from_state)
+                else:
+                    self.assertIsNone(loaded.escalation)
                 payload = build_run_status_payload(loaded, cfg)
                 self.assertEqual(payload["execution"]["actor"], "terminal")
                 self.assertTrue(payload["progress"]["summary"])
@@ -354,6 +357,165 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
                             "code": "NEEDS_HUMAN",
                             "reason": "clarify",
                             "paused_from_state": None,
+                        },
+                    },
+                ),
+            ):
+                bad_store = RunStore(Path(tmp) / bad_name)
+                bad_store.ensure_layout()
+                bad_store.write_json_atomic(bad_store.state_path, bad_raw)
+                with self.assertRaises(StoreCorruptionError, msg=bad_name):
+                    bad_store.load_state()
+
+    def test_historical_aborted_nested_legacy_dispatch_loads_and_non_terminal_rejects(self) -> None:
+        cfg = RepoConfig(name="demo", root="/tmp/demo")
+        samples = [
+            (
+                "active-planning",
+                {
+                    "run_id": "20260101-000000-legacy-active-plan",
+                    "repo_name": "demo",
+                    "state": "ABORTED",
+                    "active_agent": {
+                        "agent_id": "ag-plan-1",
+                        "state": "PLANNING",
+                        "substep": None,
+                        "round_num": 1,
+                        "dispatch_token": "tok-plan-1",
+                    },
+                },
+                "planning",
+                None,
+            ),
+            (
+                "active-audit",
+                {
+                    "run_id": "20260101-000000-legacy-active-audit",
+                    "repo_name": "demo",
+                    "state": "ABORTED",
+                    "active_agent": {
+                        "agent_id": "ag-audit-1",
+                        "state": "VERIFYING",
+                        "substep": "AUDIT_AND_WIKI",
+                        "round_num": 1,
+                        "dispatch_token": "tok-audit-1",
+                    },
+                },
+                "verifying_audit",
+                State.VERIFYING,
+            ),
+            (
+                "pending-planning",
+                {
+                    "run_id": "20260101-000000-legacy-pending-plan",
+                    "repo_name": "demo",
+                    "state": "ABORTED",
+                    "pending_dispatch": {
+                        "token": "tok-pending-plan",
+                        "stage": "PLANNING",
+                        "substep": None,
+                        "round_num": 1,
+                        "provider": "codex",
+                        "result_path": "/tmp/planning-r1.json",
+                    },
+                },
+                "planning",
+                None,
+            ),
+            (
+                "pending-audit",
+                {
+                    "run_id": "20260101-000000-legacy-pending-audit",
+                    "repo_name": "demo",
+                    "state": "ABORTED",
+                    "pending_dispatch": {
+                        "token": "tok-pending-audit",
+                        "stage": "VERIFYING",
+                        "substep": "AUDIT_AND_WIKI",
+                        "round_num": 1,
+                        "provider": "codex",
+                        "result_path": "/tmp/verifying_audit-r1.json",
+                    },
+                },
+                "verifying_audit",
+                State.VERIFYING,
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="sf-legacy-dispatch-") as tmp:
+            for name, raw, expected_label, expected_state in samples:
+                store = RunStore(Path(tmp) / name)
+                store.ensure_layout()
+                store.write_json_atomic(store.state_path, raw)
+                loaded = store.load_state()
+                # Round-trip save + reload must preserve identity, token, and legacy stage label.
+                store.save_state(loaded)
+                reloaded = store.load_state()
+                if "active_agent" in raw:
+                    self.assertIsNotNone(reloaded.active_agent)
+                    self.assertEqual(reloaded.active_agent.agent_id, raw["active_agent"]["agent_id"])
+                    self.assertEqual(reloaded.active_agent.dispatch_token, raw["active_agent"]["dispatch_token"])
+                    self.assertEqual(reloaded.active_agent.state, expected_state)
+                    self.assertIsNone(reloaded.active_agent.substep)
+                    self.assertEqual(reloaded.active_agent.legacy_stage_label, expected_label)
+                else:
+                    self.assertIsNotNone(reloaded.pending_dispatch)
+                    self.assertEqual(reloaded.pending_dispatch.token, raw["pending_dispatch"]["token"])
+                    self.assertEqual(reloaded.pending_dispatch.stage, expected_state)
+                    self.assertIsNone(reloaded.pending_dispatch.substep)
+                    self.assertEqual(reloaded.pending_dispatch.legacy_stage_label, expected_label)
+                payload = build_run_status_payload(reloaded, cfg)
+                self.assertEqual(payload["state"], "ABORTED")
+
+            for bad_name, bad_raw in (
+                (
+                    "non-terminal-active-planning",
+                    {
+                        "run_id": "20260101-000000-bad-1",
+                        "repo_name": "demo",
+                        "state": "IMPLEMENTING",
+                        "active_agent": {"agent_id": "a1", "state": "PLANNING"},
+                    },
+                ),
+                (
+                    "non-terminal-active-none",
+                    {
+                        "run_id": "20260101-000000-bad-2",
+                        "repo_name": "demo",
+                        "state": "IMPLEMENTING",
+                        "active_agent": {"agent_id": "a1", "state": None, "legacy_stage_label": "planning"},
+                    },
+                ),
+                (
+                    "non-terminal-pending-audit",
+                    {
+                        "run_id": "20260101-000000-bad-3",
+                        "repo_name": "demo",
+                        "state": "VERIFYING",
+                        "pending_dispatch": {
+                            "token": "t1",
+                            "stage": "VERIFYING",
+                            "substep": "AUDIT_AND_WIKI",
+                            "round_num": 1,
+                            "provider": "codex",
+                            "result_path": "/tmp/r.json",
+                        },
+                    },
+                ),
+                (
+                    "non-terminal-pending-none",
+                    {
+                        "run_id": "20260101-000000-bad-4",
+                        "repo_name": "demo",
+                        "state": "WAITING_HUMAN",
+                        "pending_dispatch": {
+                            "token": "t1",
+                            "stage": None,
+                            "substep": None,
+                            "round_num": 1,
+                            "provider": "codex",
+                            "result_path": "/tmp/r.json",
+                            "legacy_stage_label": "planning",
                         },
                     },
                 ),

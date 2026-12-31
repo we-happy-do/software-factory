@@ -231,13 +231,14 @@ class PendingConflictReviewCompensation(SerializableModel):
 @dataclass
 class ActiveAgentRef(SerializableModel):
     agent_id: str
-    state: State
+    state: State | None
     substep: VerifySubstep | None = None
     round_num: int = 1
     provider: str = ""
     result_path: str = ""
     launched_at: str = ""
     dispatch_token: str | None = None
+    legacy_stage_label: str | None = None
 
 
 @dataclass
@@ -273,12 +274,29 @@ class PaseoWorkspace(SerializableModel):
 @dataclass
 class PendingDispatch(SerializableModel):
     token: str
-    stage: State
+    stage: State | None
     substep: VerifySubstep | None
     round_num: int
     provider: str
     result_path: str
     receipt_agent_id: str | None = None
+    legacy_stage_label: str | None = None
+
+
+def _normalize_terminal_dispatch(raw: Any, *, state_key: str) -> Any:
+    if not isinstance(raw, Mapping):
+        return raw
+    out = dict(raw)
+    st_val, sub_val = out.get(state_key), out.get("substep")
+    if isinstance(st_val, str) and st_val not in _STATE_VALUES:
+        if not out.get("legacy_stage_label"):
+            out["legacy_stage_label"] = st_val.lower()
+        out[state_key] = None
+    if isinstance(sub_val, str) and sub_val not in _VERIFY_SUBSTEP_VALUES:
+        if not out.get("legacy_stage_label") and st_val in {State.VERIFYING.value, State.REVERIFYING.value}:
+            out["legacy_stage_label"] = "verifying_audit"
+        out["substep"] = None
+    return out
 
 
 @dataclass
@@ -349,10 +367,18 @@ class RunState(SerializableModel):
             esc = normalized.get("escalation")
             if isinstance(esc, Mapping) and isinstance(esc.get("paused_from_state"), str) and esc["paused_from_state"] not in _STATE_VALUES:
                 normalized["escalation"] = {**esc, "paused_from_state": None}
+            if "active_agent" in normalized:
+                normalized["active_agent"] = _normalize_terminal_dispatch(normalized["active_agent"], state_key="state")
+            if "pending_dispatch" in normalized:
+                normalized["pending_dispatch"] = _normalize_terminal_dispatch(normalized["pending_dispatch"], state_key="stage")
             return super().from_dict(normalized)
         st = super().from_dict(data)
         if st.escalation is not None and st.escalation.paused_from_state is None:
             raise ValueError("Field 'escalation.paused_from_state' does not allow None for non-terminal state")
+        if st.active_agent is not None and (st.active_agent.state is None or st.active_agent.legacy_stage_label is not None):
+            raise ValueError("Field 'active_agent.state' does not allow legacy/None value for non-terminal state")
+        if st.pending_dispatch is not None and (st.pending_dispatch.stage is None or st.pending_dispatch.legacy_stage_label is not None):
+            raise ValueError("Field 'pending_dispatch.stage' does not allow legacy/None value for non-terminal state")
         return st
 
     def dispatch_matches(self, stage: State | None) -> bool:

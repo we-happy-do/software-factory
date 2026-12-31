@@ -242,7 +242,7 @@ def workspace_status(state: RunState) -> dict[str, Any] | None:
     return {
         **{k: getattr(binding, k, None) for k in fields},
         "pending_dispatch": {
-            "stage": pending.stage.value, "round_num": pending.round_num,
+            "stage": pending.stage.value if pending.stage else None, "round_num": pending.round_num,
             "substep": pending.substep.value if pending.substep else None,
         } if pending else None,
     }
@@ -255,7 +255,7 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -
         if st.escalation else None
     )
     act = (
-        {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num}
+        {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value if st.active_agent.state else None, "round_num": st.active_agent.round_num}
         if st.active_agent else None
     )
     execution = describe_execution(st)

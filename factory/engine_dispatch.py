@@ -66,8 +66,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _labels(run_id: str, stage: State, substep: VerifySubstep | None, number: int) -> dict[str, str]:
-    return {"factory_run": run_id, "factory_stage": stage_config_key(stage, substep), "factory_round": str(number)}
+def _labels(
+    run_id: str,
+    stage: State | None,
+    substep: VerifySubstep | None,
+    number: int,
+    *,
+    stage_label: str | None = None,
+) -> dict[str, str]:
+    if stage_label is None:
+        if stage is None:
+            raise ValueError("Missing stage for Paseo agent labels")
+        stage_label = stage_config_key(stage, substep)
+    return {"factory_run": run_id, "factory_stage": stage_label, "factory_round": str(number)}
 
 
 def _inspect(runner: AgentRunner, aid: str) -> AgentStatus:
@@ -100,7 +111,8 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
             if len(matches) != 1 or matches[0].id in binding.agent_ids:
                 raise _uncertain(state)
             active = ActiveAgentRef(matches[0].id, pending.stage, pending.substep, pending.round_num,
-                                    pending.provider, pending.result_path, _utc_now_iso())
+                                    pending.provider, pending.result_path, _utc_now_iso(),
+                                    legacy_stage_label=pending.legacy_stage_label)
         elif active and active.agent_id in binding.agent_ids:
             matches = [a for a in agents if a.id == active.agent_id]
             if len(matches) != 1:
@@ -108,7 +120,8 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
         else:
             raise _uncertain(state)
         agent = matches[0]
-        labels = _labels(state.run_id, active.state, active.substep, active.round_num)
+        labels = _labels(state.run_id, active.state, active.substep, active.round_num,
+                         stage_label=active.legacy_stage_label)
         allow_background = (
             agent.status.lower() in {"idle", "completed"}
             and _has_valid_result_json(active.result_path)
