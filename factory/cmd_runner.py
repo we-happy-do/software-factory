@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -45,6 +46,58 @@ def _set_pdeathsig() -> None:
             ctypes.CDLL(None).prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0)
 
 
+def _wait_for_leader_exit(proc: subprocess.Popen, timeout: float | None) -> bool:
+    """Wait until the process-group leader exits without reaping it when supported.
+
+    Returns True if the leader exited and has not been reaped yet (PGID still pinned),
+    or False if the platform fell back to ``proc.wait()``.
+    """
+    deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is not None:
+        try:
+            pidfd = pidfd_open(proc.pid, 0)
+        except OSError:
+            pidfd = None
+        if pidfd is not None:
+            try:
+                while True:
+                    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    try:
+                        ready, _, _ = select.select([pidfd], [], [], remaining)
+                    except InterruptedError:
+                        continue
+                    if ready:
+                        return True
+                    raise subprocess.TimeoutExpired(proc.args, timeout if timeout is not None else 0.0)
+            finally:
+                os.close(pidfd)
+
+    waitid = getattr(os, "waitid", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if waitid is not None and wnowait is not None and wnohang is not None:
+        delay = 0.001
+        while True:
+            try:
+                info = waitid(os.P_PID, proc.pid, os.WEXITED | wnowait | wnohang)
+            except ChildProcessError:
+                return False
+            if info is not None:
+                return True
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(proc.args, timeout if timeout is not None else 0.0)
+                time.sleep(min(delay, remaining))
+            else:
+                time.sleep(delay)
+            delay = min(delay * 2, 0.02)
+
+    proc.wait(timeout=timeout)
+    return False
+
+
 class CancellableCommand:
     """Run a command in its own process group with cancellation and timeout cleanup."""
 
@@ -81,18 +134,43 @@ class CancellableCommand:
                     _kill_process_group(proc.pid)
                     raise InterruptedError("command cancelled during launch")
                 self._pgid = proc.pid
+            chunks: list[str] = []
+
+            def _drain_stdout() -> None:
+                if proc.stdout is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        chunks.append(proc.stdout.read())
+
+            reader = threading.Thread(target=_drain_stdout, daemon=True)
+            reader.start()
+            reaped = False
             try:
-                output, _ = proc.communicate(timeout=timeout)
-                return subprocess.CompletedProcess(cmd, proc.returncode, "", output)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc.pid)
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    proc.communicate(timeout=5)
-                raise
-            finally:
-                _kill_process_group(proc.pid)
+                unreaped = _wait_for_leader_exit(proc, timeout)
                 with self._lock:
                     self._pgid = None
+                if unreaped:
+                    _kill_process_group(proc.pid)
+                rc = proc.wait()
+                reaped = True
+                reader.join(timeout=5)
+                return subprocess.CompletedProcess(cmd, rc, "", "".join(chunks))
+            except subprocess.TimeoutExpired:
+                with self._lock:
+                    self._pgid = None
+                _kill_process_group(proc.pid)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                    reaped = True
+                reader.join(timeout=5)
+                raise
+            finally:
+                with self._lock:
+                    self._pgid = None
+                if not reaped:
+                    _kill_process_group(proc.pid)
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+                reader.join(timeout=5)
 
 
 @dataclass(frozen=True)
@@ -273,7 +351,12 @@ def run_logged_command(
                     thread = threading.Thread(target=_notify_started, args=(on_started, proc.pid))
                     thread.start()
                     observer = thread
-            returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            unreaped = _wait_for_leader_exit(proc, max(0.0, deadline - time.monotonic()))
+            with _ACTIVE_PGIDS_LOCK:
+                _ACTIVE_PGIDS.discard(proc.pid)
+            if unreaped:
+                _kill_process_group(proc.pid)
+            returncode = proc.wait()
         except OSError as exc:
             returncode = 126 if isinstance(exc, PermissionError) else 127
             marker = f"\n[factory:cmd_runner] Failed to execute command {cmd[0]!r}: {exc}\n"
@@ -283,6 +366,8 @@ def run_logged_command(
             timed_out = True
             returncode = 124
             if proc is not None:
+                with _ACTIVE_PGIDS_LOCK:
+                    _ACTIVE_PGIDS.discard(proc.pid)
                 _kill_process_group(proc.pid)
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=5)
@@ -290,7 +375,9 @@ def run_logged_command(
             log_file.write(marker.encode("utf-8"))
             log_file.flush()
         except BaseException:
-            if proc is not None and proc.poll() is None:
+            if proc is not None and proc.returncode is None:
+                with _ACTIVE_PGIDS_LOCK:
+                    _ACTIVE_PGIDS.discard(proc.pid)
                 _kill_process_group(proc.pid)
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=5)

@@ -646,6 +646,18 @@ time.sleep(10)
             time.sleep(0.6)
             self.assertEqual(log.read_text().splitlines(), ["started"])
 
+    def test_wrapper_exit_reaps_descendant_holding_stdout_and_preserves_rc(self):
+        from factory.cmd_runner import CancellableCommand
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "events"
+            script = 'echo leader; (sleep 5; echo stale > "$1") & exit 5'
+            result = CancellableCommand().run(["sh", "-c", script, "wrapper", str(log)], timeout=1.5)
+            self.assertEqual(result.returncode, 5)
+            self.assertIn("leader", result.stderr)
+            time.sleep(0.2)
+            self.assertFalse(log.exists())
+
     def test_guarded_sender_without_deadline_can_finish(self):
         from factory.cmd_runner import CancellableCommand
 
