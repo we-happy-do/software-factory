@@ -788,7 +788,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 self.assertIn(label if i < 16 else "已合入", msg.splitlines()[0])
                 used = [0, int(i >= 3), int(i >= 7), int(i >= 11), 0]
                 for name, count, limit in zip(("开发返工", "审查返工", "本地修复", "CI 修复", "变基"),
-                                              used, (2, 3, 2, 2, 2), strict=True):
+                                              used, (2, 2, 2, 2, 2), strict=True):
                     self.assertIn(f"| {name} | {count} / {limit} |", msg)
 
     def test_e2e_crash_recovery_reuses_active_agent_without_relaunch(self) -> None:
@@ -3408,7 +3408,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             paused_verify = engine.run_until_pause()
             self.assertEqual(local_fix_calls, 1)
             self.assertIn("| 变基后复验 | 🔄", runner.sent_messages[before][1])
-            self.assertIn("| 审查返工 | 0 / 3 |", runner.sent_messages[before][1])
+            self.assertIn("| 审查返工 | 0 / 2 |", runner.sent_messages[before][1])
             self.assertEqual(paused_verify.state, State.ESCALATED)
             assert paused_verify.escalation is not None
             self.assertEqual(paused_verify.escalation.code, "BUDGET_EXHAUSTED")
@@ -3440,8 +3440,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
             resumed_ok = apply_resume(paused_push, repo_cfg)
             store.save_state(resumed_ok)
             paused_in_review = engine.run_until_pause()
-            self.assertIn("| 审查返工 | 0 / 3 |", runner.sent_messages[-3][1])
-            self.assertIn("| 审查返工 | 0 / 4 |", runner.sent_messages[-2][1])
+            self.assertIn("| 审查返工 | 0 / 2 |", runner.sent_messages[-3][1])
+            self.assertIn("| 审查返工 | 0 / 3 |", runner.sent_messages[-2][1])
             self.assertEqual(paused_in_review.state, State.ESCALATED)
             assert paused_in_review.escalation is not None
             self.assertEqual(paused_in_review.escalation.code, "RUNNER_UNAVAILABLE")

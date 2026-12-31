@@ -108,8 +108,9 @@ def _stage_specific_contract(
             "- 对照冻结设计文档与验收标准，判定可见界面是否符合预期：通过填 `status: \"passed\"`；发现缺陷填 `status: \"failed\"` 并在 `defects` 列出具体问题；需人工确认填 `status: \"needs_human\"` 与 `needs_human_reason`。",
         ]
     if stage == State.REVIEWING:
+        intent_file_arg = shlex.quote(intake.design.spec_path.strip())
         return [
-            f"- 针对 PR #{state.pr_number}（head_sha={state.head_sha or 'unknown'}）完整执行 CSR 图增强两阶段审查（CSR 路径：`{repo_cfg.csr_home}`）。",
+            f"- 针对 PR #{state.pr_number}（head_sha={state.head_sha or 'unknown'}）完整执行 CSR 图增强两阶段审查（CSR 路径：`{repo_cfg.csr_home}`）；调用 `code-swarm-review preflight` 时必须传入 `--intent-file {intent_file_arg}`，将冻结设计稿作为业务诉求注入 CSR。",
             "- 完成后将 `csr_run_dir`、`final_json_path`、`publish_json_path` 写入 `result_path` 退出；若确需人工决策（如发布权限受限），写 `status: \"needs_human\"` 与 `needs_human_reason` 退出；严禁直接合并或改写分支提交。",
         ]
     if stage == State.RESOLVING:

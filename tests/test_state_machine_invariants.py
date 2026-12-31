@@ -1060,15 +1060,19 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertIn("tier_b", visual_brief)
 
         # Verify default CSR skill names are csr-swarm-review / csr-pr-comment-resolver
+        review_intake = _make_intake(frozen=True)
         default_rev = render_stage_brief(
             stage=State.REVIEWING,
             substep=None,
-            intake=_make_intake(frozen=True),
+            intake=review_intake,
             state=_make_state_in_reviewing(),
             repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
             result_path="/tmp/run/results/review-default.json",
         )
         self.assertIn("csr-swarm-review", default_rev)
+        self.assertIn("code-swarm-review preflight", default_rev)
+        self.assertIn(f"--intent-file {review_intake.design.spec_path}", default_rev)
+        self.assertEqual(BudgetsConfig().max_review_rounds, 2)
 
         # Verify intake skill override replaces csr-* (and csr::*) cleanly without duplicates
         override_intake = _make_intake(

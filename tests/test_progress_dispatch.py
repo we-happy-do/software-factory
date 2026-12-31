@@ -181,7 +181,7 @@ class DispatchTests(unittest.TestCase):
                 rows.extend(f"| {label} | ⏳ 待完成 |" for label in pending[[0, 1, 3, 4, 4, 5][i]:])
                 self.assertEqual(msg.split("| --- | --- |")[1].strip().splitlines()[0:-2], rows)
                 self.assertEqual(msg.split("| --- | --- |")[2].strip().split("\n\n")[0].splitlines(), [
-                    "| 开发返工 | 0 / 2 |", "| 审查返工 | 0 / 3 |", "| 本地修复 | 0 / 2 |",
+                    "| 开发返工 | 0 / 2 |", "| 审查返工 | 0 / 2 |", "| 本地修复 | 0 / 2 |",
                     "| CI 修复 | 0 / 2 |", "| 变基 | 0 / 2 |",
                 ])
 

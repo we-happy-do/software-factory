@@ -147,7 +147,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <downstream_
      - **仅上游进入 `MERGED` 才会解锁下游**；若上游处于 `WAITING_HUMAN`、`ESCALATED` 或 `ABORTED`，下游将保持 `QUEUED`，可通过 `queue status` 查看 `blocking_runs` 与 `root_blockers` 定位直接与根因阻塞源。
      - **显式依赖原则**：使用 `--after` 时必须明确说明下游依赖上游的**具体产物、代码变更或接口契约**；**严禁**仅因任务属于同一批次、指向同一仓库或为了错峰执行而添加 `--after` 串联。
      - **并发配额与同仓合入锁**　独立任务可并发投递。默认总权重 `max_concurrent_runs=6`，单项 `weight=1`，空载允许单个超重任务启动。同规范仓默认 `max_concurrent_runs_per_repo=2`，同仓 `MERGING` 由文件锁严格串行（一次 1 个），同 `concurrency_group` 任务在调度层全程互斥。历史配置中的旧并发字段自动宽容忽略。
-   - **默认阶段超时与优先级规则**：共享模板 `config/repos.example.json` 默认设置 `defaults.runner.stage_overrides.implementing.timeout_sec=5400`（90 分钟），其余阶段沿用全局 `defaults.runner.stage_timeout_sec=1800`（30 分钟），同时保持 `defaults.csr.max_review_rounds=3`。注意：**只修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`**；用户配置（`~/.config/software-factory/repos.json`）或仓级 `.factory/repo.json` 中已有的更高优先级阶段值继续生效（若要在更高层回退使用全局超时，需显式配置 `timeout_sec: null`）。
+   - **默认阶段超时与优先级规则**：共享模板 `config/repos.example.json` 默认设置 `defaults.runner.stage_overrides.implementing.timeout_sec=5400`（90 分钟），其余阶段沿用全局 `defaults.runner.stage_timeout_sec=1800`（30 分钟），同时保持 `defaults.csr.max_review_rounds=2`。注意：**只修改全局 `stage_timeout_sec` 不会覆盖单阶段 `stage_overrides.<stage>.timeout_sec`**；用户配置（`~/.config/software-factory/repos.json`）或仓级 `.factory/repo.json` 中已有的更高优先级阶段值继续生效（若要在更高层回退使用全局超时，需显式配置 `timeout_sec: null`）。
 
 6. **内置轻量监督与崩溃自愈**：`run --detach`（及队列接力拉起）会先启动零轮询轻量监督进程（记录于 `<run_dir>/supervisor.pid`），阻塞等待子 worker（`<run_dir>/worker.pid`）退出：
    - 若引擎循环内发生未捕获异常，引擎自身落盘 `<run_dir>/logs/runtime-error.log` 并自动熔断为 `ESCALATED`（`RUNTIME_ERROR`）；

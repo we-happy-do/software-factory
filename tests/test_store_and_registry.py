@@ -637,7 +637,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
                 self.assertEqual(layer1_cfg.runner.stage_timeout_sec, 1800)
-                self.assertEqual(layer1_cfg.budgets.max_review_rounds, 3)
+                self.assertEqual(layer1_cfg.budgets.max_review_rounds, 2)
                 self.assertEqual(layer1_cfg.runner.default_thinking, "medium")
                 self.assertEqual(layer1_cfg.runner.stage_overrides["implementing"], {"timeout_sec": 5400})
 
