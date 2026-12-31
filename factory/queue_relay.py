@@ -15,9 +15,9 @@ from factory import watchdog
 from factory.caller_title import sync_caller_title
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
 from factory.queue_models import (
-    DispatchPlan,
     QueueRegistryEntry,
     QueueRunSnapshot,
+    QueueStatusSnapshot,
     QueueValidationError,
 )
 from factory.queue_policy import CapacityTracker
@@ -140,32 +140,31 @@ def register_and_validate_dependencies(
 def _dispatch_locked(
     qstore: QueueStore, defaults_queue: QueueConfig, repo_configs: dict[str, RepoConfig], config_path: Path | None,
     *, exclude_run_ids: frozenset[str] = frozenset(),
-) -> tuple[list[dict[str, Any]], DispatchPlan, dict[str, Exception]]:
+) -> tuple[list[dict[str, Any]], QueueStatusSnapshot, dict[str, Exception]]:
     """Evaluate queue and spawn eligible workers while holding `scheduler.lock`."""
     snapshots, ambiguous_ids = qstore.discover_runs(repo_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo)
     _qrh.mark_live_supervisors(snapshots, exclude_run_ids=exclude_run_ids)
-    plan = _qs.evaluate_queue_and_plan(
+    status = _qs.evaluate_queue_and_plan(
         snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
         max_concurrent_runs_per_repo=defaults_queue.max_concurrent_runs_per_repo,
         ambiguous_ids=ambiguous_ids, exclude_run_ids=exclude_run_ids,
-    )
-    by_id = {snap.run_id: snap for snap in snapshots if snap.run_id not in ambiguous_ids}
+    ).status
     dispatched: list[dict[str, Any]] = []
     dispatch_errors: dict[str, Exception] = {}
-    for run_id in dict.fromkeys(plan.dispatch_run_ids):
-        if run_id in ambiguous_ids or run_id not in by_id:
+    for item in status.queued:
+        if not item.eligible or item.run_id in ambiguous_ids:
             continue
-        snap, run_dir = by_id[run_id], Path(by_id[run_id].run_dir)
+        run_dir = Path(item.run_dir)
         try:
-            _qrh.upsert_registry_preserving_dispatch(qstore, run_id=snap.run_id, repo_name=snap.repo_name, run_dir=run_dir)
+            _qrh.upsert_registry_preserving_dispatch(qstore, run_id=item.run_id, repo_name=item.repo, run_dir=run_dir)
             pid, log_path = spawn_detached_worker(run_dir, config_path)
-            qstore.mark_dispatched(run_id, pid, _qrh.utc_now_iso())
-            dispatched.append({"run_id": snap.run_id, "repo": snap.repo_name, "pid": pid, "log_path": str(log_path), "run_dir": snap.run_dir})
+            qstore.mark_dispatched(item.run_id, pid, _qrh.utc_now_iso())
+            dispatched.append({"run_id": item.run_id, "repo": item.repo, "pid": pid, "log_path": str(log_path), "run_dir": item.run_dir})
         except (QueueValidationError, OSError) as exc:
-            dispatch_errors[run_id] = exc
+            dispatch_errors[item.run_id] = exc
             with contextlib.suppress(OSError):
                 RunStore(run_dir).write_log("relay-error.log", f"dispatch spawn failed: {type(exc).__name__}: {exc}\n")
-    return dispatched, plan, dispatch_errors
+    return dispatched, status, dispatch_errors
 
 
 def _validate_enqueue_target(
@@ -268,23 +267,23 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
             qstore.mark_dispatched(item.state.run_id, pid, _qrh.utc_now_iso())
             dispatched.append({"run_id": item.state.run_id, "repo": item.state.repo_name, "pid": pid, "log_path": str(log_path), "run_dir": str(item.store.run_dir)})
 
-        queued_dispatched, plan, dispatch_errors = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
+        queued_dispatched, status, dispatch_errors = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path)
         dispatched.extend(queued_dispatched)
         dispatched_by_id = {d["run_id"]: d for d in dispatched}
+        queued_by_id = {q.run_id: q for q in status.queued}
 
         for item in prepared:
             rid = item.state.run_id
-            if item.is_queueable and rid not in dispatched_by_id and rid in plan.blocked_reasons:
-                reason = plan.blocked_reasons[rid]
-                if item.state.queue_block_reason != reason:
-                    with contextlib.suppress(RunLockError, StoreCorruptionError, OSError), item.store.acquire_lock():
-                        cur_st = item.store.load_state()
-                        if cur_st.state == State.QUEUED and cur_st.updated_at == item.state.updated_at:
-                            cur_st.queue_block_reason, cur_st.updated_at = reason, _qrh.utc_now_iso()
-                            item.store.save_state(cur_st)
-                            item.state = cur_st
+            qv = queued_by_id.get(rid)
+            reason = None if qv is None or qv.eligible else qv.blocking_reason
+            if item.is_queueable and rid not in dispatched_by_id and reason is not None and item.state.queue_block_reason != reason:
+                with contextlib.suppress(RunLockError, StoreCorruptionError, OSError), item.store.acquire_lock():
+                    cur_st = item.store.load_state()
+                    if cur_st.state == State.QUEUED and cur_st.updated_at == item.state.updated_at:
+                        cur_st.queue_block_reason, cur_st.updated_at = reason, _qrh.utc_now_iso()
+                        item.store.save_state(cur_st)
+                        item.state = cur_st
 
-        queued_by_id = {q.run_id: q for q in plan.status.queued}
         if single_mode and len(prepared) == 1:
             target, rid = prepared[0], prepared[0].state.run_id
             if (dispatch_exc := dispatch_errors.get(rid)) is not None:
@@ -292,12 +291,13 @@ def enqueue_and_dispatch(run_dirs: Sequence[Path], *, after_refs: Sequence[str],
             if (rec := dispatched_by_id.get(rid)) is not None:
                 return {"ok": True, "run_id": rid, "run_dir": str(target.store.run_dir), "pid": rec["pid"], "log_path": rec["log_path"], "state": target.state.state.value, "queued": False}
             qv = queued_by_id.get(rid)
-            return {"ok": True, "run_id": rid, "run_dir": str(target.store.run_dir), "state": State.QUEUED.value, "queued": True, "blocking_reason": qv.blocking_reason if qv else plan.blocked_reasons.get(rid), "blocking_runs": qv.blocking_runs if qv else [], "dispatched": dispatched}
+            return {"ok": True, "run_id": rid, "run_dir": str(target.store.run_dir), "state": State.QUEUED.value, "queued": True, "blocking_reason": qv.blocking_reason if qv else None, "blocking_runs": qv.blocking_runs if qv else [], "dispatched": dispatched}
 
         enqueued_ids = [item.state.run_id for item in prepared]
+        enqueued_set = set(enqueued_ids)
         queued_summary = [
             {"run_id": q.run_id, "repo": q.repo, "blocking_reason": q.blocking_reason, "blocking_runs": q.blocking_runs}
-            for q in plan.status.queued if q.run_id in set(enqueued_ids) and q.run_id not in dispatched_by_id
+            for q in status.queued if q.run_id in enqueued_set and q.run_id not in dispatched_by_id
         ]
         return {"ok": True, "enqueued": enqueued_ids, "dispatched": dispatched, "queued": queued_summary}
 
@@ -383,8 +383,8 @@ def trigger_dispatch(*, config_path: Path | None, clear_run_id: str | None = Non
     with qstore.acquire_scheduler_lock():
         for rid in clear_ids:
             qstore.clear_dispatched(rid)
-        dispatched, plan, _ = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path, exclude_run_ids=frozenset(clear_ids))
-        return {"ok": True, "dispatched": dispatched, "queued_count": max(0, plan.status.queued_count - len(dispatched)), "running_count": plan.status.running_count + len(dispatched)}
+        dispatched, status, _ = _dispatch_locked(qstore, defaults_queue, repo_configs, config_path, exclude_run_ids=frozenset(clear_ids))
+        return {"ok": True, "dispatched": dispatched, "queued_count": max(0, status.queued_count - len(dispatched)), "running_count": status.running_count + len(dispatched)}
 
 
 def attach_dependencies_locked(store: RunStore, after_refs: Sequence[str], *, config_path: Path | None, expected_states: set[State] | None = None, require_satisfied: bool = False) -> list[str]:

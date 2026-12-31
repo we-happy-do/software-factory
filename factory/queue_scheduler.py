@@ -224,17 +224,11 @@ def trace_dependency_blockers(
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str | None, list[str], list[DependencyBlocker]]:
     """Recursively trace direct and transitive dependency blockers."""
-    direct_unsatisfied: list[str] = []
-    for dep_id in depends_on:
-        if ambiguous_ids and dep_id in ambiguous_ids:
-            if dep_id not in direct_unsatisfied:
-                direct_unsatisfied.append(dep_id)
-            continue
-        dep = by_id.get(dep_id)
-        if dep is not None and dep.corrupt_error is None and dep.state == State.MERGED:
-            continue
-        if dep_id not in direct_unsatisfied:
-            direct_unsatisfied.append(dep_id)
+    direct_unsatisfied = [
+        dep_id for dep_id in dict.fromkeys(depends_on)
+        if (ambiguous_ids and dep_id in ambiguous_ids)
+        or not ((dep := by_id.get(dep_id)) is not None and dep.corrupt_error is None and dep.state == State.MERGED)
+    ]
     if not direct_unsatisfied:
         return None, [], []
 
@@ -305,16 +299,6 @@ def trace_dependency_blockers(
     return reason, direct_unsatisfied, root_blockers
 
 
-def _trace_dependency_blockers(
-    cand: QueueRunSnapshot,
-    by_id: Mapping[str, QueueRunSnapshot],
-    ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
-) -> tuple[str | None, list[str], list[DependencyBlocker]]:
-    return trace_dependency_blockers(
-        cand.depends_on, by_id, self_run_id=cand.run_id, ambiguous_ids=ambiguous_ids
-    )
-
-
 def evaluate_queue_and_plan(
     runs: Sequence[QueueRunSnapshot],
     *,
@@ -331,13 +315,14 @@ def evaluate_queue_and_plan(
     amb_set, excl_set = set(ambiguous_ids or ()), set(exclude_run_ids)
     by_id: dict[str, QueueRunSnapshot] = {r.run_id: r for r in runs}
 
-    running_views: list[dict[str, Any]] = []
-    for r in tracker.running_runs:
-        running_views.append({
+    running_views: list[dict[str, Any]] = [
+        {
             "run_id": r.run_id, "repo": r.repo_name, "repo_identity": effective_repo_key(r),
             "state": r.state.value, "weight": max(1, r.weight),
             "concurrency_group": r.concurrency_group, "run_dir": r.run_dir,
-        })
+        }
+        for r in tracker.running_runs
+    ]
 
     candidates = sorted(
         (
@@ -348,33 +333,27 @@ def evaluate_queue_and_plan(
         key=fifo_key,
     )
 
-    dispatch_run_ids: list[str] = []
-    blocked_reasons: dict[str, str] = {}
     queued_views: list[QueueItemView] = []
-    blocker_meta: dict[str, DependencyBlocker] = {}
-    blocker_affected: dict[str, set[str]] = {}
+    blockers: dict[str, tuple[DependencyBlocker, set[str]]] = {}
 
     for cand in candidates:
-        cand_weight = max(1, cand.weight)
-        dep_reason, dep_blocking_runs, root_blockers = _trace_dependency_blockers(cand, by_id, ambiguous_ids)
+        dep_reason, dep_blocking_runs, root_blockers = trace_dependency_blockers(
+            cand.depends_on, by_id, self_run_id=cand.run_id, ambiguous_ids=ambiguous_ids,
+        )
         for rb in root_blockers:
             if rb.state in _AGGREGATED_BLOCKER_STATES:
-                blocker_meta.setdefault(rb.run_id, rb)
-                blocker_affected.setdefault(rb.run_id, set()).add(cand.run_id)
+                blockers.setdefault(rb.run_id, (rb, set()))[1].add(cand.run_id)
 
         eligible, blocking_reason, blocking_runs = tracker.check_admission(
             cand, dep_reason=dep_reason, dep_blockers=dep_blocking_runs, ambiguous=(cand.run_id in amb_set),
         )
         if eligible:
-            dispatch_run_ids.append(cand.run_id)
             tracker.reserve(cand)
-        elif blocking_reason is not None:
-            blocked_reasons[cand.run_id] = blocking_reason
 
         queued_views.append(
             QueueItemView(
                 run_id=cand.run_id, repo=cand.repo_name, state=cand.state.value,
-                depends_on=list(cand.depends_on), weight=cand_weight,
+                depends_on=list(cand.depends_on), weight=max(1, cand.weight),
                 concurrency_group=cand.concurrency_group, eligible=eligible,
                 blocking_reason=blocking_reason, blocking_runs=blocking_runs,
                 root_blockers=root_blockers, queued_at=cand.queued_at,
@@ -385,9 +364,9 @@ def evaluate_queue_and_plan(
     paused_or_failed = [
         PausedOrFailedBlockerView(
             run_id=rb.run_id, repo=rb.repo, state=rb.state, code=rb.code,
-            reason=rb.reason, affected_runs=sorted(blocker_affected[rb.run_id]),
+            reason=rb.reason, affected_runs=sorted(affected),
         )
-        for rb in (blocker_meta[rid] for rid in sorted(blocker_meta))
+        for _, (rb, affected) in sorted(blockers.items())
     ]
     status = QueueStatusSnapshot(
         max_concurrent_runs=max_concurrent_runs, used_weight=tracker.initial_used_weight,
@@ -397,7 +376,7 @@ def evaluate_queue_and_plan(
         max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
         repo_usage=tracker.build_repo_usage(runs),
     )
-    return DispatchPlan(dispatch_run_ids=dispatch_run_ids, blocked_reasons=blocked_reasons, status=status)
+    return DispatchPlan(status=status)
 
 
 def build_queue_status(
@@ -409,26 +388,26 @@ def build_queue_status(
     ambiguous_ids: Mapping[str, Sequence[str]] | None = None,
 ) -> QueueStatusSnapshot:
     """Build queue status snapshot with optional repo filtering preserving global metrics."""
-    plan = evaluate_queue_and_plan(
+    status = evaluate_queue_and_plan(
         runs, max_concurrent_runs=max_concurrent_runs,
         max_concurrent_runs_per_repo=max_concurrent_runs_per_repo,
         ambiguous_ids=ambiguous_ids,
-    )
+    ).status
     if repo_filter is None or not repo_filter.strip():
-        return plan.status
+        return status
     target = repo_filter.strip()
-    running = [item for item in plan.status.running if item["repo"] == target]
-    queued = [item for item in plan.status.queued if item.repo == target]
+    running = [item for item in status.running if item["repo"] == target]
+    queued = [item for item in status.queued if item.repo == target]
     queued_ids = {item.run_id for item in queued}
     blockers = [
-        b for b in plan.status.paused_or_failed_blockers
+        b for b in status.paused_or_failed_blockers
         if b.repo == target or any(aid in queued_ids for aid in b.affected_runs)
     ]
     return QueueStatusSnapshot(
-        max_concurrent_runs=plan.status.max_concurrent_runs, used_weight=plan.status.used_weight,
+        max_concurrent_runs=status.max_concurrent_runs, used_weight=status.used_weight,
         running_count=len(running), queued_count=len(queued),
         blocked_count=sum(1 for item in queued if not item.eligible),
         running=running, queued=queued, paused_or_failed_blockers=blockers,
-        max_concurrent_runs_per_repo=plan.status.max_concurrent_runs_per_repo,
-        repo_usage={k: v for k, v in plan.status.repo_usage.items() if target in v.get("repos", [])},
+        max_concurrent_runs_per_repo=status.max_concurrent_runs_per_repo,
+        repo_usage={k: v for k, v in status.repo_usage.items() if target in v.get("repos", [])},
     )
