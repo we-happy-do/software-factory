@@ -86,7 +86,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 
 ## 步骤二：人工拍板冻结与后台脱离投递（`DESIGN_FROZEN` → `--detach`）
 
-1. 向用户清晰呈现 `<run_dir>/design.md` 核心方案、影响范围与验收标准，**必须等待用户明确批准**后才能冻结设计；未经批准严禁启动后台执行。
+1. 向用户清晰呈现 `<run_dir>/design.md` 核心方案、影响范围与验收标准，**必须等待用户明确批准**后才能冻结设计；未经批准严禁启动后台执行。（若设计较复杂或担心过度设计，冻结前可按需先调用 `factory-simplify` 做一次只读减法审查；该步骤完全可选，不阻塞冻结。）
 2. 获批后依次执行 `freeze` 与 `run --detach`：
 
 ```bash
