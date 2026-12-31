@@ -195,8 +195,6 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_na
 
 ### 2. 恢复暂停或熔断的运行（`resume`）
 
-自建树恢复前核对 `<run_dir>/worktree-owner.json`、原始 Git 管理目录及其随机标记。缺证或身份变化时保留现场，不手工补录、复制标记或用同路径重建树代替原树。旧版无凭证自建树的原 Agent 可原位续接，无法继续新派或自动删除。
-
 获得用户明确决策后，按实际暂停场景组合标志并加 `--detach` 唤醒后台：
 
 - **`WAITING_HUMAN`**（如确认 CSR 分诊表或澄清需求歧义）：使用 `--decision-file` 或 `--note` 原位恢复（不扣减 `review_rounds`）。
@@ -253,9 +251,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
   --reason "<abort reason>"
 ```
 
-已进入 `MERGED` 或 `ABORTED` 且归档或 Git 收尾未完成时，核对原 daemon、工作区归属与成员后执行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>`。此操作只重试清理，不重新派单或合入。回执丢失且工作区已不可见时不能推断成功。核查 `logs/paseo-cleanup.log` 与 `archive_status`，仅 `done` 表示绑定的收尾完成。首次清理在确认自建路径后、停止 Agent 或远端核验前保存 HEAD 与工作树指纹。基线缺失、归属或路径不明、工作树发生变化时保留目录，向用户报告并先备份改动。若 Git 收尾受阻，在工作树运行 `git ls-files --others` 查看全部未跟踪文件。首次清理和重试都会保留含这些文件的工作树，包括基线中已有的忽略项。备份后人工处理，重试不会补录基线，不要手工填入当前值或强制清理。新绑定首次清理与重试均保留尚存的远端分支，请单独报告人工核查。
-
-对已绑定工作树，还请在工作树内运行 `git ls-files -v`，核对小写标记（`assume-unchanged`）或 `S`（`skip-worktree`）。这些标记可能隐藏草稿，首次清理和重试都会保留工作树与标记。请先备份并人工核查，不要批量清除标记。
+已进入 `MERGED` 或 `ABORTED` 且归档或 Git 收尾未完成时，核查 `logs/paseo-cleanup.log` 与 `archive_status` 后执行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>`。此操作只重试清理（归档专属工作区与清理自建 worktree，外部 worktree 始终保留），不重新派单或合入。
 
 ### 4. 死进程巡检与宿主机定时守护（`watchdog`）
 

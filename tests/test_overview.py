@@ -100,15 +100,10 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(self.overview(success=False)["error_code"], "CONFIG_UNAVAILABLE")
 
     def test_pending_after_workspace_cleanup(self):
-        from factory.archive_models import StageArchive
-
-        for rid, decision, status in (("lost", "eligible", "uncertain"), ("held", "held", "pending"),
-                                      ("done", "eligible", "confirmed")):
-            row = StageArchive("id", State.PLANNING, None, 1, "ws", "t", "p", "h", "passed",
-                               "planning", decision=decision, paseo=status)
-            self.create("one", rid, State.MERGED, stage_archives=[row], paseo_workspace=PaseoWorkspace(
-                rid, "target", str(self.base / "one"), "path", "title", archive_status="done"))
-        self.assertEqual({r["run_id"] for r in self.overview("--pending")["runs"]}, {"a", "b", "lost"})
+        for rid, archive_status in (("failed", "failed"), ("done", "done")):
+            self.create("one", rid, State.MERGED, paseo_workspace=PaseoWorkspace(
+                rid, "target", str(self.base / "one"), "path", "title", archive_status=archive_status))
+        self.assertEqual({r["run_id"] for r in self.overview("--pending")["runs"]}, {"a", "b", "failed"})
 
     def test_origin_only_no_fallback(self):
         no_origin = self.overview(origin=" ", success=False)

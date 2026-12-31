@@ -57,7 +57,6 @@ from factory.queue_scheduler import activate_queued_resume
 from factory.reporting import finalize_run_reports_and_notify, log_notify_error
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter
-from factory.stage_archive import decide_archives, reconcile_archives
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -294,8 +293,6 @@ class FactoryEngine(StageDispatcher):
                 if (dispatch is not None and not state.active_agent
                         and isinstance(last, dict) and last.get("event") == "resume"):
                     dispatch.submit(state)
-                if state.state not in TERMINAL_STATES:
-                    reconcile_archives(self.store, self.repo_cfg, state, self.runner)
                 while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                     prev_state, size = state.state, len(state.history)
                     try:
@@ -318,10 +315,7 @@ class FactoryEngine(StageDispatcher):
                             evidence,
                         )
                     self.probe.clear()
-                    decide_archives(state, prev_state, size)
                     self._save_state(state)
-                    if state.state not in TERMINAL_STATES:
-                        reconcile_archives(self.store, self.repo_cfg, state, self.runner)
                     if (dispatch is not None and state.state != prev_state and state.state not in PAUSED_STATES
                             and state.state not in TERMINAL_STATES and len(state.history) > size):
                         last = state.history[-1]

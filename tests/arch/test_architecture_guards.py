@@ -25,7 +25,6 @@ MODULE_LAYERS: dict[str, str] = {
     # L0: Root package, pure domain models, state enum/transitions, Runner & SCM Protocols
     "factory": "L0",
     "factory.model_base": "L0",
-    "factory.archive_models": "L0",
     "factory.concurrency_models": "L0",
     "factory.models": "L0",
     "factory.runner_config": "L0",
@@ -77,7 +76,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.ui_delivery": "L4",
     "factory.engine_workspace": "L4",
     "factory.engine_dispatch": "L4",
-    "factory.stage_archive": "L4",
     "factory.engine_cleanup": "L4",
     "factory.progress_dispatch": "L4",
     "factory.reporting": "L4",

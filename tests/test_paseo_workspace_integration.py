@@ -517,7 +517,7 @@ class LiveTests(unittest.TestCase):
                 repo = RepoConfig(name, str(roots[name]), runner=cfg, desktop_notify=False)
                 return FactoryEngine(store, repo, runner, None).run_until_pause()
 
-            archive_stage = runner.archive_stage
+            archive_orig = runner.archive
             before = set()
             launch_attempts = []
             invoke = subprocess.run
@@ -528,21 +528,13 @@ class LiveTests(unittest.TestCase):
                 return invoke(args, *pos, **kw)
 
             def observe_archive(aid):
-                member, = [a for a in runner.list_agents() if a.id == aid]
-                self.assertIsNone(member.archived_at)
-                disk, = [s for s in (store.load_state() for store in stores)
-                         if s.run_id == member.labels["factory_run"] and s.worktree_path == member.cwd]
-                self.assertEqual(disk.state, State.IMPLEMENTING)
-                row, = disk.stage_archives
-                self.assertEqual((row.agent_id, row.decision, row.paseo), (aid, "eligible", "archiving"))
-                self.assertEqual(json.loads(Path(row.result_path).read_text())["status"], "passed")
                 before.add(aid)
-                return archive_stage(aid)
+                return archive_orig(aid)
 
             with (
                 patch("factory.engine_dispatch.render_stage_brief", _engine_brief),
                 patch.object(runner, "create_project", wraps=runner.create_project) as register,
-                patch.object(runner, "archive_stage", side_effect=observe_archive) as archive,
+                patch.object(runner, "archive", side_effect=observe_archive) as archive,
                 patch.object(subprocess, "run", observe_attempts),
                 patch.object(runner, "send_message", wraps=runner.send_message) as send,
                 ThreadPoolExecutor(3) as pool,
@@ -574,24 +566,20 @@ class LiveTests(unittest.TestCase):
                 ws = workspaces[binding.workspace_id]
                 self.assertEqual(binding.project_id, projects[str(roots[state.repo_name])].id)
                 self.assertEqual((ws.path, ws.title, ws.background), (state.worktree_path, binding.title, False))
-                plan, impl = store.load_state().stage_archives
-                self.assertEqual([plan.agent_id, impl.agent_id], binding.agent_ids)
-                self.assertEqual((plan.paseo, impl.decision), ("confirmed", "held"))
-                self.assertIn(plan.agent_id, before)
-                self.assertTrue(plan.receipt)
-                self.assertEqual(members[plan.agent_id].archived_at, plan.receipt)
-                self.assertIsNone(members[impl.agent_id].archived_at)
-                for row, stage in ((plan, "planning"), (impl, "implementing")):
-                    member = members[row.agent_id]
-                    raw = runner.inspect(row.agent_id).raw
+                plan_id, impl_id = binding.agent_ids
+                self.assertIn(plan_id, before)
+                self.assertIsNotNone(members[plan_id].archived_at)
+                self.assertIsNone(members[impl_id].archived_at)
+                for aid, stage in ((plan_id, "planning"), (impl_id, "implementing")):
+                    member = members[aid]
+                    raw = runner.inspect(aid).raw
                     observed_parent_ids.add(raw["ParentAgentId"])
-                    self.assertEqual((raw["Id"], member.workspace_id), (row.agent_id, ws.id))
-                    self.assertEqual(member.labels["factory_dispatch"], row.token)
+                    self.assertEqual((raw["Id"], member.workspace_id), (aid, ws.id))
                     self.assertEqual(member.labels["factory_stage"], stage)
                     pwd, marker = (store.results_dir / f"{stage}-r1.json.pwd").read_text().splitlines()
                     self.assertEqual({pwd, raw["Cwd"], member.cwd}, {ws.path})
                     self.assertEqual(marker, f"{state.run_id}-{stage.upper()}-1")
-                    print("stage", state.run_id, ws.id, row.agent_id, raw["ParentAgentId"], pwd, row.paseo)
+                    print("stage", state.run_id, ws.id, aid, raw["ParentAgentId"], pwd)
             self.assertEqual(observed_parent_ids, {home_id})
             with patch.dict(os.environ, {"PASEO_AGENT_ID": home_id}):
                 overview = _cli(config, "overview", "--budgets")

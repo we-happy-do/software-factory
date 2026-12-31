@@ -91,13 +91,11 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
             )
     except git_ops.GitError as exc:
         return machine.escalate(state, "WORKSPACE_SETUP_FAILED", str(exc), [str(ctx.store.logs_dir)])
-    ready = machine.on_workspace_ready(
+    return machine.on_workspace_ready(
         state, worktree_path=str(ws.worktree_path), branch=ws.branch,
         created_worktree_by_factory=ws.created_by_factory, base_branch=base,
         initial_tree_fp=git_ops.working_tree_fingerprint(ws.worktree_path), intake=ctx.intake,
     )
-    ready.worktree_receipt_required = ws.created_by_factory
-    return ready
 
 
 def handle_verifying(ctx: StageContext, state: RunState) -> RunState:

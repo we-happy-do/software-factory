@@ -34,8 +34,6 @@ def _observation(path: Path, st: RunState):
 def _cleanup_pending(st: RunState, root: Path) -> bool:
     if st.state not in TERMINAL_STATES:
         return False
-    if any(row.decision == "eligible" and row.paseo != "confirmed" for row in st.stage_archives):
-        return True
     if st.paseo_workspace:
         return st.paseo_workspace.archive_status != "done"
     if st.active_agent or st.pending_dispatch:

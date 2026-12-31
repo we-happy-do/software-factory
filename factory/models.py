@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from factory.archive_models import StageArchive
 from factory.concurrency_models import ConcurrencyMetrics, PhaseWaitState
 from factory.model_base import (
     SerializableModel,
@@ -349,11 +348,8 @@ class RunState(SerializableModel):
     pending_ui_pr_number: int | None = None
     paseo_workspace: PaseoWorkspace | None = None
     pending_dispatch: PendingDispatch | None = None
-    worktree_receipt_required: bool = False
     management_mode: str | None = None
     archive_agent_on_done: bool | None = None
-
-    stage_archives: list[StageArchive] = field(default_factory=list)
     protected_agent_ids: list[str] = field(default_factory=list)
 
     def protects(self, aid: str) -> bool:

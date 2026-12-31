@@ -12,14 +12,12 @@ from factory import git_ops, repo_registry, watchdog
 from factory.engine_concurrency import finalize_interrupted_phase_wait
 from factory.engine_dispatch import _reconcile, _utc_now_iso
 from factory.engine_helpers import slugify_run_id
-from factory.engine_workspace import _checkout, _project, verify_cleanup_binding
+from factory.engine_workspace import verify_cleanup_binding
 from factory.machine import on_aborted
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.paseo_locks import exclusive_lock
-from factory.repo_identity import WorktreeOwner, cleanup_fingerprint
 from factory.runner import AgentRunner
 from factory.runner.paseo import PaseoRunner
-from factory.stage_archive import _check_run, _inventory, _members, reconcile_archives
 from factory.states import TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -39,6 +37,25 @@ def load_run_repo_config(intake: IntakeSpec, config_path: Path | None) -> RepoCo
     return cfg
 
 
+def _check_run(store: RunStore, state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
+    intake = store.load_intake()
+    binding = state.paseo_workspace
+    if (
+        not binding
+        or not isinstance(runner, PaseoRunner)
+        or intake.run_id != state.run_id
+        or store.run_dir.name != state.run_id
+        or Path(intake.target_repo.root).resolve() != Path(cfg.root).resolve()
+        or binding.run_id != state.run_id
+        or binding.path != state.worktree_path
+        or binding.target_key != runner.target_key()
+        or binding.phase != "bound"
+        or not binding.workspace_id
+        or binding.workspace_id != binding.receipt_id
+    ):
+        raise ValueError("Invalid cleanup identity")
+
+
 def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     if not state.active_agent and not state.pending_dispatch:
         return
@@ -48,9 +65,10 @@ def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     verify_cleanup_binding(state, cfg, runner)
     active, inspected = _reconcile(state, runner, stopping=True)
     aid = active.agent_id
+    if state.protects(aid):
+        state.active_agent = state.pending_dispatch = None
+        return
     if inspected.status.lower() in {"initializing", "running"}:
-        verify_cleanup_binding(state, cfg, runner)
-        _checkout(state, cfg)
         runner.stop(aid)
         stopped, inspected = _reconcile(state, runner, stopping=True)
         if stopped.agent_id != aid:
@@ -63,56 +81,25 @@ def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     state.active_agent = state.pending_dispatch = None
 
 
-def _capture_baseline(store: RunStore, state: RunState, cfg: RepoConfig) -> None:
-    """Only the first cleanup can establish evidence, before daemon operations."""
-    binding = state.paseo_workspace
-    if (
-        not state.created_worktree_by_factory
-        or binding.archive_status != "pending"
-        or binding.cleanup_head is not None
-        or binding.cleanup_fingerprint is not None
-    ):
-        return
-    main, wt = _checkout(state, cfg)
-    if str(main) != binding.root or state.branch != f"factory/{slugify_run_id(state.run_id)}":
-        raise ValueError("Unexpected factory checkout identity")
-    binding.cleanup_head, binding.cleanup_fingerprint = (
-        git_ops.current_head_sha(wt),
-        cleanup_fingerprint(wt),
-    )
-    store.save_state(state)
-
-
 def _git_cleanup(state: RunState, cfg: RepoConfig) -> None:
-    root = Path(cfg.root)
+    root = Path(cfg.root).expanduser().resolve()
     if state.worktree_path and state.created_worktree_by_factory:
         wt = Path(state.worktree_path)
-        expected = None
-        owner = WorktreeOwner(root.resolve(), state.run_id, state.branch or "")
         if state.paseo_workspace:
+            expected_wt = root / ".worktrees" / f"factory-{state.run_id}"
             if (
-                wt != root.resolve() / ".worktrees" / f"factory-{state.run_id}"
+                wt != expected_wt
                 or wt.resolve() != wt
                 or state.branch != f"factory/{slugify_run_id(state.run_id)}"
             ):
                 raise ValueError("Redirected worktree")
-            binding = state.paseo_workspace
-            if not binding.cleanup_head or not binding.cleanup_fingerprint:
-                raise ValueError("Missing cleanup baseline")
-            expected = binding.cleanup_head, binding.cleanup_fingerprint
-            if wt.exists():
-                _checkout(state, cfg)
-                if state.state == State.MERGED and git_ops.current_head_sha(wt) != state.head_sha:
-                    raise ValueError("Worktree advanced after merge")
-        git_ops.cleanup_worktree(root, wt, created_by_factory=True, expected=expected, owner=owner)
+        git_ops.cleanup_worktree(root, wt, created_by_factory=True)
     if (
         state.state == State.MERGED
         and cfg.delete_branch_on_merge
         and state.branch
         and (state.created_worktree_by_factory or not state.paseo_workspace)
     ):
-        if state.paseo_workspace and not state.head_sha:
-            raise ValueError("Missing merged head")
         git_ops.delete_merged_branch(
             root,
             state.branch,
@@ -133,31 +120,13 @@ def _failed(store: RunStore, state: RunState, step: str, exc: Exception) -> RunS
             binding.archive_status = "failed"
         binding.error = code
         binding.recovery = (
-            "核对原 daemon、归属、成员和归档结果后执行 python3 -m factory.cli retry-cleanup --run "
+            "清理未完成，请核对日志后执行 python3 -m factory.cli retry-cleanup --run "
             + shlex.quote(str(store.run_dir))
         )
-        if step in {"IDENTITY", "RECHECK"}:
-            binding.recovery = "无法确认归属、工作树路径或活动状态，保留现场。" + binding.recovery
-        if (
-            step == "GIT"
-            and state.created_worktree_by_factory
-            and (not binding.cleanup_head or not binding.cleanup_fingerprint)
-        ):
-            binding.recovery = "缺少首次清理基线，保留工作树，请人工核查，重试不会补录基线。"
-        elif step == "GIT":
-            binding.recovery = (
-                "在工作树中运行 git ls-files --others 列出所有未跟踪文件（含忽略项），"
-                "用 git ls-files -v 核查小写标记（assume-unchanged）和 S（skip-worktree），"
-                "核对 HEAD，先备份用户改动再人工处理。" + binding.recovery
-            )
-        if step == "GIT" and state.state == State.MERGED:
-            binding.recovery = (
-                "请人工核对合入分支，首次清理与重试均保留尚存的远端分支。" + binding.recovery
-            )
         with contextlib.suppress(OSError):
             store.save_state(state)
     with contextlib.suppress(OSError):
-        store.write_log("paseo-cleanup.log", f"{code} ({type(exc).__name__})\n")
+        store.write_log("paseo-cleanup.log", f"{code} ({type(exc).__name__}: {exc})\n")
     return state
 
 
@@ -172,58 +141,23 @@ def finish_cleanup(
     try:
         if binding:
             _check_run(store, state, cfg, runner)
-            if not retry and state.state == State.MERGED:
-                _capture_baseline(store, state, cfg)
             if binding.archive_status != "archived":
                 if binding.archive_status not in {"pending", "failed", "uncertain", "archiving"}:
                     raise ValueError("Unknown archive state")
                 if state.state == State.ABORTED:
+                    step = "STOP"
                     _stop_owned(state, cfg, runner)
                 if state.active_agent or state.pending_dispatch:
                     raise ValueError("Unresolved dispatch")
-                reconcile_archives(store, cfg, state, runner, retry=retry)
-                ws = verify_cleanup_binding(state, cfg, runner)
-                step = "MEMBERS"
-                if ws.status not in {"done", "failed", "attention"}:
-                    raise ValueError("Workspace not settled")
-                members = _members(state, runner, attention=ws.status == "attention", store=store)
-
-                def preflight() -> None:
-                    if ws != verify_cleanup_binding(state, cfg, runner) or members != _inventory(
-                        state, runner
-                    ):
-                        raise ValueError("Membership changed during inspection")
-                    _checkout(state, cfg)
-
                 step = "ARCHIVE"
+                verify_cleanup_binding(state, cfg, runner)
                 binding.archive_status = "archiving"
                 store.save_state(state)
-                runner.archive_workspace(binding.workspace_id, preflight=preflight)
+                runner.archive_workspace(binding.workspace_id)
                 binding.archive_status = "archived"
                 store.save_state(state)
-            step = "RECHECK"
-            if state.pending_dispatch or state.active_agent:
-                raise ValueError("Unresolved dispatch")
-            project = _project(runner.list_projects(), Path(binding.root))
-            if not project or project.id != binding.project_id:
-                raise ValueError("Project identity changed")
-            if Path(binding.path).exists() and str(_checkout(state, cfg)[0]) != binding.root:
-                raise ValueError("Checkout identity changed")
-            members = _members(state, runner, store=store)
-            if any(
-                w.id == binding.workspace_id or str(Path(w.path).resolve()) == binding.path
-                for w in runner.list_workspaces()
-            ):
-                raise ValueError("Workspace still visible")
-            if _inventory(state, runner) != members:
-                raise ValueError("Membership changed before cleanup")
         elif state.pending_dispatch:
             raise ValueError("Missing dispatch binding")
-        elif isinstance(runner, PaseoRunner) and state.created_worktree_by_factory:
-            _checkout(state, cfg)
-            # A creation receipt proves ownership, but cannot replace a cleanup baseline.
-            step = "GIT"
-            raise ValueError("Unbound Paseo worktree has no cleanup baseline")
         step = "GIT"
         _git_cleanup(state, cfg)
         if binding:
@@ -247,24 +181,14 @@ def abort_locked(
         if state.paseo_workspace:
             step = "IDENTITY"
             _check_run(store, state, cfg, runner)
-            try:
-                _capture_baseline(store, state, cfg)
-            except Exception as exc:
-                state.paseo_workspace.cleanup_head = state.paseo_workspace.cleanup_fingerprint = None
-                failure = exc
             step = "STOP"
             _stop_owned(state, cfg, runner)
-            if failure:
-                step = "GIT"
-        elif state.active_agent and isinstance(runner, PaseoRunner):
-            raise ValueError("Legacy active session has no ownership evidence")
-        elif (
-            state.active_agent
-            and not isinstance(runner, PaseoRunner)
-            and not state.pending_dispatch
-            and not state.protects(state.active_agent.agent_id)
-        ):
-            runner.stop(state.active_agent.agent_id)
+        elif state.active_agent and not state.pending_dispatch and not state.protects(state.active_agent.agent_id):
+            if not isinstance(runner, PaseoRunner):
+                runner.stop(state.active_agent.agent_id)
+            else:
+                with contextlib.suppress(Exception):
+                    runner.stop(state.active_agent.agent_id)
     except Exception as exc:
         failure = exc
     finalize_interrupted_phase_wait(
@@ -289,14 +213,22 @@ def retry_cleanup(
         if state.state not in TERMINAL_STATES:
             raise ValueError("retry-cleanup requires MERGED or ABORTED")
         binding = state.paseo_workspace
-        if binding and (binding.archive_status != "done" or state.stage_archives):
+        needs_cleanup = bool(
+            (binding and binding.archive_status != "done")
+            or (
+                not binding
+                and state.created_worktree_by_factory
+                and state.worktree_path
+                and Path(state.worktree_path).exists()
+            )
+        )
+        if needs_cleanup:
             cfg = load_run_repo_config(store.load_intake(), config_path)
             runner = adapters(cfg)[0]
-            if binding.archive_status in {"archived", "done"}:
-                reconcile_archives(store, cfg, state, runner, retry=True)
-            finish_cleanup(store, cfg, state, runner, retry=True)
+            state = finish_cleanup(store, cfg, state, runner, retry=True)
+            binding = state.paseo_workspace
         retained = not binding and state.created_worktree_by_factory and (
-            not state.worktree_path or Path(state.worktree_path).exists()
+            bool(state.worktree_path) and Path(state.worktree_path).exists()
         )
         return {
             "ok": binding.archive_status == "done"
@@ -305,7 +237,7 @@ def retry_cleanup(
             "run_id": state.run_id,
             "state": state.state.value,
             "archive_status": binding.archive_status if binding else None,
-            "recovery": binding.recovery if binding else ("无绑定，保留自建工作树，请人工核查。" if retained else None),
+            "recovery": binding.recovery if binding else ("自建工作树尚未清理完成，请核对日志后重试。" if retained else None),
         }
 
 
