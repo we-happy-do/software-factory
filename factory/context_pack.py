@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 import shlex
 
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.states import State, VerifySubstep
 
 _DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
-    "planning": ["writing-plans"],
     "implementing": ["test-driven-development"],
-    "verifying_audit": ["verification-before-completion"],
     "verifying_visual": ["verification-before-completion"],
     "reviewing": ["csr-swarm-review"],
     "resolving": [
@@ -25,23 +22,6 @@ _DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
 }
 
 _TRUNCATION_SUFFIX = "\n...[truncated]"
-
-REQUIRED_DESIGN_SECTIONS: tuple[str, ...] = (
-    "Intent",
-    "Goals / Non-Goals",
-    "Constraints",
-    "Approaches",
-    "What's Left to the Builder",
-)
-
-_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_H2_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
-
-
-def _normalize_design_heading(title: str) -> str:
-    cleaned = title.rstrip("#").strip()
-    collapsed = " ".join(cleaned.split())
-    return re.sub(r"\s*/\s*", " / ", collapsed)
 
 
 def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
@@ -82,8 +62,6 @@ def stage_config_key(stage: State, substep: VerifySubstep | None = None) -> str:
     """Map a lifecycle stage (and optional VERIFYING substep) to its RepoConfig key."""
     if stage in {State.VERIFYING, State.REVERIFYING} and substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
         return "verifying_visual"
-    if stage == State.VERIFYING or (stage == State.REVERIFYING and substep == VerifySubstep.AUDIT_AND_WIKI):
-        return "verifying_audit"
     return stage.value.lower()
 
 
@@ -117,17 +95,6 @@ def _stage_specific_contract(
     state: RunState,
     repo_cfg: RepoConfig,
 ) -> list[str]:
-    if stage == State.PLANNING:
-        plan_scope = (
-            "- 风险档位 `tier_a`：保持计划短小直白（仅列最小必要改动与验证步骤），严禁为小改动编造冗长拆解。"
-            if intake.risk_tier == "tier_a"
-            else "- 风险档位 `tier_b`：仅聚焦真实高风险边界与最小可行方案，避免提前抽象或引入假想扩展点。"
-        )
-        return [
-            "- 通读冻结设计文档、`AGENTS.md` 与 `docs/wiki/`，在运行目录产出 `plan.md` 与结构化 `plan.json`（含规范常规 `commit_message`）。",
-            plan_scope,
-            "- 无头模式禁止询问 inline 还是 subagent 执行；直接落盘并写入 `result_path` 退出。",
-        ]
     if stage == State.IMPLEMENTING:
         return [
             "- 依据冻结设计文档与验收标准，自主决定是否按需调用 `writing-plans` 等技能梳理步骤；遵循 `test-driven-development`（红灯先行、最小实现）与刚刚好原则完成代码与单测，不为假想需求新增抽象层、跨仓框架或零信任防内鬼协议。",
@@ -139,17 +106,6 @@ def _stage_specific_contract(
             "- 按需取证与视觉巡检：若截图目录已有命令生成的 PNG，逐张查看；若未配置采集命令或需动态补采，可直接复用业务仓现有 Playwright / 浏览器能力拍图并保存为 `.png` 到下方指定的 UI 截图目录。",
             "- 严禁修改或污染业务仓 Git 工作区（所有临时截图只能写入运行目录的 UI 截图目录，严禁 `git commit` 或修改仓内文件）。",
             "- 对照冻结设计文档与验收标准，判定可见界面是否符合预期：通过填 `status: \"passed\"`；发现缺陷填 `status: \"failed\"` 并在 `defects` 列出具体问题；需人工确认填 `status: \"needs_human\"` 与 `needs_human_reason`。",
-        ]
-    if stage == State.VERIFYING:
-        tier_line = (
-            "- 风险档位 `tier_b`（高风险验收清单）：逐项核验核心状态机、权限/数据边界与关键回归测试，并同步更新 `docs/wiki/` 与 `wiki:index`。"
-            if intake.risk_tier == "tier_b"
-            else "- 风险档位 `tier_a`（聚焦验收清单）：逐条核对验收标准与局部回归测试，按需同步 `docs/wiki/` 与 `wiki:index`。"
-        )
-        return [
-            tier_line,
-            "- 信任边界与反过度设计：按本机工程防粗心/防回归标准验收，禁止要求零信任防内鬼/防自批/防伪造重型协议；若发现明显过度设计、重复造轮子、Mock 重复测已有真实集成路径或配套代码远超核心改动，应直接记为缺陷要求精简。",
-            "- 产出校验后的常规提交信息 `commit_message`（用于 PR 标题与提交说明）；严禁 `git commit`、`git push` 或擅自放宽 `ratchet-baseline.json`。",
         ]
     if stage == State.REVIEWING:
         return [
@@ -217,22 +173,6 @@ def _result_schema_for_stage(stage: State, substep: VerifySubstep | None) -> dic
             "defects": ["<可见缺陷说明（若 failed）>"],
             "needs_human_reason": "<reason when status=needs_human else null>",
             "summary": "<concise visual check summary>",
-        }
-    if stage == State.VERIFYING:
-        return {
-            "status": "passed | failed | needs_human",
-            "commit_message": "feat(<scope>): <conventional summary>",
-            "defects": ["<defect description if failed>"],
-            "needs_human_reason": "<reason when status=needs_human else null>",
-            "summary": "<concise audit & wiki summary>",
-        }
-    if stage == State.PLANNING:
-        return {
-            "status": "completed | needs_human",
-            "commit_message": "feat(<scope>): <conventional summary>",
-            "artifacts": ["plan.md", "plan.json"],
-            "needs_human_reason": "<reason when status=needs_human else null>",
-            "summary": "<concise plan summary>",
         }
     return {
         "status": "completed | needs_human | failed",

@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from factory import context_pack, machine
 from factory.cli_parser import register_commands
 from factory.context_pack import render_stage_brief, validate_design_doc
 from factory.engine import FactoryEngine
+from factory.execution import describe_execution
 from factory.git_ops import current_head_sha
-from factory.machine import freeze_design, on_implementing_done, start_planning
+from factory.machine import apply_resume, freeze_design, on_implementing_done, start_planning
 from factory.models import (
     DesignRef,
+    EscalationInfo,
     IntakeSource,
     IntakeSpec,
     RepoConfig,
     RunState,
     TargetRepoRef,
 )
-from factory.progress import _PROGRESS_EDGES
-from factory.states import State, VerifySubstep
+from factory.progress import _PROGRESS_EDGES, build_progress
+from factory.repo_registry import load_repo_config
+from factory.states import ACTIVE_STATES, ALLOWED_TRANSITIONS, State, VerifySubstep
 from tests.test_engine_e2e import (
     StubRunner,
     StubSCM,
@@ -162,3 +167,98 @@ class UnifiedLightweightMainTrackTests(unittest.TestCase):
 
                 self.assertEqual(final.state, State.MERGED)
                 self.assertEqual(launched_stages, ["implementing", "reviewing"])
+
+    def test_zombie_planning_and_audit_states_and_constants_are_physically_removed(self) -> None:
+        self.assertFalse(hasattr(State, "PLANNING"))
+        self.assertFalse(hasattr(VerifySubstep, "AUDIT_AND_WIKI"))
+        self.assertEqual(len(ACTIVE_STATES), 15)
+        self.assertEqual(len(State), 19)
+        self.assertEqual(
+            {s.value for s in VerifySubstep},
+            {"COMMIT_AND_VERIFY", "CAPTURE_AND_CHECK_UI", "GATES"},
+        )
+        self.assertEqual(
+            ALLOWED_TRANSITIONS[State.WORKSPACE_READY],
+            frozenset({State.IMPLEMENTING, State.WAITING_HUMAN, State.ESCALATED, State.ABORTED}),
+        )
+        self.assertFalse(hasattr(machine, "on_planning_done"))
+        self.assertFalse(hasattr(FactoryEngine, "_handle_planning"))
+        self.assertFalse(hasattr(context_pack, "REQUIRED_DESIGN_SECTIONS"))
+        self.assertNotIn("planning", context_pack._DEFAULT_STAGE_SKILLS)
+        self.assertNotIn("verifying_audit", context_pack._DEFAULT_STAGE_SKILLS)
+
+        # Resume to VERIFYING with verify_substep=None defaults to COMMIT_AND_VERIFY
+        paused = RunState(
+            run_id="r-resume-verify",
+            repo_name="demo",
+            state=State.WAITING_HUMAN,
+            verify_substep=None,
+            escalation=EscalationInfo(
+                code="NEEDS_HUMAN",
+                reason="check",
+                paused_from_state=State.VERIFYING,
+            ),
+        )
+        resumed = apply_resume(paused, RepoConfig(name="demo", root="/tmp/demo"))
+        self.assertEqual(resumed.state, State.VERIFYING)
+        self.assertEqual(resumed.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
+
+    def test_example_config_drops_zombie_stage_keys_and_user_config_tolerates_legacy_keys(self) -> None:
+        example_raw = json.loads((REPO_ROOT / "config" / "repos.example.json").read_text(encoding="utf-8"))
+        defaults = example_raw["defaults"]
+        self.assertNotIn("planning", defaults["runner"]["stage_overrides"])
+        self.assertNotIn("verifying_audit", defaults["runner"]["stage_overrides"])
+        self.assertNotIn("planning", defaults["stage_skills"])
+        self.assertNotIn("verifying_audit", defaults["stage_skills"])
+
+        with tempfile.TemporaryDirectory(prefix="sf-legacy-cfg-") as tmp:
+            repo_dir = Path(tmp) / "demo"
+            repo_dir.mkdir()
+            user_cfg = Path(tmp) / "repos.json"
+            user_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "defaults": {
+                            "runner": {
+                                "stage_overrides": {
+                                    "planning": {"thinking": "high"},
+                                    "verifying_audit": {"timeout_sec": 900},
+                                }
+                            },
+                            "stage_skills": {
+                                "planning": ["writing-plans"],
+                                "verifying_audit": ["verification-before-completion"],
+                            },
+                        },
+                        "repos": {"demo": {"root": str(repo_dir)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_repo_config("demo", user_config_path=user_cfg)
+            self.assertEqual(cfg.name, "demo")
+
+    def test_historical_terminal_state_json_with_legacy_planning_history_loads_and_renders(self) -> None:
+        cfg = RepoConfig(name="demo", root="/tmp/demo")
+        for terminal in ("MERGED", "ABORTED"):
+            legacy_dict = {
+                "run_id": f"20260101-000000-legacy-{terminal.lower()}",
+                "repo_name": "demo",
+                "state": terminal,
+                "verify_substep": None,
+                "history": [
+                    {"from": "WORKSPACE_READY", "to": "PLANNING", "event": "start_planning"},
+                    {"from": "PLANNING", "to": "IMPLEMENTING", "event": "planning_done"},
+                    {"from": "IMPLEMENTING", "to": "VERIFYING", "event": "implementing_done"},
+                    {"from": "VERIFYING", "to": "VERIFYING", "event": "verify_substep_done", "substep": "AUDIT_AND_WIKI"},
+                    {"from": "VERIFYING", "to": "PR_OPENING", "event": "verifying_passed"},
+                    {"from": "MERGING", "to": terminal, "event": terminal.lower()},
+                ],
+            }
+            st = RunState.from_dict(legacy_dict)
+            self.assertEqual(st.state.value, terminal)
+            view = build_progress(st, cfg)
+            self.assertTrue(view.summary)
+            exec_view = describe_execution(st)
+            self.assertEqual(exec_view.actor, "terminal")

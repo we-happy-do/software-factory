@@ -139,8 +139,8 @@ class _DummySCM:
 
 class TestStatesAndTransitions(unittest.TestCase):
     def test_state_counts_and_terminal_states(self) -> None:
-        self.assertEqual(len(State), 20)
-        self.assertEqual(len(ACTIVE_STATES), 16)
+        self.assertEqual(len(State), 19)
+        self.assertEqual(len(ACTIVE_STATES), 15)
         self.assertEqual(len(PAUSED_STATES), 2)
         self.assertEqual(len(TERMINAL_STATES), 2)
         self.assertIn(State.QUEUED, ACTIVE_STATES)
@@ -151,7 +151,7 @@ class TestStatesAndTransitions(unittest.TestCase):
 
         self.assertEqual(
             {s.name for s in VerifySubstep},
-            {"AUDIT_AND_WIKI", "COMMIT_AND_VERIFY", "CAPTURE_AND_CHECK_UI", "GATES"},
+            {"COMMIT_AND_VERIFY", "CAPTURE_AND_CHECK_UI", "GATES"},
         )
         self.assertEqual(
             {o.name for o in ReverifyOrigin},
@@ -165,7 +165,7 @@ class TestStatesAndTransitions(unittest.TestCase):
             (State.REVERIFYING, State.PR_OPENING),
             (State.MERGED, State.REVIEWING),
             (State.ABORTED, State.INTAKE),
-            (State.PLANNING, State.PR_OPENING),
+            (State.WORKSPACE_READY, State.PR_OPENING),
             (State.CI_WAITING, State.REVIEWING),
             (State.INTAKE, State.QUEUED),
             (State.DESIGNING, State.QUEUED),
@@ -193,8 +193,7 @@ class TestStatesAndTransitions(unittest.TestCase):
             (State.QUEUED, State.ABORTED),
             (State.WAITING_HUMAN, State.QUEUED),
             (State.ESCALATED, State.QUEUED),
-            (State.WORKSPACE_READY, State.PLANNING),
-            (State.PLANNING, State.IMPLEMENTING),
+            (State.WORKSPACE_READY, State.IMPLEMENTING),
             (State.IMPLEMENTING, State.VERIFYING),
             (State.VERIFYING, State.IMPLEMENTING),
             (State.VERIFYING, State.PR_OPENING),
@@ -244,7 +243,7 @@ class TestModelsAndProtocols(unittest.TestCase):
         state.pending_dispatch = PendingDispatch(
             "token", State.VERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI, 2, "codex", "/result"
         )
-        state.active_agent = ActiveAgentRef("A", State.PLANNING)
+        state.active_agent = ActiveAgentRef("A", State.IMPLEMENTING)
         restored = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
         self.assertEqual(restored, state)
         self.assertIs(restored.pending_dispatch.stage, State.VERIFYING)

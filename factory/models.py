@@ -341,7 +341,7 @@ class RunState(SerializableModel):
             return True
         if active and pending:
             return False
-        step = (self.verify_substep or VerifySubstep.AUDIT_AND_WIKI) if stage == State.VERIFYING else None
+        step = (self.verify_substep or VerifySubstep.COMMIT_AND_VERIFY) if stage == State.VERIFYING else None
         if stage == State.REVERIFYING or step == VerifySubstep.CAPTURE_AND_CHECK_UI:
             cp = self.ui_checkpoint or {}
             if cp.get("stage") != stage.value or cp.get("closed") or cp.get("phase") != "reviewing":

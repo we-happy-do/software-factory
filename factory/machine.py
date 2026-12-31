@@ -19,7 +19,7 @@ _SCOPE_CLEAN_RE = re.compile(r"[^a-z0-9._/-]+")
 _SUCCESS_STATUSES: frozenset[str] = frozenset({"completed", "ok", "passed"})
 _RESUME_EXTRA_HINT = ["Run factory.cli resume --extra-rounds 1 --detach"]
 _RESUME_NOTE_HINT = ["Run factory.cli resume --note '<instruction>' --detach"]
-_NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {VerifySubstep.AUDIT_AND_WIKI: VerifySubstep.COMMIT_AND_VERIFY, VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES, VerifySubstep.GATES: None}
+_NEXT_SUBSTEP: dict[VerifySubstep, VerifySubstep | None] = {VerifySubstep.CAPTURE_AND_CHECK_UI: VerifySubstep.GATES, VerifySubstep.GATES: None}
 
 
 def _record(nxt: RunState, src: State, dst: State, event: str, **extra: Any) -> RunState:
@@ -148,20 +148,6 @@ def start_planning(state: RunState) -> RunState:
     return _transition(state, State.IMPLEMENTING, "fast_track_implementing", expected=State.WORKSPACE_READY)
 
 
-def on_planning_done(state: RunState, *, commit_message: str | None = None, fallback_scope: str | None = None, fallback_title: str = "", tree_fp: str | None = None, status: str = "completed", needs_human_reason: str | None = None, evidence_paths: list[str] | None = None) -> RunState:
-    """Transition PLANNING -> IMPLEMENTING or WAITING_HUMAN."""
-    _require_state(state, State.PLANNING, "on_planning_done")
-    if status.strip().lower() == "needs_human":
-        return _pause_for_human(state, needs_human_reason or "PLANNING stage requested human decision", list(evidence_paths or []), _RESUME_NOTE_HINT)
-    nxt = _transition(state, State.IMPLEMENTING, "planning_done")
-    nxt.pending_human_decision = None
-    if commit_message is not None or fallback_title:
-        nxt.commit_message = validate_commit_message(commit_message, fallback_scope or state.repo_name, fallback_title or state.repo_name)
-    if tree_fp is not None:
-        nxt.last_stage_tree_fp = tree_fp
-    return nxt
-
-
 def escalate(state: RunState, code: str, reason: str, evidence_paths: list[str], *, suggested_actions: list[str] | None = None, conflict_source: str | None = None, conflict_head_sha: str | None = None) -> RunState:
     """Transition any active state -> ESCALATED while recording paused_from_state."""
     armed = rb.arm_conflict_review_compensation(state, source=conflict_source or "merging_conflict", head_sha=conflict_head_sha) if (state.state == State.MERGING and code == "MERGE_CONFLICT") else None
@@ -203,7 +189,7 @@ def on_verifying_step_done(
     ui_evidence_required: bool = False, evidence_paths: list[str] | None = None,
     escalation_code: str | None = None, needs_human_reason: str | None = None,
 ) -> RunState:
-    """Advance VERIFYING along its strict 4-substep sequence or route back to IMPLEMENTING."""
+    """Advance VERIFYING along its strict 3-substep sequence or route back to IMPLEMENTING."""
     _require_state(state, State.VERIFYING, "on_verifying_step_done")
     if state.verify_substep is not None and state.verify_substep != substep:
         raise ValueError(f"Verify substep mismatch: expected {state.verify_substep.value}, got {substep.value}")
@@ -220,7 +206,7 @@ def on_verifying_step_done(
 
     nxt = copy.deepcopy(state)
     nxt.active_agent = None
-    if substep in {VerifySubstep.AUDIT_AND_WIKI, VerifySubstep.CAPTURE_AND_CHECK_UI}:
+    if substep == VerifySubstep.CAPTURE_AND_CHECK_UI:
         nxt.pending_human_decision = None
     if commit_message is not None:
         nxt.commit_message = validate_commit_message(commit_message, state.repo_name, fallback_title or state.repo_name)
@@ -477,7 +463,7 @@ def apply_resume(
         else:
             nxt.reverify_origin = state.reverify_origin or ReverifyOrigin.RESOLVING
     elif target == State.VERIFYING:
-        nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.AUDIT_AND_WIKI)
+        nxt.verify_substep = VerifySubstep.COMMIT_AND_VERIFY if reverify else (nxt.verify_substep or VerifySubstep.COMMIT_AND_VERIFY)
     if not (target in {State.REVERIFYING, State.LOCAL_FIXING} and nxt.reverify_origin == ReverifyOrigin.MERGING_REBASE):
         rb.clear_pending_conflict_compensation(nxt)
     if granted_key is not None and granted_rounds > 0:

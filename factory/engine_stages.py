@@ -1,17 +1,15 @@
-"""L4 deterministic stage handlers: workspace, verify(4 substeps), PR, reverify, CI, merge."""
+"""L4 deterministic stage handlers: workspace, verify(3 substeps), PR, reverify, CI, merge."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from factory import git_ops, machine
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     commit_and_verify,
-    dispatch_round,
     render_pr_body,
     run_csr_resolve_comments,
     slugify_run_id,
@@ -34,12 +32,11 @@ from factory.engine_merge import (
     handle_merging,
 )
 from factory.engine_ui import begin_cycle, check_cycle_identity, check_ui
-from factory.models import CIStatus, PRSnapshot, RunState, StageResult
+from factory.models import CIStatus, PRSnapshot, RunState
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.ui_delivery import needs_ui_update, prepare_ui_section, replace_ui_section
 
-_PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
 _PR_HEAD_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0)
 
 __all__ = [
@@ -87,37 +84,8 @@ def handle_workspace_ready(ctx: StageContext, state: RunState) -> RunState:
 
 def handle_verifying(ctx: StageContext, state: RunState) -> RunState:
     wt, base = wt_path(state), base_branch_for(state, ctx.repo_cfg)
-    substep = state.verify_substep or VerifySubstep.AUDIT_AND_WIKI
+    substep = state.verify_substep or VerifySubstep.COMMIT_AND_VERIFY
     rnum = sum(1 for e in state.history if e.get("from") == State.VERIFYING.value and e.get("to") != State.VERIFYING.value) + 1
-
-    rnum = dispatch_round(state, State.VERIFYING, substep, rnum)
-
-    def _run_verify_agent(default_err: str, extra_paths: list[str], **dispatch_kw: Any) -> RunState:
-        res = ctx.dispatch_agent(
-            state, State.VERIFYING, substep, rnum,
-            validator=lambda raw, _: StageResult.from_dict(raw), **dispatch_kw,
-        )
-        if isinstance(res, RunState):
-            return res
-        parsed, res_path = res
-        norm = parsed.status.strip().lower()
-        if norm == "needs_human":
-            return machine.on_verifying_step_done(
-                state, substep=substep, passed=False, repo_cfg=ctx.repo_cfg,
-                needs_human_reason=parsed.needs_human_reason or parsed.summary or f"VERIFYING({substep.value}) requested human decision",
-                evidence_paths=[str(res_path), *extra_paths],
-            )
-        passed = norm in _PASS_STATUSES
-        fail_msg = None if passed else ("; ".join(parsed.defects) or parsed.summary or default_err)
-        return machine.on_verifying_step_done(
-            state, substep=substep, passed=passed, repo_cfg=ctx.repo_cfg, failure_summary=fail_msg,
-            commit_message=parsed.commit_message if substep == VerifySubstep.AUDIT_AND_WIKI else None,
-            fallback_title=ctx.intake.title, tree_fp=git_ops.working_tree_fingerprint(wt),
-            evidence_paths=[str(res_path), *extra_paths],
-        )
-
-    if substep == VerifySubstep.AUDIT_AND_WIKI:
-        return _run_verify_agent("audit-and-wiki failed", [], human_decision=state.pending_human_decision)
 
     if substep == VerifySubstep.COMMIT_AND_VERIFY:
         ok, commit_msg, err, logs, esc_code = commit_and_verify(

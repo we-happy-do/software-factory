@@ -20,7 +20,7 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 
 | 层级 | 模块清单 | 允许依赖 | 职责与物理边界 |
 | :--- | :--- | :--- | :--- |
-| **L0 绝对叶子与契约** | `factory` (`__init__`), `model_base`, `runner_config`, `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 通用序列化基类、纯数据模型、16+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
+| **L0 绝对叶子与契约** | `factory` (`__init__`), `model_base`, `runner_config`, `models`, `states`, `queue_models`, `runner.base`, `scm.base` | 仅 L0 | 通用序列化基类、纯数据模型、15+4 状态与转移表、跨仓队列模型、`AgentRunner` / `SCMAdapter` Protocol；禁 `subprocess`/网络/磁盘 IO/`os.environ` 修改 |
 | **L1 底层边界与基础设施** | `store`, `queue_store`, `repo_registry`, `overview_store`, `registry_queue`, `repo_identity`, `phase_locks`, `paseo_locks`, `git_ops`, `cmd_runner`, `notify` | L0 + L1 | 原子读写与排他锁、`scheduler.lock` 与跨仓运行发现、安全 `git pull --ff-only`、`.git/info/exclude` 托管、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 同仓 `MERGING` 串行锁与 Paseo 登记锁、Git/worktree/追加提交/红线/印章、受控子命令日志与进程组清理、桌面通知 |
 | **L2 纯核心引擎** | `machine`, `review_budget`, `progress`, `execution`, `queue_policy`, `queue_scheduler`, `csr_bridge`, `context_pack` | L0 + L2 | 100% 离线确定性状态机推进、纯函数 `review_rounds` 冲突补偿与检视额度统计、历史进度视图与文本定位、纯函数 `CapacityTracker` 准入与冲突策略、跨仓 DAG 校验与并发配额调度、CSR 产物与指纹校验、阶段 `brief.md` 生成；禁 L1/L3/L4、禁 IO/子进程/网络/`os.environ` 修改 |
 | **L3 外部平台适配层** | `runner`, `runner.paseo`, `runner.paseo_helpers`, `runner.paseo_payloads`, `scm`, `scm.github` | L0 + L1 + L3 | `paseo` CLI 严格收口于 `factory/runner/paseo.py`（`runner.paseo_helpers` 仅含纯 JSON/校验辅助，零 `paseo` CLI 与 `subprocess` 调用，`ARCH-005`），`gh` CLI 严格收口于 `factory/scm/github.py`；禁反向依赖 L2/L4 |

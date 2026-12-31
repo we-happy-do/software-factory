@@ -1,30 +1,29 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 16+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 四子步、五路正交预算、执行主体、关键步骤通知与轮次、阶段归档、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 15+4 状态拓扑、跨仓 DAG 队列、heavy-web 操作互斥与阶段等待、VERIFYING 三子步、五路正交预算、执行主体、关键步骤通知与轮次、阶段归档、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
 
-## 1. 16+4 确定性状态拓扑
+## 1. 15+4 确定性状态拓扑
 
 所有合法状态与出边硬编码在 `factory/states.py`（L0）的 `State` 枚举与 `ALLOWED_TRANSITIONS` 中，任意非法转移都会被 `assert_transition` 以 `InvalidTransitionError` 拦截：
 
-- **16 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` →（可选 `QUEUED`）→ `WORKSPACE_READY` → `PLANNING` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
+- **15 个活跃态**：`INTAKE` → `DESIGNING` → `DESIGN_FROZEN` →（可选 `QUEUED`）→ `WORKSPACE_READY` → `IMPLEMENTING` ⇄ `VERIFYING` → `PR_OPENING` → `REVIEWING` ⇄ `RESOLVING` → `REVERIFYING`（失败分支 `LOCAL_FIXING` / `CI_FIXING`）→ `CI_WAITING` ⇄ `CI_FIXING` → `MERGING`。
 - **2 个可恢复挂起态**：`WAITING_HUMAN`（用于需求澄清、半自动分诊确认（`csr.auto_resolve: false`），或 `csr.auto_resolve: true` 时 `RESOLVING` 触发 `P0` 误报争议/无法自消的需求歧义安全阀）与 `ESCALATED`（红线/预算/超时/冲突/`NO_PROGRESS` 熔断），均记录 `escalation.paused_from_state`。
 - **2 个终态（零出边）**：`MERGED` 与 `ABORTED`。
-- **设计冻结结构门禁（`DESIGNING` → `DESIGN_FROZEN`）**：`factory/machine.py` 的 `freeze_design` 在冻结前调用 L2 `context_pack.validate_design_doc`，强制校验 `design.md` 包含全部 5 个必选二级章节（`## Intent`、`## Goals / Non-Goals`、`## Constraints`、`## Approaches`、`## What's Left to the Builder`），忽略围栏代码块内的伪标题且正文不可仅为空白或 HTML 注释，不合规即拒绝冻结。
+- **设计冻结内容门禁（`DESIGNING` → `DESIGN_FROZEN`）**：`factory/machine.py` 的 `freeze_design` 在冻结前调用 L2 `context_pack.validate_design_doc`，校验 `design.md` 包含非空实质正文（自动忽略 HTML 注释），不再强卡固定二级标题模板；空白或仅含 HTML 注释即拒绝冻结。
 
 当 `resume --detach` 遇到并发槽满或同仓或全程互斥组忙时，任务记录 `resume_target_state` 并停泊在 `QUEUED`，待空槽释放后由接力调度自动经 `activate_queued_resume` 恢复至原阶段。
 
-## 2. `VERIFYING` 四子步、确定性追加提交与 `REVERIFYING` 路由
+## 2. `VERIFYING` 三子步、确定性追加提交与 `REVERIFYING` 路由
 
-为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行：
+为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行（是否先规划、如何拆解、是否同步更新 `docs/wiki/` 交由 `IMPLEMENTING` 会话按需承接）：
 
-1. **`AUDIT_AND_WIKI`**（顶层 Agent）：按 `risk_tier`（`tier_b` 注入对抗验证清单，`tier_a` 聚焦验收标准与局部回归）完成验收、沉淀 `docs/wiki/` 并刷新 `wiki:index`，产出待校验的常规 `commit_message`。无论 `tier_a` 还是 `tier_b`，后台全自主模式均以全量 `verify` + `verify-pass-tree` 印章作为 fail-closed 底线，`risk_tier` 仅用于校准本步验收深度。
-2. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
-3. **`CAPTURE_AND_CHECK_UI`** 在显式要求（`ui_touched=true`）或变更命中 `ui_evidence.path_globs` 时执行。若配置了 `commands.ui_evidence` 则先执行命令采集 PNG；未配置或需动态补采时允许 `verifying_visual` Agent 直接在运行目录临时拍图（严禁污染业务仓 Git）。内核轻校验 PNG 存在非空且工作区干净，视觉缺陷回退 `IMPLEMENTING` / `LOCAL_FIXING`，人工判断进入 `WAITING_HUMAN`。详见[轻量化 UI 验收](./ui-evidence.md)。
-4. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
+1. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+2. **`CAPTURE_AND_CHECK_UI`** 在显式要求（`ui_touched=true`）或变更命中 `ui_evidence.path_globs` 时执行。若配置了 `commands.ui_evidence` 则先执行命令采集 PNG；未配置或需动态补采时允许 `verifying_visual` Agent 直接在运行目录临时拍图（严禁污染业务仓 Git）。内核轻校验 PNG 存在非空且工作区干净，视觉缺陷回退 `IMPLEMENTING` / `LOCAL_FIXING`，人工判断进入 `WAITING_HUMAN`。详见[轻量化 UI 验收](./ui-evidence.md)。
+3. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
 进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按当前 HEAD 重算触发并共用初验的采集、补拍与逐图审查 → 门禁与红线 → 按批准清单按需复用 Gist 上传 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 按需更新或清理原 PR 的证据段 → 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
 
@@ -92,7 +91,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 排查漏报时，先查 `<run_dir>/logs/notify.log` 和 `status --run`。引擎在渲染前排他创建 `logs/notify-<历史条数>-<状态>.claimed`，同一转换只尝试一次。标记仅说明已认领，无法证明会话收到消息。渲染失败、发送失败或认领后进程中断时，重连不会补发。
 
-关键步骤以保存成功的状态转换为准，覆盖规划、开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。 进度视图根据持久化历史与当前状态生成。真实回退、新一轮和从暂停恢复后的实际推进可以再次通知。变基或改码后的过期审查、CI 与合入资格在表中标明失效，合入后移除待办。
+关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。 进度视图根据持久化历史与当前状态生成。真实回退、新一轮和从暂停恢复后的实际推进可以再次通知。变基或改码后的过期审查、CI 与合入资格在表中标明失效，合入后移除待办。
 
 `notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
 
@@ -100,15 +99,14 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
 
-**开 PR 前**（节选，已确认规划代理）
+**开 PR 前**（节选，已确认开发代理）
 
-[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 规划 · 🔄 进行中
+[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 开发 · 🔄 进行中
 
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | 🔄 进行中 |
-| 开发 | ⏳ 待完成 |
+| 开发 | 🔄 进行中 |
 | 初验 | ⏳ 待完成 |
 | 建 PR | ⏳ 待完成 |
 | 审查 | ⏳ 待完成 |
@@ -125,9 +123,9 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 审查返工：人工追加 +0 · 冲突补偿 +0
 
-主体：阶段代理 · 动作：正在规划 · 阶段定位 · 规划 r1 · `agent-demo01`
+主体：阶段代理 · 动作：正在开发 · 阶段定位 · 开发 r1 · `agent-demo01`
 
-定位：🏭 优化队列 · PLANNING · `workspace-demo01`
+定位：🏭 优化队列 · IMPLEMENTING · `workspace-demo01`
 
 **开 PR 后**（节选）
 
@@ -136,7 +134,6 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 环节 | 当前进展 |
 | --- | --- |
 | 准备工作区 | ✅ 已准备 |
-| 规划 | ✅ 已完成 |
 | 开发 | ✅ 已完成 |
 | 初验 | ✅ 通过 |
 | 建 PR | ✅ 已创建 |
@@ -187,7 +184,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 ## Paseo 暂停、恢复与终态清理
 
-- `status --run` 返回独立的 `paseo_workspace`，例如 `{"phase":"bound","archive_status":"pending","pending_dispatch":{"stage":"PLANNING","round_num":1,"substep":null}}`。完整 run ID、工作区 ID、不可变发起会话 `origin_agent_id` 和可选回调目标 `caller_agent_id` 分开核查。暂停与熔断均保留工作区。重启和队列恢复优先续接原轮次和结果文件，未决派发禁止 `--reverify`。
+- `status --run` 返回独立的 `paseo_workspace`，例如 `{"phase":"bound","archive_status":"pending","pending_dispatch":{"stage":"IMPLEMENTING","round_num":1,"substep":null}}`。完整 run ID、工作区 ID、不可变发起会话 `origin_agent_id` 和可选回调目标 `caller_agent_id` 分开核查。暂停与熔断均保留工作区。重启和队列恢复优先续接原轮次和结果文件，未决派发禁止 `--reverify`。
 - `PASEO_BINDING_INVALID`、`PASEO_BINDING_UNCERTAIN` 或 `PASEO_DISPATCH_UNCERTAIN` 时检查原 daemon、主仓项目、worktree、Agent 清单与标签。仅在证据恢复且获准后 `resume`。若无法确认，先人工核查活动，再决定是否 `abort`。
 - 阶段级 `archive_agent_on_done` 开启时，阶段正常完成（非 `needs_human`）且通过输出校验后，由 `engine_dispatch.py` 直接 best-effort 调用 `runner.archive(agent_id)`，自动跳过发起与回调会话（`origin_agent_id` / `caller_agent_id` / `protected_agent_ids`）；失败仅记录至 `logs/stage-archive.log`，绝不阻断状态推进或终态清理。
 - `engine_cleanup.py` 在 worker 锁内先落盘 `MERGED` 或 `ABORTED`。终态清理尽力停止活跃 Agent、尽力归档本次专属 Paseo 工作区，再对位于 `.worktrees/factory-<run_id>` 的自建工作树执行 `git worktree remove --force`（合入且开启 `delete_branch_on_merge` 时同步安全删除本地分支），外部 `--use-existing-worktree` 始终保留。

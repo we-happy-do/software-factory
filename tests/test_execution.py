@@ -15,9 +15,8 @@ class ExecutionTests(unittest.TestCase):
             State.DESIGN_FROZEN: ("factory", "正在准备工作区"),
             State.QUEUED: ("queue", "排队"),
             State.WORKSPACE_READY: ("factory", "正在准备工作区"),
-            State.PLANNING: ("factory", "正在规划"),
             State.IMPLEMENTING: ("factory", "正在开发"),
-            State.VERIFYING: ("factory", "正在审计与 Wiki"),
+            State.VERIFYING: ("factory", "正在提交与全量验证"),
             State.PR_OPENING: ("factory", "正在建 PR"),
             State.REVIEWING: ("factory", "正在审查"),
             State.RESOLVING: ("factory", "正在审查整改"),
@@ -51,12 +50,11 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(describe_execution(st), ExecutionView("agent", "正在开发", "agent-1"))
 
         # Stale agent from another stage is ignored
-        st.active_agent = ActiveAgentRef("agent-old", State.PLANNING)
+        st.active_agent = ActiveAgentRef("agent-old", State.REVIEWING)
         self.assertEqual(describe_execution(st), ExecutionView("factory", "正在开发"))
 
     def test_verify_substeps_and_reverify_origins(self):
         for substep, keyword in (
-            (VerifySubstep.AUDIT_AND_WIKI, "审计"),
             (VerifySubstep.COMMIT_AND_VERIFY, "提交与全量验证"),
             (VerifySubstep.CAPTURE_AND_CHECK_UI, "采集与检查 UI"),
             (VerifySubstep.GATES, "执行门禁"),
@@ -75,8 +73,8 @@ class ExecutionTests(unittest.TestCase):
     def test_pause_and_queue_reasons(self):
         st = RunState(
             "r", "repo", State.WAITING_HUMAN,
-            active_agent=ActiveAgentRef("id", State.PLANNING),
-            escalation=EscalationInfo("CODE", "说明", State.PLANNING),
+            active_agent=ActiveAgentRef("id", State.IMPLEMENTING),
+            escalation=EscalationInfo("CODE", "说明", State.IMPLEMENTING),
         )
         for stage, actor in ((State.WAITING_HUMAN, "human"), (State.ESCALATED, "stopped")):
             view = describe_execution(replace(st, state=stage))

@@ -6,15 +6,14 @@ from enum import Enum
 
 
 class State(str, Enum):
-    """All 20 canonical lifecycle states (16 active + 2 paused + 2 terminal)."""
+    """All 19 canonical lifecycle states (15 active + 2 paused + 2 terminal)."""
 
-    # 16 active states
+    # 15 active states
     INTAKE = "INTAKE"
     DESIGNING = "DESIGNING"
     DESIGN_FROZEN = "DESIGN_FROZEN"
     QUEUED = "QUEUED"
     WORKSPACE_READY = "WORKSPACE_READY"
-    PLANNING = "PLANNING"
     IMPLEMENTING = "IMPLEMENTING"
     VERIFYING = "VERIFYING"
     PR_OPENING = "PR_OPENING"
@@ -36,9 +35,8 @@ class State(str, Enum):
 
 
 class VerifySubstep(str, Enum):
-    """Strict 4-step sequence inside VERIFYING (Spec §6.5)."""
+    """Strict 3-step sequence inside VERIFYING (Spec §6.5)."""
 
-    AUDIT_AND_WIKI = "AUDIT_AND_WIKI"
     COMMIT_AND_VERIFY = "COMMIT_AND_VERIFY"
     CAPTURE_AND_CHECK_UI = "CAPTURE_AND_CHECK_UI"
     GATES = "GATES"
@@ -59,7 +57,6 @@ ACTIVE_STATES: frozenset[State] = frozenset(
         State.DESIGN_FROZEN,
         State.QUEUED,
         State.WORKSPACE_READY,
-        State.PLANNING,
         State.IMPLEMENTING,
         State.VERIFYING,
         State.PR_OPENING,
@@ -88,8 +85,7 @@ ALLOWED_TRANSITIONS: dict[State, frozenset[State]] = {
         ACTIVE_STATES - {State.INTAKE, State.DESIGNING, State.DESIGN_FROZEN, State.QUEUED}
     )
     | _CONTROL_TARGETS,
-    State.WORKSPACE_READY: frozenset({State.PLANNING, State.IMPLEMENTING}) | _CONTROL_TARGETS,
-    State.PLANNING: frozenset({State.IMPLEMENTING}) | _CONTROL_TARGETS,
+    State.WORKSPACE_READY: frozenset({State.IMPLEMENTING}) | _CONTROL_TARGETS,
     State.IMPLEMENTING: frozenset({State.IMPLEMENTING, State.VERIFYING}) | _CONTROL_TARGETS,
     State.VERIFYING: frozenset({State.IMPLEMENTING, State.PR_OPENING}) | _CONTROL_TARGETS,
     State.PR_OPENING: frozenset({State.REVIEWING}) | _CONTROL_TARGETS,

@@ -67,7 +67,7 @@ class DispatchTests(unittest.TestCase):
             state = RunState(
                 "rid",
                 "repo",
-                State.PLANNING,
+                State.IMPLEMENTING,
                 paseo_workspace=binding,
                 worktree_path=str(wt),
                 branch="feature",
@@ -79,7 +79,7 @@ class DispatchTests(unittest.TestCase):
                 "title",
                 "provider",
                 workspace_id=workspace.id,
-                labels={"factory_run": "rid", "factory_stage": "planning", "factory_round": "1"},
+                labels={"factory_run": "rid", "factory_stage": "implementing", "factory_round": "1"},
             )
             lock = runner._provider_launch_lock
 
@@ -187,7 +187,7 @@ class DispatchTests(unittest.TestCase):
                     "id",
                     "repo",
                     State.WORKSPACE_READY,
-                    active_agent=ActiveAgentRef("A", State.PLANNING),
+                    active_agent=ActiveAgentRef("A", State.IMPLEMENTING),
                 ),
             ):
                 with self.subTest(state=state):
@@ -264,7 +264,7 @@ class DispatchTests(unittest.TestCase):
         state = store.load_state()
         aid = state.paseo_workspace.agent_ids[0]
         state.paseo_workspace = None
-        state.state = State.PLANNING
+        state.state = State.IMPLEMENTING
         state.escalation = None
         cfg = RepoConfig("target", str(directory.parents[2]))
         cfg.runner.archive_agent_on_done = True
@@ -285,7 +285,7 @@ class DispatchTests(unittest.TestCase):
                     return_value=AgentStatus(aid, status),
                     side_effect=RunnerError("lost") if status == "exception" else None,
                 ):
-                    outcome = engine._handle_planning(store.load_intake(), state)
+                    outcome = engine._handle_implementing(store.load_intake(), state)
                 self.assertEqual(json.loads(path.read_text()), initial)
                 if status == "idle":
                     self.assertEqual(outcome.state, State.WAITING_HUMAN)

@@ -120,7 +120,7 @@ class TestStoreAndLocking(unittest.TestCase):
             state = RunState(
                 run_id=intake.run_id,
                 repo_name="demo",
-                state=State.PLANNING,
+                state=State.IMPLEMENTING,
                 created_at="2026-12-28T10:00:00+08:00",
                 updated_at="2026-12-28T10:05:00+08:00",
                 branch="factory/demo",
@@ -592,7 +592,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
 
-    def test_example_config_sets_planning_thinking_high(self) -> None:
+    def test_example_config_defaults_thinking_and_drops_removed_stage_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_nonexistent = Path(tmp) / "nonexistent-repos.json"
             with mock.patch.dict(os.environ, {"HOME": tmp}):
@@ -602,11 +602,11 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
             self.assertEqual(cfg.runner.default_thinking, "medium")
-            self.assertEqual(cfg.runner.stage_overrides["planning"], {"thinking": "high"})
+            self.assertNotIn("planning", cfg.runner.stage_overrides)
+            self.assertNotIn("verifying_audit", cfg.runner.stage_overrides)
 
     def test_example_config_implementing_timeout_merge_and_resolution(self) -> None:
         non_overridden_stages = (
-            "verifying_audit",
             "verifying_visual",
             "reviewing",
             "resolving",
@@ -639,16 +639,11 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 self.assertEqual(layer1_cfg.runner.stage_timeout_sec, 1800)
                 self.assertEqual(layer1_cfg.budgets.max_review_rounds, 3)
                 self.assertEqual(layer1_cfg.runner.default_thinking, "medium")
-                self.assertEqual(layer1_cfg.runner.stage_overrides["planning"], {"thinking": "high"})
                 self.assertEqual(layer1_cfg.runner.stage_overrides["implementing"], {"timeout_sec": 5400})
 
                 _, _, impl_thinking, _, impl_timeout = _resolve(layer1_cfg, "implementing")
                 self.assertEqual(impl_timeout, 5400)
                 self.assertEqual(impl_thinking, "medium")
-
-                _, _, plan_thinking, _, plan_timeout = _resolve(layer1_cfg, "planning")
-                self.assertEqual(plan_timeout, 1800)
-                self.assertEqual(plan_thinking, "high")
 
                 for stage_key in non_overridden_stages:
                     with self.subTest(layer=1, stage=stage_key):
@@ -673,14 +668,11 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
                 self.assertEqual(_resolve(layer2_global_cfg, "implementing")[4], 5400)
-                _, _, l2_plan_thinking, _, l2_plan_timeout = _resolve(layer2_global_cfg, "planning")
-                self.assertEqual(l2_plan_timeout, 2400)
-                self.assertEqual(l2_plan_thinking, "high")
                 for stage_key in non_overridden_stages:
                     with self.subTest(layer="2-global", stage=stage_key):
                         self.assertEqual(_resolve(layer2_global_cfg, stage_key)[4], 2400)
 
-                # 3. Layer 2 explicit stage override (implementing=3600, planning.timeout_sec=900 without thinking)
+                # 3. Layer 2 explicit stage override (implementing=3600, reviewing.timeout_sec=900)
                 user_cfg_path.write_text(
                     json.dumps(
                         {
@@ -690,7 +682,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                                     "stage_timeout_sec": 2400,
                                     "stage_overrides": {
                                         "implementing": {"timeout_sec": 3600},
-                                        "planning": {"timeout_sec": 900},
+                                        "reviewing": {"timeout_sec": 900, "thinking": "high"},
                                     },
                                 }
                             },
@@ -705,9 +697,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     example_config_path=EXAMPLE_CONFIG_PATH,
                 )
                 self.assertEqual(_resolve(layer2_stage_cfg, "implementing")[4], 3600)
-                _, _, l2s_plan_thinking, _, l2s_plan_timeout = _resolve(layer2_stage_cfg, "planning")
-                self.assertEqual(l2s_plan_timeout, 900)
-                self.assertEqual(l2s_plan_thinking, "high")
+                _, _, l2s_rev_thinking, _, l2s_rev_timeout = _resolve(layer2_stage_cfg, "reviewing")
+                self.assertEqual(l2s_rev_timeout, 900)
+                self.assertEqual(l2s_rev_thinking, "high")
 
                 # 4. Layer 2 per-repo override (repos.demo.runner.stage_overrides.implementing.timeout_sec = 4200)
                 user_cfg_path.write_text(

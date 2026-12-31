@@ -249,7 +249,8 @@ class TestReporting(unittest.TestCase):
                 report = None
                 if event == "PROGRESS":
                     st.pr_number = st.pr_url = None
-                    st.history = [{"from": "PLANNING", "to": "IMPLEMENTING", "event": "planning_done"}]
+                    st.state = State.VERIFYING
+                    st.history = [{"from": "IMPLEMENTING", "to": "VERIFYING", "event": "implementing_done"}]
                 elif event == "PR_OPENED":
                     st.history = [{"from": "PR_OPENING", "to": "REVIEWING", "event": "pr_opened"}]
                 elif event == "MERGED":
@@ -260,11 +261,11 @@ class TestReporting(unittest.TestCase):
                 msg = render_paseo_callback_message(event, intake, st, run_dir, report_path=report)
                 first = msg.splitlines()[0]
                 self.assertTrue(first.startswith("[factory-notify] " + event))
-                self.assertIn(action, first)
                 if st.pr_url:
+                    self.assertIn(action, first)
                     self.assertIn(st.pr_url, first)
                 else:
-                    for field in (st.repo_name, intake.title, "规划"):
+                    for field in (st.repo_name, intake.title, "开发", "初验"):
                         self.assertIn(field, first)
                 for header in ("环节 | 当前进展", "轮次额度 | 已用 / 有效上限"):
                     self.assertEqual(msg.count(f"| {header} |\n| --- | --- |"), 1)
@@ -351,8 +352,8 @@ class TestReporting(unittest.TestCase):
                     escalation=EscalationInfo(
                         code="NEEDS_HUMAN",
                         reason="Need approval for schema migration",
-                        paused_from_state=State.PLANNING,
-                        evidence_paths=[str(run_dir / "results/planning-r1.json")],
+                        paused_from_state=State.IMPLEMENTING,
+                        evidence_paths=[str(run_dir / "results/implementing-r1.json")],
                     ),
                 ),
                 run_dir / "escalation-report.md",
@@ -598,7 +599,7 @@ class TestReporting(unittest.TestCase):
                 escalation=EscalationInfo(
                     code="NEEDS_HUMAN",
                     reason="Clarify API contract",
-                    paused_from_state=State.PLANNING,
+                    paused_from_state=State.IMPLEMENTING,
                 ),
             )
             with mock.patch("factory.reporting.send_desktop_notification") as desk_mock:

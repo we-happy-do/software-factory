@@ -388,7 +388,7 @@ def _init(main, config, origin):
 
 
 def _engine_brief(*, state, **kwargs):
-    status = {State.PLANNING: "passed", State.IMPLEMENTING: "needs_human"}[state.state]
+    status = {State.IMPLEMENTING: "needs_human"}[state.state]
     return _brief(state=state, result={"status": status, "summary": "sandbox"}, **kwargs)
 
 
@@ -725,7 +725,7 @@ class LiveTests(unittest.TestCase):
             for store, wid, evidence, source in zip(runs, ids, first, [None, origin], strict=True):
                 state = store.load_state()
                 paused = (
-                    machine.on_planning_done(state, status="needs_human")
+                    machine.on_implementing_done(state, tree_fp="t1", status="needs_human")
                     if store is a
                     else machine.escalate(state, "WORKER_CRASHED", "fixture", [])
                 )
@@ -741,7 +741,7 @@ class LiveTests(unittest.TestCase):
                 store.save_state(restored)
                 if store is b:
                     self.assertEqual(_dispatch(store, cfg, runner), evidence)
-                store.save_state(machine.on_planning_done(store.load_state()))
+                store.save_state(machine.on_implementing_done(store.load_state(), tree_fp="t2", status="completed"))
                 second = _dispatch(store, cfg, runner)
                 status = _cli(config, "status", "--run", store.run_dir)
                 self.assertEqual(
@@ -754,7 +754,7 @@ class LiveTests(unittest.TestCase):
                 agents = [ag for ag in runner.list_agents() if ag.workspace_id == wid]
                 self.assertCountEqual([ag.id for ag in agents], [evidence[0], second[0]])
                 for stage, (aid, pwd, marker) in zip(
-                    ("PLANNING", "IMPLEMENTING"), (evidence, second), strict=True
+                    ("IMPLEMENTING", "VERIFYING"), (evidence, second), strict=True
                 ):
                     (agent,) = [ag for ag in agents if ag.id == aid]
                     inspected = runner.inspect(aid)

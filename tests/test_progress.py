@@ -342,7 +342,7 @@ class ProgressTests(unittest.TestCase):
     def test_status_variants(self):
         state = RunState(run_id="run", repo_name="test", state=State.VERIFYING)
         state = machine.on_verifying_step_done(
-            state, substep=VerifySubstep.AUDIT_AND_WIKI, passed=False, repo_cfg=self.cfg,
+            state, substep=VerifySubstep.COMMIT_AND_VERIFY, passed=False, repo_cfg=self.cfg,
         )
         self.assertIn("初验失败", str(build_progress(state, self.cfg).rows))
         for origin, stage in ((ReverifyOrigin.RESOLVING, "本地修复"), (ReverifyOrigin.CI_FIXING, "CI 修复")):
