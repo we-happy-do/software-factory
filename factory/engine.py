@@ -235,7 +235,6 @@ class FactoryEngine(StageDispatcher):
                 raise ValueError(f"FactoryEngine cannot run in foreground state {state.state.value}")
             if state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                 sync_caller_title(
-                    state.caller_agent_id,
                     repo_cfg=self.repo_cfg,
                     runner=self.runner,
                     current_state=state,
@@ -255,8 +254,7 @@ class FactoryEngine(StageDispatcher):
                 dispatch = None
             try:
                 last = state.history[-1] if state.history else None
-                if (dispatch is not None and not state.active_agent
-                        and isinstance(last, dict) and last.get("event") == "resume"):
+                if dispatch is not None and isinstance(last, dict) and last.get("event") == "resume":
                     dispatch.submit(state)
                 while state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
                     prev_state, size = state.state, len(state.history)
@@ -280,11 +278,8 @@ class FactoryEngine(StageDispatcher):
                             evidence,
                         )
                     self._save_state(state)
-                    if (dispatch is not None and state.state != prev_state and state.state not in PAUSED_STATES
-                            and state.state not in TERMINAL_STATES and len(state.history) > size):
-                        last = state.history[-1]
-                        if isinstance(last, dict) and last.get("from") == prev_state and last.get("to") == state.state:
-                            dispatch.submit(state)
+                    if dispatch is not None and state.state != prev_state and len(state.history) > size:
+                        dispatch.submit(state)
             finally:
                 if dispatch is not None:
                     dispatch.close()

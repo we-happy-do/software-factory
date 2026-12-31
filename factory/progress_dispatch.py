@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from queue import Queue
@@ -37,18 +36,14 @@ class ProgressDispatch:
         self._cancel = Event()
         self._command = CancellableCommand()
 
-    def _error(self, event: str, caller: str, exc: Exception) -> None:
-        with suppress(Exception):
-            reporting.log_notify_error(self.store, event, caller, exc)
-
     def submit(self, st: RunState) -> None:
         caller, event = "", "PROGRESS"
         try:
             with self._lock:
                 if self._closed:
                     return
-            caller = (st.caller_agent_id or "").strip()
-            if not caller or not callable(getattr(self.runner, "send_message", None)):
+            caller = reporting.resolve_callback_caller(st, self.runner) or ""
+            if not caller:
                 return
             selected = select_event(st, self.cfg)
             if selected not in ("PROGRESS", "PR_OPENED"):
@@ -63,7 +58,7 @@ class ProgressDispatch:
                 self._thread = thread
             self._queue.put_nowait(item)
         except Exception as exc:
-            self._error(event, caller, exc)
+            reporting.log_notify_error(self.store, event, caller, exc)
 
     def _send(self) -> None:
         # This context lives only on the dedicated sender thread, including bound send methods.
@@ -71,14 +66,10 @@ class ProgressDispatch:
         while (item := self._queue.get()) is not None:
             if self._cancel.is_set():
                 return
-            try:
-                message = reporting.render_paseo_callback_message(
-                    item.event, self.intake, item.state, self.store.run_dir, repo_cfg=item.cfg,
-                )
-                if not self._cancel.is_set():
-                    reporting.send_callback(self.store, self.runner, item.caller, item.event, message)
-            except Exception as exc:
-                self._error(item.event, item.caller, exc)
+            reporting.render_and_send_callback(
+                self.store, self.runner, item.caller, item.event,
+                self.intake, item.state, item.cfg, is_cancelled=self._cancel.is_set,
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -100,5 +91,5 @@ class ProgressDispatch:
                 self._command.cancel()
                 self._thread.join(timeout=0.1)
             except Exception as cancel_error:
-                self._error("PROGRESS", "", cancel_error)
-            self._error("PROGRESS", "", exc)
+                reporting.log_notify_error(self.store, "PROGRESS", "", cancel_error)
+            reporting.log_notify_error(self.store, "PROGRESS", "", exc)

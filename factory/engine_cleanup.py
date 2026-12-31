@@ -226,7 +226,6 @@ def abort_locked(
         else finish_cleanup(store, cfg, aborted, runner)
     )
     sync_caller_title(
-        result_state.caller_agent_id,
         repo_cfg=cfg,
         runner=runner,
         current_state=result_state,
