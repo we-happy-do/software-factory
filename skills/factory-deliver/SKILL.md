@@ -62,7 +62,12 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
 
 3. 解析 JSON 向用户汇报后**立即释放前台会话**（绝不轮询或阻塞等待）：
    - 必报 `run_id` 与 `<run_dir>`；直接启动报 `pid`、`log_path` 与 Paseo 观察标签 `factory_run=<run_id>`；入队报 `QUEUED`、`blocking_reason` 与 `blocking_runs`。
-4. 批量投递可重复传 `--run`（按需附 `--after`）或使用 `queue enqueue`。同仓无真实依赖的独立任务可直接并发投递，由并发配额与同仓 `MERGING` 串行锁协调；阶段超时优先级与三层崩溃监督详见 [状态机与队列 Wiki](../../docs/wiki/state-machine-and-gates.md#8-跨仓-dag-依赖队列同仓串行合入与零守护进程接力) 与 [Runner 与配置 Wiki](../../docs/wiki/runner-and-superpowers.md#4-外循环输入契约三层配置合并与工作区引导)。
+4. 批量投递可重复传 `--run`（按需附 `--after`），或获批后经 `queue enqueue` 入队、`queue dispatch` 派发。同仓无真实依赖的独立任务可直接并发投递，由并发配额与同仓 `MERGING` 串行锁协调；阶段超时优先级与三层崩溃监督详见 [状态机与队列 Wiki](../../docs/wiki/state-machine-and-gates.md#8-跨仓-dag-依赖队列同仓串行合入与零守护进程接力) 与 [Runner 与配置 Wiki](../../docs/wiki/runner-and-superpowers.md#4-外循环输入契约三层配置合并与工作区引导)。
+
+```bash
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue enqueue --run <run_dir_1> --run <run_dir_2>
+PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
+```
 
 ---
 
@@ -88,15 +93,13 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli overview
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_name_or_path>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status --repo <repo_name>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli queue enqueue --run <run_dir_1> --run <run_dir_2>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 ```
 
 ### 2. 恢复暂停或熔断的运行（`resume`）
 
 仅在获得用户明确决策后，按实际暂停场景挑选标志并加 `--detach` 唤醒（切勿默认全加）：
 
-- **`WAITING_HUMAN`**：传 `--decision-file` 或 `--note` 原位恢复（不扣 `review_rounds`；局部审查震荡早停传 `--note` 直接进 `RESOLVING` 定向整改）。
+- **`WAITING_HUMAN`**：普通暂停传 `--decision-file` 或 `--note` 原位恢复且不扣 `review_rounds`；局部审查震荡早停传 `--note` 进 `RESOLVING` 定向整改会消耗 1 轮 `review_rounds`，额度不足时仅传 `--note` 会被拒绝，须先获用户授权追加 `--extra-rounds`（或改用 `--accept-review`）。
 - **`--accept-review`（人工接受非 `P0` 阻塞）**：仅用于 `REVIEWING`/`RESOLVING` 的有效非 `P0` 阻塞暂停；须配非空 `--note` 或 `--decision-file`，与 `--reverify`/`--extra-rounds` 互斥，严禁豁免 `P0` 或证据不全；进入 `CI_WAITING`，后续新提交自动失效并重审。
 - **`BUDGET_EXHAUSTED` vs `NO_PROGRESS`**：前者为正交预算耗尽，仅在核对报告与证据确认有真实收敛进展并获用户明确授权后传 `--extra-rounds <N>`（未传默认 `+1`）；后者为树/指纹停滞或 `no_actionable_changes`，**严禁盲目加轮次**，须先查因并给 `--note`/`--decision-file` 指导、线下修复或 `abort` 拆分。
 - **棘轮拦截**：仅在用户明确批准本次棘轮变更后传 `--allow-ratchet-once` 授予当前指纹单次豁免。
