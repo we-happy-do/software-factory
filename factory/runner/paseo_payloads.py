@@ -59,6 +59,7 @@ class Agent:
     waiting_on: int | None = None
     archived_at: str | None = None
     background: bool = False
+    created_at: str | None = None
 
 
 Row = dict[str, Any]
@@ -171,6 +172,7 @@ def agent(row: Row, home: str) -> Agent:
         waiting,
         _text(row, "archivedAt") if row.get("archivedAt") is not None else None,
         row["background"],
+        _text(row, "createdAt") if row.get("createdAt") is not None else None,
     )
 
 

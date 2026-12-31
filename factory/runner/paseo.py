@@ -420,17 +420,17 @@ class PaseoRunner:
         )
         self._require_ok(proc, context="send")
 
-    def update_agent_name(self, agent_id: str, name: str) -> None:
-        """Update the display name of an existing Paseo agent session."""
-        for label, value in (("agent_id", agent_id), ("name", name)):
+    def rename_workspace(self, workspace_id: str, title: str) -> None:
+        """Rename an existing Paseo workspace."""
+        for label, value in (("workspace_id", workspace_id), ("title", title)):
             if not isinstance(value, str) or not value.strip():
-                raise RunnerError(f"update_agent_name requires a non-empty {label}", code="INVALID_UPDATE_ARGS")
+                raise RunnerError(f"rename_workspace requires a non-empty {label}", code="INVALID_RENAME_ARGS")
         proc = self._run_cli(
-            ["agent", "update", agent_id.strip(), "--name", name.strip(), "--json"],
-            context="agent update",
+            ["workspace", "rename", payloads.identifier(workspace_id.strip()), title.strip(), "--json"],
+            context="workspace rename",
             timeout=15,
         )
-        self._require_ok(proc, context="agent update")
+        self._require_ok(proc, context="workspace rename")
 
     def check_daemon_health(self) -> tuple[bool, str]:
         """Verify that the Paseo CLI is installed and its daemon is running/reachable."""
