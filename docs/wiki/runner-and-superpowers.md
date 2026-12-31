@@ -76,7 +76,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 配置 `notifications.management_mode` 支持 `conversation` 和 `project`。前者是新任务默认值，消息先列主体，后者先列项目工作区定位。旧状态没有该字段时按项目展示。顶层 `management_mode` 在同一层配置中优先。阶段归档独立配置 `runner.archive_agent_on_done`，默认为 `false`。初始化可用 `--management-mode`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖，旧任务未保存归档选项时使用恢复时生效的仓库配置。恢复前请核对归档开关，升级后启用归档也会影响旧任务的后续阶段。切换视图不迁移任务。
 
-查看 `status --run` 的 `execution` 与 `navigation`。只有证据新鲜且与当前轮次一致时才按已确认主体汇报，`starting`、`awaiting_receipt`、`last_seen` 和 `unknown` 不代表某个代理仍在工作。原生父 ID 比对固定的发起会话。主仓项目复用、独立可见工作区、跨阶段绑定及两端快捷入口须分别核验，离线用例无法证明客户端支持。手机和桌面的代理、工作区入口均未实测放行，当前使用文本定位。通过 `navigation.location` 在原 daemon 核对项目、工作区、阶段和完整代理 ID。禁止按标题猜测对象、拼接链接或以展示结果授权控制操作。
+查看 `status --run` 的 `execution`（`actor`、`action`、`agent_id`）与 `navigation.location`。通过 `navigation.location` 文本定位核对项目、工作区、阶段与代理 ID；不拼接未实测客户端快捷链接，也不以展示文本代替人工授权。
 
 当前 `PaseoRunner.readonly_snapshot()` 返回 `None`，详情查询不会为了刷新定位而启动 daemon。总览读取本地观测。代理和 CI 等待的观测超过 15 秒即失去时效，即使 worker 仍持锁，也只能报告上次观测或预期动作。排查空链接时，分别核对适配器能否提供只读身份快照和客户端是否通过[分端验收](./verification-and-ci.md#跨仓管理回调与客户端验收)。
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any, TypeVar
 
@@ -46,8 +46,6 @@ class Workspace:
     isolation: str = "local"
     status: str = "ready"
     server_id: str | None = None
-    accessible: bool | None = None
-    aliases_consistent: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -61,7 +59,6 @@ class Agent:
     waiting_on: int | None = None
     archived_at: str | None = None
     background: bool = False
-    aliases_consistent: bool = field(default=True, compare=False)
 
 
 Row = dict[str, Any]
@@ -129,23 +126,6 @@ def project(row: Row) -> Project:
     return Project(identifier(row.get("projectId")), _path(row, "path"), _text(row, "name"))
 
 
-def _consistent_aliases(row: Row, *fields: str) -> bool:
-    """Preserve ambiguous display evidence without changing canonical CLI control fields."""
-    canonical = {key.lower(): key for key in ("workspaceId", "cwd", "background", "status", *fields)}
-    for key, value in row.items():
-        spelling = key.replace("_", "").lower()
-        if spelling == "agentid" and "id" in canonical:
-            spelling = "id"
-        if spelling == "state":
-            spelling = "status"
-        expected = canonical.get(spelling)
-        if expected and key != expected and (
-            expected not in row or type(value) is not type(row[expected]) or value != row[expected]
-        ):
-            return False
-    return True
-
-
 def workspace(row: Row) -> Workspace:
     if not isinstance(row.get("background"), bool):
         raise unsupported("background")
@@ -159,8 +139,6 @@ def workspace(row: Row) -> Workspace:
         _text(row, "isolation"),
         _text(row, "status"),
         server_identity(row),
-        accessible(row),
-        _consistent_aliases(row, "projectId", "name", "project", "isolation"),
     )
 
 
@@ -193,70 +171,7 @@ def agent(row: Row, home: str) -> Agent:
         waiting,
         _text(row, "archivedAt") if row.get("archivedAt") is not None else None,
         row["background"],
-        _consistent_aliases(row, "id", "shortId", "labels", "backgroundWork", "waitingOn", "archivedAt"),
     )
-
-
-def check_inspect_fields(
-    agent: Agent, raw: dict[str, Any], *, stopping: bool = False, allow_background: bool = False
-) -> None:
-    # An individual stage may already be archived before its workspace.
-    closed = bool(agent.archived_at)
-    expected = {
-        "id": agent.id,
-        "agentId": agent.id,
-        "workspaceId": agent.workspace_id,
-        "cwd": agent.cwd,
-        "status": agent.status,
-        "background": agent.background if allow_background else False,
-        "pendingPermissions": [],
-        "archived": closed,
-        "archivedAt": agent.archived_at,
-        "waitingOn": agent.waiting_on,
-        "backgroundWork": agent.background_work,
-    }
-    if stopping and agent.status in {"initializing", "running"}:
-        pending = field_value(raw, "PendingPermissions", "pendingPermissions", "pending_permissions")
-        if isinstance(pending, list):
-            expected["pendingPermissions"] = pending
-    expected = {k.lower(): value for k, value in expected.items()}
-    expected["state"] = agent.status
-    for key, value in raw.items():
-        field = key.replace("_", "").lower()
-        if field in expected and (
-            type(value) is not type(expected[field]) or value != expected[field]
-        ):
-            raise ValueError("Conflicting inspection evidence")
-
-
-def check_activity(
-    agent: Agent, raw: dict[str, Any], *, archived: bool, attention: bool, allow_background: bool = False
-) -> None:
-    check_inspect_fields(agent, raw, allow_background=allow_background)
-    closed = bool(agent.archived_at)
-    if archived and (
-        not closed or agent.status != "closed" or not {"Archived", "ArchivedAt", "PendingPermissions"} <= raw.keys()
-    ):
-        raise ValueError("Unconfirmed archived member")
-    if agent.background_work is not None:
-        if (
-            not agent.background_work
-            or any(agent.background_work.values())
-            or agent.waiting_on != 0
-        ):
-            raise ValueError("Unsafe activity counters")
-        if not attention:
-            return
-    # Paseo 0.23 omits zero background work and, once archived, the waiting count.
-    if (
-        not {"PendingPermissions", "Archived", "ArchivedAt"} <= raw.keys()
-        or (
-            agent.status != ("closed" if closed else "idle")
-            and not (allow_background and not closed and agent.status == "completed")
-        )
-        or agent.waiting_on != (None if closed else 0)
-    ):
-        raise ValueError("Incomplete activity evidence")
 
 
 def confirm_archive(raw: str, expected: str) -> None:
@@ -350,50 +265,9 @@ def json_list(raw: str, context: str, list_keys: tuple[str, ...]) -> tuple[list[
     return [item for item in items if isinstance(item, dict)], None
 
 
-def field_value(row: Row, *names: str) -> Any:
-    """Require exact agreement across spellings, including boolean types."""
-    values = [row[name] for name in names if name in row]
-    if not values or any(type(v) is not type(values[0]) or v != values[0] for v in values):
-        return None
-    return values[0]
-
-
 def server_identity(row: Row) -> str | None:
-    value = field_value(row, "ServerId", "serverId", "server_id", "serverID", "ServerID")
-    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,128}", value) else None
-
-
-def accessible(row: Row) -> bool | None:
-    value = field_value(row, "Accessible", "accessible")
-    return value if isinstance(value, bool) else None
-
-
-def native_parent(row: Row, origin: str | None) -> str:
-    keys = ("ParentAgentId", "parentAgentId", "parent_agent_id", "ParentId", "parentId", "parent_id")
-    if not origin or not any(k in row for k in keys):
-        return "unknown"
-    return "verified" if field_value(row, *keys) == origin else "conflict"
-
-
-def native_title(row: Row) -> str | None:
-    title = field_value(row, "Title", "title")
-    return title if isinstance(title, str) and title.isprintable() and "://" not in title else None
-
-
-def active_inspection(raw: Row, status: str) -> bool:
-    for key in ("WaitingOn", "waitingOn", "waiting_on"):
-        if key in raw and (type(raw[key]) is not int or raw[key] != 0):
-            return False
-    for key in ("BackgroundWork", "backgroundWork", "background_work"):
-        if key in raw:
-            work = raw[key]
-            if not isinstance(work, dict) or "count" not in work or any(
-                type(value) is not int or value != 0 for value in work.values()
-            ):
-                return False
-    return (accessible(raw) is True
-            and field_value(raw, "Archived", "archived") is False
-            and any(k in raw for k in ("ArchivedAt", "archivedAt"))
-            and all(raw.get(k) is None for k in ("ArchivedAt", "archivedAt"))
-            and field_value(raw, "PendingPermissions", "pendingPermissions") == []
-            and field_value(raw, "Status", "status", "state") == status)
+    for name in ("ServerId", "serverId", "server_id", "serverID", "ServerID"):
+        value = row.get(name)
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,128}", value):
+            return value
+    return None

@@ -98,17 +98,6 @@ class IsolationTests(unittest.TestCase):
                 _assert_callbacks(self, messages, mode, st)
 
 
-    def test_reject_false_parent_and_partial_capabilities(self):
-        from factory.navigation import TargetProof, links
-        from factory.runner.paseo_payloads import native_parent
-
-        parent = native_parent({"ParentAgentId": "caller-id"}, "home-agent")
-        self.assertEqual(parent, "conflict")
-        proof = TargetProof("verified", "server-id", "workspace-id", "agent-id", parent)
-        self.assertEqual(links(proof, frozenset({"agent"})), {})
-        self.assertEqual(set(links(proof, frozenset({"workspace"}))), {"workspace"})
-        self.assertFalse(links(proof, frozenset()))
-
     def test_callback_evidence_rejects_wrong_target_and_assistant_echo(self):
         message = "[factory-notify] PROGRESS · 🏭 demo"
         for target, kind in (("other", "user_message"), ("caller", "assistant_message")):

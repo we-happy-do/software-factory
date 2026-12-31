@@ -11,7 +11,7 @@ from typing import Any
 from factory import git_ops, repo_registry, watchdog
 from factory.engine_dispatch import _reconcile, _utc_now_iso
 from factory.engine_helpers import slugify_run_id
-from factory.engine_workspace import verify_cleanup_binding
+from factory.engine_workspace import verify_binding
 from factory.machine import on_aborted
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.paseo_locks import exclusive_lock
@@ -61,7 +61,7 @@ def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     binding = state.paseo_workspace
     if not binding or not isinstance(runner, PaseoRunner):
         raise ValueError("Missing Paseo ownership")
-    verify_cleanup_binding(state, cfg, runner)
+    verify_binding(state, cfg, runner)
     active, inspected = _reconcile(state, runner, stopping=True)
     aid = active.agent_id
     if state.protects(aid):
@@ -161,7 +161,7 @@ def _run_cleanup(
                 if state.active_agent or state.pending_dispatch:
                     raise ValueError("Unresolved dispatch")
                 step = "ARCHIVE"
-                verify_cleanup_binding(state, cfg, runner)
+                verify_binding(state, cfg, runner)
                 binding.archive_status = "archiving"
                 store.save_state(state)
                 runner.archive_workspace(binding.workspace_id)

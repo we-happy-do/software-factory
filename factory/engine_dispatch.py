@@ -35,12 +35,10 @@ from factory.engine_workspace import (
     check_resume_checkout,
     ensure_workspace,
     verify_binding,
-    verify_cleanup_binding,
 )
 from factory.engine_workspace import (
     uncertain_dispatch as _uncertain,
 )
-from factory.execution_probe import ExecutionProbe
 from factory.machine import escalate
 from factory.models import (
     ActiveAgentRef,
@@ -54,7 +52,6 @@ from factory.models import (
 from factory.review_budget import effective_budget_limit
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
-from factory.runner.paseo_payloads import check_activity, check_inspect_fields
 from factory.states import State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
 
@@ -92,18 +89,14 @@ def _has_valid_result_json(result_path: str) -> bool:
 
 
 def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, stopping: bool = False) -> tuple[ActiveAgentRef, AgentStatus]:
+    del stopping
     active, pending, binding = state.active_agent, state.pending_dispatch, state.paseo_workspace
     if not binding or not binding.workspace_id or bool(active) == bool(pending):
-        raise _uncertain(state)
-    if pending and pending.receipt_conflict:
         raise _uncertain(state)
     try:
         agents = runner.list_agents()
         if pending:
             matches = [a for a in agents if pending.token and a.labels.get("factory_dispatch") == pending.token]
-            if len(matches) == 1 and pending.receipt_agent_id and matches[0].id != pending.receipt_agent_id:
-                pending.receipt_conflict = "agent_id"
-                raise _uncertain(state)
             if len(matches) != 1 or matches[0].id in binding.agent_ids:
                 raise _uncertain(state)
             active = ActiveAgentRef(matches[0].id, pending.stage, pending.substep, pending.round_num,
@@ -112,23 +105,15 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
             matches = [a for a in agents if a.id == active.agent_id]
             if len(matches) != 1:
                 raise _uncertain(state)
-            # Older bound references have only the full ID. Pin the verified label on next save.
-            token = matches[0].labels.get("factory_dispatch")
-            if (binding.dispatch_tokens.get(active.agent_id, token) != token
-                    or (active.dispatch_token is not None and token != active.dispatch_token)):
-                raise _uncertain(state)
-            if not token or sum(a.labels.get("factory_dispatch") == token for a in agents) != 1:
-                raise _uncertain(state)
         else:
             raise _uncertain(state)
         agent = matches[0]
         labels = _labels(state.run_id, active.state, active.substep, active.round_num)
         allow_background = (
-            not stopping
-            and agent.status.lower() in {"idle", "completed"}
+            agent.status.lower() in {"idle", "completed"}
             and _has_valid_result_json(active.result_path)
         )
-        if (state.protects(agent.id) or (stopping and not agent.aliases_consistent)
+        if (state.protects(agent.id)
                 or agent.workspace_id != binding.workspace_id or agent.cwd != binding.path
                 or (agent.background and not allow_background)
                 or agent.status.lower() not in _RUNNING_AGENT_STATUSES | _SETTLED
@@ -136,20 +121,8 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
             raise _uncertain(state)
         inspected = _inspect(runner, agent.id)
         _check_inspection(state, inspected, agent.id, agent.labels, allow_background=allow_background)
-        if stopping:
-            try:
-                if inspected.status.lower() != agent.status.lower():
-                    raise _uncertain(state)
-                check_inspect_fields(agent, inspected.raw, stopping=True)
-            except ValueError:
-                raise _uncertain(state) from None
-        if settled or (agent.background and allow_background):
-            if agent.status.lower() not in _SETTLED or inspected.status.lower() != agent.status.lower():
-                raise _uncertain(state)
-            try:
-                check_activity(agent, inspected.raw, archived=False, attention=False, allow_background=allow_background)
-            except ValueError:
-                raise _uncertain(state) from None
+        if settled and inspected.status.lower() not in _SETTLED:
+            raise _uncertain(state)
         active.dispatch_token = agent.labels["factory_dispatch"]
         return active, inspected
     except RunnerError:
@@ -172,7 +145,6 @@ class StageDispatcher:
     store: RunStore
     repo_cfg: RepoConfig
     runner: AgentRunner
-    probe: ExecutionProbe
 
     def _guard_dispatch(self, state: RunState) -> RunState | None:
         """Reject incompatible recovery before any stage side effects, including Git."""
@@ -193,7 +165,6 @@ class StageDispatcher:
     def _save_state(self, state: RunState) -> None:
         state.updated_at = _utc_now_iso()
         self.store.save_state(state)
-        self.probe.notify(state)
 
     def _capture_agent_logs(self, state: RunState, agent_id: str, log_name: str) -> Path:
         if self._legacy_paseo(state):
@@ -253,12 +224,10 @@ class StageDispatcher:
             check_resume_checkout(state, self.repo_cfg, paseo=True)
             if matches:
                 return matches[0]
-            self.probe.record(state, "starting")
             attempted = True
             return None
 
         try:
-            self.probe.record(state, "provider_lock")
             receipt = runner.launch(spec, before_attempt=preflight)
         except RunnerError as exc:
             if not attempted and exc.code == "RUNNER_UNAVAILABLE":
@@ -281,14 +250,11 @@ class StageDispatcher:
                     state.pending_dispatch = None
                 raise
             if exc.code == _UNCERTAIN:
-                pending.receipt_conflict = "cwd"
-                self._save_state(state)
                 raise _uncertain(state) from None
         else:
             # Keep the receipt even if the daemon is unreachable during the first inventory.
             pending.receipt_agent_id = receipt
             self._save_state(state)
-        self.probe.record(state, "awaiting_receipt")
         return _reconcile(state, runner)
 
     def _attach(
@@ -328,11 +294,10 @@ class StageDispatcher:
             return
         try:
             if isinstance(self.runner, PaseoRunner):
-                verify_cleanup_binding(state, self.repo_cfg, self.runner)
+                verify_binding(state, self.repo_cfg, self.runner)
                 ref, _ = _reconcile(state, self.runner, stopping=True)
                 if not ref or ref.agent_id != aid:
                     return
-                verify_cleanup_binding(state, self.repo_cfg, self.runner)
             self.runner.stop(aid)
             if isinstance(self.runner, PaseoRunner):
                 stopped, check = _reconcile(state, self.runner, stopping=True)
@@ -366,8 +331,6 @@ class StageDispatcher:
         provider, model, thinking, mode, timeout_sec = self._resolve_runner_params(intake, stage_key, state=state)
 
         try:
-            if not state.active_agent and not state.pending_dispatch:
-                self.probe.record(state, "prepare")
             attached = self._attach(state, stage, substep, round_num)
             if not attached and isinstance(self.runner, PaseoRunner):
                 ensure_workspace(self.store, self.repo_cfg, intake, state, self.runner)
@@ -419,22 +382,16 @@ class StageDispatcher:
         if state.paseo_workspace:
             state.paseo_workspace.error = state.paseo_workspace.recovery = None
         self._save_state(state)
-        if inspected:
-            self.probe.record(state, "agent", inspected=inspected)
-        else:
-            self.probe.clear()
         try:
             wait_status = (
                 self.runner.wait(agent_id, timeout_sec)
                 if not inspected or inspected.status.lower() in _RUNNING_AGENT_STATUSES else inspected
             )
         except RunnerError as exc:
-            self.probe.clear()
             self._stop(state, agent_id)
             code = _uncertain(state).code if state.active_agent else exc.code
             return escalate(state, code, _RECOVERY if state.active_agent else f"Agent {agent_id}: {exc}", [str(brief_path)])
 
-        self.probe.clear()
         settled = wait_status.status.strip().lower()
         if wait_status.agent_id != agent_id or (settled != "timeout" and settled not in _SETTLED):
             return escalate(state, _uncertain(state).code, _RECOVERY, [str(brief_path)])
@@ -445,7 +402,6 @@ class StageDispatcher:
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-timeout.log")
             return escalate(state, "STAGE_TIMEOUT", f"Stage {stage_key} (agent={agent_id}) timed out after {timeout_sec}s", [str(log_path)])
 
-        self.probe.record(state, "agent", inspected=wait_status)
         if state.paseo_workspace:
             try:
                 _reconcile(state, self.runner, settled=True)

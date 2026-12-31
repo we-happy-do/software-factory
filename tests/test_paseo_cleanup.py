@@ -255,30 +255,6 @@ class CleanupTests(unittest.TestCase):
             self.assertFalse(Path(saved.worktree_path).exists())
         self.assertEqual(self.cli("retry-cleanup")["archive_status"], "done")
 
-    def test_stop_owned_pending_permissions(self):
-        state = self.pause()
-        aid, = state.paseo_workspace.agent_ids
-        path = self.h.state_dir / "agents" / (aid + ".json")
-        path.write_text(json.dumps(dict(json.loads(path.read_text()), status="running")))
-        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
-        self.store.save_state(state)
-        cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
-        runner = PaseoRunner(binary=str(self.h.bin_dir / "paseo"))
-        inspect = runner.inspect
-
-        def pending(agent_id):
-            result = inspect(agent_id)
-            result.raw["PendingPermissions"] = ["request"]
-            return result
-
-        with self.store.acquire_lock(), patch.dict(os.environ, self.h.make_env(), clear=True), patch.object(
-            runner, "inspect", side_effect=pending
-        ):
-            engine_cleanup.abort_locked(self.store, cfg, runner, "cancel")
-        self.assertEqual(json.loads(path.read_text())["status"], "closed")
-        self.assertEqual(self.store.load_state().paseo_workspace.error, "PASEO_STOP_FAILED")
-        self.assertTrue(Path(state.worktree_path).exists())
-
     def test_retry_cleanup_preserves_worktree_switched_to_other_branch(self):
         state = self.pause()
         wt = Path(state.worktree_path)

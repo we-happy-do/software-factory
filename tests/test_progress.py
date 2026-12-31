@@ -28,32 +28,14 @@ from factory.states import ReverifyOrigin, State, VerifySubstep
 class ProgressTests(unittest.TestCase):
     cfg = RepoConfig(name="test", root="/tmp/test")
 
-    def test_missing_and_stale_verification_evidence(self):
-        from factory.execution import Observation, describe_execution
+    def test_progress_matches_status_and_callback(self):
         st = RunState("run", "test", state=State.REVERIFYING)
-        for obs, expected in (
-            (Observation(), "🔄 已进入"),
-            (Observation("alive", "verify", fresh=True, consistent=True), "🔄 进行中"),
-        ):
-            with self.subTest(obs=obs):
-                status = build_run_status_payload(st, self.cfg, obs=obs)
-                msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"),
-                                                     execution=describe_execution(st, obs))
-                self.assertIn(f"| 全量复验 | {expected} |", msg)
-                self.assertIn(f"全量复验 · {expected}", msg.splitlines()[0])
-                self.assertIn(status["progress"]["summary"], msg.splitlines()[0])
-                self.assertIn(status["progress"]["tables"], msg)
-
-    def test_last_seen_progress_matches_detail(self):
-        from factory.execution import Observation, describe_execution
-        st = self.start_review()
-        obs = Observation(action="agent", consistent=True, observed_at="2026-12-30T00:00:00Z")
-        detail = build_run_status_payload(st, self.cfg, obs=obs)
-        msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"),
-                                              execution=describe_execution(st, obs))
-        self.assertIn("当时进入", detail["progress"]["summary"])
-        self.assertIn(detail["progress"]["summary"], msg.splitlines()[0])
-        self.assertIn(detail["progress"]["tables"], msg)
+        status = build_run_status_payload(st, self.cfg)
+        msg = render_paseo_callback_message("PROGRESS", SimpleNamespace(title="test"), st, Path("/tmp"))
+        self.assertIn("| 全量复验 | 🔄 进行中 |", msg)
+        self.assertIn("全量复验 · 🔄 进行中", msg.splitlines()[0])
+        self.assertIn(status["progress"]["summary"], msg.splitlines()[0])
+        self.assertIn(status["progress"]["tables"], msg)
 
     def start_review(self):
         state = RunState(

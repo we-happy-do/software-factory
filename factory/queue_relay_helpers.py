@@ -13,11 +13,8 @@ from typing import Any
 
 from factory import queue_store as _qst
 from factory import watchdog
-from factory.execution import Observation, describe_execution
-from factory.execution_probe import read_observation
+from factory.execution import build_navigation, describe_execution
 from factory.models import IntakeSpec, QueueConfig, RepoConfig, RunState
-from factory.navigation import TargetProof, navigation
-from factory.paseo_observation import observe_target
 from factory.progress import build_progress, render_progress_tables
 from factory.queue_models import QueueRegistryEntry, QueueRunSnapshot, QueueValidationError
 from factory.queue_policy import (
@@ -33,7 +30,6 @@ from factory.repo_identity import (
 )
 from factory.repo_registry import ConfigError, load_all_repo_configs, load_repo_config
 from factory.review_budget import build_review_budget_summary
-from factory.runner.paseo import PaseoRunner
 from factory.states import State
 from factory.store import RunStore, StoreCorruptionError
 
@@ -310,7 +306,7 @@ def workspace_status(state: RunState) -> dict[str, Any] | None:
     }
 
 
-def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None, *, obs: Observation | None = None, proof: TargetProof | None = None) -> dict[str, Any]:
+def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -> dict[str, Any]:
     """Build single-run CLI status payload including phase_wait, concurrency metrics, and review_budget."""
     esc = (
         {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions}
@@ -320,13 +316,10 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None, *
         {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value, "round_num": st.active_agent.round_num}
         if st.active_agent else None
     )
-    execution = describe_execution(st, obs or Observation())
-    view = build_progress(st, repo_cfg or RepoConfig(name=st.repo_name, root="."),
-                          confidence=execution.confidence)
-    if obs and execution.agent_id and (not proof or proof.status == "unknown"):
-        proof = TargetProof(parent=obs.parent)
+    execution = describe_execution(st)
+    view = build_progress(st, repo_cfg or RepoConfig(name=st.repo_name, root="."))
     return {
-        "navigation": navigation(st, execution, proof),
+        "navigation": build_navigation(st, execution),
         "management_mode": st.management_mode or "project", "execution": asdict(execution),
         "progress": {
             "summary": view.summary,
@@ -374,7 +367,4 @@ def load_run_status(run_dir: Path, *, config_path: Path | None = None) -> dict[s
         except ConfigError as exc:
             if not str(exc).startswith("Unknown repository or non-existent directory:"):
                 raise
-    obs, proof = read_observation(store, st), TargetProof()
-    if repo_cfg and st.paseo_workspace:
-        obs, proof = observe_target(st, repo_cfg, PaseoRunner(), obs=obs)
-    return {**build_run_status_payload(st, repo_cfg, obs=obs, proof=proof), "title": intake.title if intake else None}
+    return {**build_run_status_payload(st, repo_cfg), "title": intake.title if intake else None}

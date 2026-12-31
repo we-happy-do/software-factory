@@ -17,7 +17,6 @@ from factory.engine_helpers import (
     wt_path,
 )
 from factory.engine_helpers import run_gates_and_redlines as _run_gates_and_redlines
-from factory.execution_probe import operation
 from factory.models import RunState
 from factory.repo_identity import fetch_and_check_base_included, resolve_repo_identity
 from factory.scm.base import SCMError
@@ -127,8 +126,7 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         if state.budgets.rebase_rounds >= max_rebases:
             return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=False)
         try:
-            with operation(ctx.probe, state, "rebase"):
-                rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
+            rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
         except git_ops.GitError as exc:
             log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
             return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
@@ -175,11 +173,10 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
         return machine.escalate(state, "MERGE_GATE_CI_NOT_GREEN", f"CI state is {ci.state!r}: {ci.summary}", [])
 
     try:
-        with operation(ctx.probe, state, "merge"):
-            merge_sha = ctx.scm.merge_pr(
-                wt, state.pr_number, ctx.intake.overrides.merge_method or ctx.repo_cfg.merge_method,
-                ctx.repo_cfg.delete_branch_on_merge, expected_head_sha=local_head,
-            )
+        merge_sha = ctx.scm.merge_pr(
+            wt, state.pr_number, ctx.intake.overrides.merge_method or ctx.repo_cfg.merge_method,
+            ctx.repo_cfg.delete_branch_on_merge, expected_head_sha=local_head,
+        )
     except SCMError as exc:
         return machine.escalate(state, exc.code, str(exc), [])
 
@@ -206,7 +203,7 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
         if ctx.phase_locks is not None
         else nullcontext()
     )
-    with lock_cm, operation(ctx.probe, state, "merge"):
+    with lock_cm:
         result = _execute_merging_under_lock(ctx, wt, base, state)
     if result.state != State.MERGED:
         return result

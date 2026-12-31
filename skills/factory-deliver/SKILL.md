@@ -173,7 +173,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run --run <downstream_
 
 只有用户明确指定项目或全局范围才能扩大查询。没有发起会话时提示用户指定 `--repo` 或 `--all`，不得用当前目录、相同回调目标或所有项目自动兜底。若 `partial` 为真，说明结果可能不全。按项目和 `run_dir` 区分同名任务，用户明确单项后再查详情。
 
-查看 `execution.actor`、`action` 和 `confidence`，区分正在执行、等待回执、上次观测和预期动作。只使用已核验的 `navigation.links`，缺少入口时按 `navigation.location` 文本定位，核对原项目、工作区、阶段与完整 ID。禁止拼接 URL、模拟跳转或把定位当作授权。暂停时只读查看报告与证据，等待明确决策再恢复或中止。
+查看 `execution.actor`、`action` 和 `agent_id`，按 `navigation.location` 文本定位核对原项目、工作区、阶段与完整 ID。禁止拼接 URL、模拟跳转或把定位当作授权。暂停时只读查看报告与证据，等待明确决策再恢复或中止。
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>

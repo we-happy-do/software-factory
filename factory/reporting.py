@@ -10,9 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from factory.execution import ExecutionView, Observation, describe_execution
+from factory.execution import ExecutionView, describe_execution
 from factory.models import VALID_PASEO_NOTIFY_EVENTS, IntakeSpec, RepoConfig, RunState
-from factory.navigation import callback_links
 from factory.notify import send_desktop_notification
 from factory.progress import build_progress, display_text, render_progress_tables
 from factory.review_budget import (
@@ -199,8 +198,6 @@ def _location(st: RunState, execution: ExecutionView, compact: bool) -> list[str
     action = display_text(execution.action, 40 if compact else 150)
     who = f"主体：{actor} · 动作：{action}"
     if execution.agent_id:
-        if execution.name and not compact:
-            who += f" · {display_text(execution.name, 100)}"
         who += " · " + _identifier(execution.agent_id, 36 if compact else 128)
     parts = [st.state.value]
     if binding := st.paseo_workspace:
@@ -233,12 +230,12 @@ def _decision(st: RunState, level: int) -> list[str]:
 
 def _progress_message(
     event: str, intake: IntakeSpec, st: RunState, root: Path, report: Path | None, cfg: RepoConfig,
-    execution: ExecutionView | None = None, navigation: dict[str, str] | None = None,
+    execution: ExecutionView | None = None,
 ) -> str:
     paused = event in {"WAITING_HUMAN", "ESCALATED"}
     if not execution or paused or event == "MERGED":
-        execution = describe_execution(st, Observation())
-    view = build_progress(st, cfg, confidence=execution.confidence)
+        execution = describe_execution(st)
+    view = build_progress(st, cfg)
     if not report and (paused or event == "MERGED"):
         report = root / ("escalation-report.md" if paused else "delivery-report.md")
     guard = ("只读核查报告与证据，等待用户明确决策。" if paused else
@@ -252,7 +249,6 @@ def _progress_message(
         rf"https?://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{{1,2}}/)[A-Za-z0-9_.-]+/pull/{st.pr_number}/?", url
     ):
         linked = f"[{pr}]({url})"
-    routes = callback_links(st, execution, navigation)
     rb = build_review_budget_summary(st, cfg)
     budget = f"审查返工：人工追加 +{rb['manual_extra']} · 冲突补偿 +{rb['conflict_compensated']}"
     if rb["pending_compensation"]:
@@ -290,13 +286,7 @@ def _progress_message(
             tables = render_progress_tables(view, max_chars=space)
         except ValueError:
             continue
-        entries = ""
-        for key, label in (("agent", "代理"), ("workspace", "工作区")):
-            if key in routes:
-                link = f"[打开{label}]({routes[key]})\n"
-                if len(tables) + len(entries) + len(link) <= space:
-                    entries += link
-        return f"{header}\n\n{tables}\n\n{entries}{tail}"
+        return f"{header}\n\n{tables}\n\n{tail}"
     raise ValueError("Progress notification cannot fit mandatory fields")
 
 
@@ -309,11 +299,10 @@ def render_paseo_callback_message(
     report_path: Path | None = None,
     repo_cfg: RepoConfig | None = None,
     execution: ExecutionView | None = None,
-    navigation: dict[str, str] | None = None,
 ) -> str:
     """Render a bounded callback preserving header, paths, and guardrail footer."""
     cfg = repo_cfg or RepoConfig(name=state.repo_name, root=str(run_dir))
-    return _progress_message(event, intake, state, run_dir, report_path, cfg, execution, navigation)
+    return _progress_message(event, intake, state, run_dir, report_path, cfg, execution)
 
 
 def claim_notification(store: RunStore, st: RunState) -> bool:

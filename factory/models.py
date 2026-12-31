@@ -274,7 +274,6 @@ class PendingDispatch(SerializableModel):
     provider: str
     result_path: str
     receipt_agent_id: str | None = None
-    receipt_conflict: str | None = None
 
 
 @dataclass

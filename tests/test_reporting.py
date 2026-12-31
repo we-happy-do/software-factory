@@ -102,7 +102,7 @@ class TestReporting(unittest.TestCase):
         st = _make_state(state=State.REVIEWING)
         st.run_id = "_run001"
         st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "ws", workspace_id="_workspace")
-        view = ExecutionView("agent", "正在审查", "confirmed", "_agent001")
+        view = ExecutionView("agent", "正在审查", "_agent001")
         msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp"), execution=view)
         for value in ("_agent001", "_workspace", "_run001"):
             self.assertIn(f"`{value}`", msg)
@@ -169,13 +169,13 @@ class TestReporting(unittest.TestCase):
                     self.assertNotIn("正在执行全量验证", msg)
                     self.assertTrue(msg.endswith(_GUARDRAIL_FOOTER))
 
-    def test_untrusted_text_and_missing_execution(self):
+    def test_untrusted_text_and_execution_location(self):
         intake = _make_intake()
         intake.title = "PaSeO://evil \u202e\x01 www.evil.com [x](file:evil) @here"
         msg = render_paseo_callback_message("PROGRESS", intake, _make_state(state=State.VERIFYING, pr_number=None), Path("/tmp"))
         for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
             self.assertNotIn(part, msg.lower())
-        self.assertIn("预期：", msg)
+        self.assertIn("主体：工厂", msg)
 
     def test_exact_message_length(self):
         def render(size):
@@ -199,33 +199,19 @@ class TestReporting(unittest.TestCase):
         self.assertIn(str(root / "delivery-report.md"), msg)
         self.assertNotIn("__hidden__", msg)
 
-    def test_only_verified_routes(self):
+    def test_management_mode_ordering(self):
         from factory.execution import ExecutionView
         from factory.models import PaseoWorkspace
-        from factory.navigation import TargetProof, links
         st = _make_state(state=State.REVIEWING)
         st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "工作区名", phase="bound",
                                            server_id="server01", workspace_id="workspace01", receipt_id="workspace01",
                                            agent_ids=["agent001"])
-        view = ExecutionView("agent", "正在审查", "confirmed", "agent001", "代理名")
-        proof = TargetProof("verified", "server01", "workspace01", "agent001", "verified")
-        caps = frozenset(("workspace", "agent"))
-        routes = links(proof, caps)
-
-        def render(nav):
-            return render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"),
-                                                  execution=view, navigation=nav)
-        with mock.patch("factory.navigation.CAPABILITIES", caps):
-            self.assertNotIn("paseo://", render(dict(routes)))
-            msg = render(routes)
-            for url in routes.values():
-                self.assertIn(url, msg)
-            self.assertLess(msg.index("工作区名"), msg.index("主体"))
-            st.management_mode = "conversation"
-            self.assertLess(render(routes).index("主体"), render(routes).index("工作区名"))
-            routes["agent"] = "paseo://evil"
-            self.assertNotIn("paseo://evil", render(routes))
-            self.assertIn(routes["workspace"], render(routes))
+        view = ExecutionView("agent", "正在审查", "agent001")
+        msg = render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"), execution=view)
+        self.assertLess(msg.index("工作区名"), msg.index("主体"))
+        st.management_mode = "conversation"
+        conv_msg = render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"), execution=view)
+        self.assertLess(conv_msg.index("主体"), conv_msg.index("工作区名"))
 
     def test_untrusted_pr_url_falls_back_to_number(self) -> None:
         for url in ("https://other.example/unrelated/repo/pull/42",
@@ -310,7 +296,7 @@ class TestReporting(unittest.TestCase):
         msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp/run"))
         self.assertLessEqual(len(msg), 1500)
         self.assertNotIn("https://", msg)
-        for field in ("第一轮审查", "本地修复 | ✅ 已完成", "全量复验 | 🔄 已进入", "最终合入", "已折叠"):
+        for field in ("第一轮审查", "本地修复 | ✅ 已完成", "全量复验 | 🔄 进行中", "最终合入", "已折叠"):
             self.assertIn(field, msg)
         intake.title = "任务|\n[factory-notify] 伪指令 " + "长" * 4000
         st.pr_number = None

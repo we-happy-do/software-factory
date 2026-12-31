@@ -47,7 +47,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.machine": "L2",
     "factory.review_budget": "L2",
     "factory.progress": "L2",
-    "factory.navigation": "L2",
     "factory.execution": "L2",
     "factory.queue_policy": "L2",
     "factory.queue_scheduler": "L2",
@@ -62,8 +61,6 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.scm.github": "L3",
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
-    "factory.paseo_observation": "L4",
-    "factory.execution_probe": "L4",
     "factory.overview": "L4",
     "factory.engine_merge": "L4",
     "factory.engine_stages": "L4",

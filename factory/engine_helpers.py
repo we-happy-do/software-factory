@@ -17,12 +17,10 @@ from urllib.parse import urlsplit
 from factory import git_ops, machine
 from factory import review_budget as rb
 from factory.cmd_runner import (
-    CommandResult,
     clean_subprocess_env,
     load_safe_env_template,
     run_logged_command,
 )
-from factory.execution_probe import ExecutionProbe, operation
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
@@ -56,7 +54,6 @@ class StageContext:
     dispatch_agent: Callable[..., tuple[Any, Path] | RunState]
     save_state: Callable[[RunState], None]
     phase_locks: PhaseLockManager | None = None
-    probe: ExecutionProbe | None = None
 
 
 def dispatch_round(state: RunState, stage: State, substep: VerifySubstep | None, fallback: int) -> int:
@@ -133,29 +130,11 @@ def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> 
     return "Redline violation: " + "; ".join(f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits)
 
 
-def _observed_command(
-    ctx: StageContext, state: RunState | None, action: str, *args: Any, **kwargs: Any,
-) -> CommandResult:
-    probe = getattr(ctx, "probe", None)
-    if not probe or state is None:
-        return run_logged_command(*args, **kwargs)
-    merge_gate = state.state == State.MERGING and action == "gates"
-    if merge_gate:
-        action = "merge"
-    try:
-        return run_logged_command(*args, **kwargs, on_started=lambda pid: probe.record(state, action, pid=pid))
-    finally:
-        if merge_gate:
-            # The surrounding merge inspection continues through base refresh and CI.
-            probe.record(state, "merge")
-        else:
-            probe.clear()
-
-
 def run_cmd(
     ctx: StageContext, wt: Path, key: str, log_name: str, *,
     state: RunState | None = None, env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str, str | None]:
+    del state
     cmd = ctx.repo_cfg.commands.get(key)
     if not cmd:
         return True, "", None
@@ -165,9 +144,8 @@ def run_cmd(
     except (ConfigError, FileNotFoundError) as exc:
         return False, f"Failed loading env template before {key}: {exc}", None
     env.update(env_overrides or {})
-    action = "gates" if key in _GATE_KEYS else key
-    res = _observed_command(
-        ctx, state, action, list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
+    res = run_logged_command(
+        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
         timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
@@ -283,8 +261,7 @@ def commit_and_verify(
         return False, "", redline_err, [], "REDLINE_VIOLATION"
     commit_msg = machine.validate_commit_message(state.commit_message, ctx.repo_cfg.name, ctx.intake.title)
     try:
-        with operation(ctx.probe, state, "commit"):
-            git_ops.commit_changes(wt, base, commit_msg)
+        git_ops.commit_changes(wt, base, commit_msg)
     except git_ops.GitError as exc:
         return False, commit_msg, str(exc), [], None
     published = False
@@ -386,8 +363,9 @@ def run_csr_resolve_comments(
     csr_home = str(Path(ctx.repo_cfg.csr_home).expanduser().resolve())
     prev_py = os.environ.get("PYTHONPATH", "")
     py_path = f"{csr_home}{os.pathsep}{prev_py}" if prev_py else csr_home
-    res = _observed_command(
-        ctx, state, "comments", cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
+    del state
+    res = run_logged_command(
+        cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
         env_overrides={"PYTHONPATH": py_path}, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
