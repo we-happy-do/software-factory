@@ -40,6 +40,7 @@ from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.ui_delivery import needs_ui_update, prepare_ui_section, replace_ui_section
 
 _PASS_STATUSES: frozenset[str] = frozenset({"passed", "completed", "ok"})
+_PR_HEAD_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0)
 
 __all__ = [
     "StageContext",
@@ -162,17 +163,31 @@ def _publish_ui(ctx: StageContext, state: RunState, base: str, branch: str, titl
         existing is None or existing.number != expected
     ):
         raise SCMError("无法定位原 PR", code="PR_QUERY_FAILED")
+    expected_num = existing.number if existing else None
 
-    def check(pr: PRSnapshot) -> None:
-        if (pr.state != "OPEN" or pr.head_branch != branch or pr.head_sha != head
-                or (existing and pr.number != existing.number) or git_ops.current_head_sha(wt) != head):
+    def check(pr: PRSnapshot, *, require_head: bool = True) -> None:
+        if (pr.state != "OPEN" or pr.head_branch != branch or (require_head and pr.head_sha != head)
+                or (expected_num is not None and pr.number != expected_num) or git_ops.current_head_sha(wt) != head):
             raise SCMError("PR 或工作区版本与验收版本不符", code="PR_UPDATE_FAILED")
 
         if pr.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
             raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
 
     if existing:
-        check(existing)
+        for delay in (*_PR_HEAD_SYNC_DELAYS, None):
+            if existing is None or (expected is not None and existing.number != expected):
+                raise SCMError("无法定位原 PR", code="PR_QUERY_FAILED")
+            check(existing, require_head=False)
+            if existing.head_sha == head:
+                break
+            if delay is None:
+                raise SCMError(
+                    f"PR 或工作区版本与验收版本不符 (pr.head_sha={existing.head_sha[:12]}, head={head[:12]})",
+                    code="PR_UPDATE_FAILED",
+                )
+            ctx.sleep_fn(delay)
+            existing = ctx.scm.find_open_pr(wt, branch)
+        assert existing is not None
         if state.state == State.PR_OPENING and expected is None:
             state.pending_ui_pr_number = existing.number
             ctx.save_state(state)
