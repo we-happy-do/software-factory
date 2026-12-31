@@ -24,7 +24,6 @@ _QUEUE_REASONS = {
     "CONCURRENCY_LIMIT": "等待并发额度",
     "BRANCH_CONFLICT": "分支冲突",
     "WORKTREE_CONFLICT": "工作区冲突",
-    "REPO_CONFIG_CONFLICT": "仓库配置冲突",
     "AMBIGUOUS_RUN_ID": "任务标识冲突",
 }
 

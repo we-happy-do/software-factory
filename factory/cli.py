@@ -239,11 +239,16 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     if wt_to_exclude is not None:
         _ensure_excluded_or_error(wt_to_exclude)
     _ensure_excluded_or_error(repo_root)
-    init_guard = (
-        queue_relay_helpers.claim_external_worktree_lock(wt_to_exclude, repo_root, config_path=cfg_path, self_run_dir=run_dir)
-        if wt_to_exclude is not None else contextlib.nullcontext()
+    init_lock = (
+        queue_relay_helpers.load_queue_context(cfg_path)[2].acquire_scheduler_lock()
+        if wt_to_exclude is not None
+        else contextlib.nullcontext()
     )
-    with init_guard:
+    with init_lock:
+        if wt_to_exclude is not None:
+            queue_relay_helpers.assert_external_worktree_available(
+                wt_to_exclude, repo_root, config_path=cfg_path, self_run_dir=run_dir, acquire_lock=False
+            )
         if store.intake_path.exists() or store.state_path.exists():
             raise _CliError("RUN_ALREADY_EXISTS", f"Run directory already initialized: {run_dir}")
         store.ensure_layout()

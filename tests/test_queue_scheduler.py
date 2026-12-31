@@ -649,58 +649,8 @@ class TestQueueScheduler(unittest.TestCase):
         )
         self.assertEqual(running_plan.status.running[0]["repo_identity"], "/git/repo-a/.git")
 
-    def test_repo_identity_alias_conflict_and_unresolved_identity_cap(self) -> None:
-        from factory.queue_policy import RepoPolicyEntry
-
-        shared_id = "/srv/git/shared-repo/.git"
-        # 1) Conflicting max_concurrent_runs_per_repo across aliases sharing repo_identity
-        runs_cap_conflict = [
-            _snap("A1", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, queued_at="2026-12-29T00:01:00Z"),
-            _snap("A2", repo="repo-a-alias", repo_identity=shared_id, max_concurrent_runs_per_repo=1, queued_at="2026-12-29T00:02:00Z"),
-            _snap("OTHER", repo="repo-other", queued_at="2026-12-29T00:03:00Z"),
-        ]
-        plan1 = evaluate_queue_and_plan(runs_cap_conflict, max_concurrent_runs=4)
-        self.assertEqual(plan1.dispatch_run_ids, ["OTHER"])
-        self.assertEqual(plan1.blocked_reasons["A1"], "REPO_CONFIG_CONFLICT")
-        self.assertEqual(plan1.blocked_reasons["A2"], "REPO_CONFIG_CONFLICT")
-        self.assertEqual(len(plan1.status.config_conflicts), 1)
-        self.assertEqual(plan1.status.config_conflicts[0]["repo_identity"], shared_id)
-
-        # 2) Conflicting weight or concurrency_group via registered_policies blocks even a single candidate
-        policies = [
-            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, None),
-            RepoPolicyEntry("repo-a-symlink", shared_id, True, 2, 2, "heavy-web"),
-        ]
-        plan2 = evaluate_queue_and_plan(
-            [_snap("ONLY-ONE", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, weight=1)],
-            max_concurrent_runs=4,
-            registered_policies=policies,
-        )
-        self.assertEqual(plan2.dispatch_run_ids, [])
-        self.assertEqual(plan2.blocked_reasons["ONLY-ONE"], "REPO_CONFIG_CONFLICT")
-        self.assertEqual(len(plan2.status.config_conflicts), 1)
-        self.assertIn("weight", plan2.status.config_conflicts[0]["conflicting_fields"])
-        self.assertIn("concurrency_group", plan2.status.config_conflicts[0]["conflicting_fields"])
-
-        # 2b) Same (repo_name, cap, weight) differing only by concurrency_group None vs non-None must sort cleanly
-        group_only_policies = [
-            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, None),
-            RepoPolicyEntry("repo-a", shared_id, True, 2, 1, "heavy-web"),
-        ]
-        plan2b = evaluate_queue_and_plan(
-            [_snap("GRP-ONLY", repo="repo-a", repo_identity=shared_id, max_concurrent_runs_per_repo=2, weight=1)],
-            max_concurrent_runs=4,
-            registered_policies=group_only_policies,
-        )
-        self.assertEqual(plan2b.dispatch_run_ids, [])
-        self.assertEqual(plan2b.blocked_reasons["GRP-ONLY"], "REPO_CONFIG_CONFLICT")
-        self.assertEqual(plan2b.status.config_conflicts[0]["conflicting_fields"], ["concurrency_group"])
-        self.assertEqual(
-            [e["concurrency_group"] for e in plan2b.status.config_conflicts[0]["entries"]],
-            [None, "heavy-web"],
-        )
-
-        # 3) Unresolved repo_identity forces effective cap to 1 even if max_concurrent_runs_per_repo=3
+    def test_unresolved_repo_identity_forces_single_concurrency_cap(self) -> None:
+        # Unresolved repo_identity forces effective cap to 1 even if max_concurrent_runs_per_repo=3
         unresolved_runs = [
             _snap(
                 "U1",
@@ -719,11 +669,11 @@ class TestQueueScheduler(unittest.TestCase):
                 queued_at="2026-12-29T00:02:00Z",
             ),
         ]
-        plan3 = evaluate_queue_and_plan(unresolved_runs, max_concurrent_runs=4)
-        self.assertEqual(plan3.dispatch_run_ids, ["U1"])
-        self.assertEqual(plan3.blocked_reasons["U2"], "REPO_BUSY")
-        self.assertIn("unresolved:repo-unres", plan3.status.repo_usage)
-        self.assertEqual(plan3.status.repo_usage["unresolved:repo-unres"]["max_concurrent_runs_per_repo"], 1)
+        plan = evaluate_queue_and_plan(unresolved_runs, max_concurrent_runs=4)
+        self.assertEqual(plan.dispatch_run_ids, ["U1"])
+        self.assertEqual(plan.blocked_reasons["U2"], "REPO_BUSY")
+        self.assertIn("unresolved:repo-unres", plan.status.repo_usage)
+        self.assertEqual(plan.status.repo_usage["unresolved:repo-unres"]["max_concurrent_runs_per_repo"], 1)
 
     def test_workspace_and_branch_conflict_preserves_paused_ownership(self) -> None:
         # Paused WAITING_HUMAN owns worktree_path="/tmp/wt1"; ESCALATED owns (repo-a, "feat/x")
@@ -786,8 +736,6 @@ class TestQueueScheduler(unittest.TestCase):
         for trial in range(80):
             mutexes = {"heavy-web", "db-lock"}
             max_conc = 1 + _next_int(6)
-            # Choose per-identity canonical policy (and occasionally inject an alias conflict on id-1)
-            inject_conflict = (trial % 7 == 0)
             id_policy: dict[str, tuple[int, int, str | None]] = {}
             for _, ident, resolved in identities:
                 key = ident if resolved else "unresolved:r4"
@@ -843,8 +791,6 @@ class TestQueueScheduler(unittest.TestCase):
                 rname, ident, resolved = identities[_next_int(len(identities))]
                 key = ident if resolved else f"unresolved:{rname}"
                 cap, w, grp = id_policy[key]
-                if inject_conflict and rname == "r1-alias":
-                    cap = 1 if cap != 1 else 2
                 deps = [running_ids[0]] if (running_ids and _next_int(5) == 0) else []
                 trial_runs.append(
                     _snap(
@@ -865,16 +811,11 @@ class TestQueueScheduler(unittest.TestCase):
 
             plan = evaluate_queue_and_plan(trial_runs, max_concurrent_runs=max_conc)
             by_id = {r.run_id: r for r in trial_runs}
-            conflicted_ids = {c["repo_identity"] for c in plan.status.config_conflicts}
             running_snaps = [by_id[r["run_id"]] for r in plan.status.running]
             dispatched_snaps = [by_id[rid] for rid in plan.dispatch_run_ids]
             combined = running_snaps + dispatched_snaps
 
-            # 1) No conflicted identity is ever dispatched
-            for d in dispatched_snaps:
-                self.assertNotIn(effective_repo_key(d), conflicted_ids)
-
-            # 2) Per-identity cap holds for every dispatched run's identity
+            # 1) Per-identity cap holds for every dispatched run's identity
             id_counts: dict[str, int] = {}
             for s in combined:
                 k = effective_repo_key(s)
@@ -943,6 +884,53 @@ class TestQueueScheduler(unittest.TestCase):
         plan = evaluate_queue_and_plan([r1, r2], max_concurrent_runs=4)
         self.assertEqual(plan.dispatch_run_ids, ["run-alias-a"])
         self.assertEqual(plan.blocked_reasons["run-alias-b"], "REPO_BUSY")
+
+    def test_same_canonical_repo_uses_minimum_cap_regardless_of_snapshot_order(self) -> None:
+        from factory.queue_policy import CapacityTracker
+
+        r_low = _snap(
+            "run-cap-low",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=1,
+            queued_at="2026-12-29T00:00:01Z",
+        )
+        r_high = _snap(
+            "run-cap-high",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=3,
+            queued_at="2026-12-29T00:00:02Z",
+        )
+        for ordered in ([r_low, r_high], [r_high, r_low]):
+            plan = evaluate_queue_and_plan(ordered, max_concurrent_runs=4)
+            self.assertEqual(plan.dispatch_run_ids, ["run-cap-low"])
+            self.assertEqual(plan.blocked_reasons["run-cap-high"], "REPO_BUSY")
+            self.assertEqual(plan.status.repo_usage["/git/shared.git"]["max_concurrent_runs_per_repo"], 1)
+
+        # Candidate not in snapshots with lower cap than active snapshot must also be capped
+        running = _snap(
+            "run-active",
+            repo="repo-a",
+            state=State.IMPLEMENTING,
+            is_locked=True,
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=3,
+        )
+        cand_lower = _snap(
+            "run-cand-lower",
+            repo="repo-a",
+            repo_identity="/git/shared.git",
+            repo_identity_resolved=True,
+            max_concurrent_runs_per_repo=1,
+        )
+        tracker = CapacityTracker.from_runs([running], max_concurrent_runs=4)
+        eligible, reason, _ = tracker.check_admission(cand_lower, dep_reason=None, dep_blockers=[])
+        self.assertFalse(eligible)
+        self.assertEqual(reason, "REPO_BUSY")
 
 
 if __name__ == "__main__":
