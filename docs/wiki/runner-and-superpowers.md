@@ -102,72 +102,9 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 默认模板见 [repos.example.json](../../config/repos.example.json)。事件名须属于 `VALID_PASEO_NOTIFY_EVENTS`；旧间隔须为非负整数，布尔值和其他类型均触发 `ConfigError`。`notifications.sync_caller_title`（默认 `true`；非布尔值触发 `ConfigError`）控制 Paseo 工作区标题单图标状态前缀的尽力而为同步：通过 `list_agents` 解析 `caller_agent_id` 所属工作区并按最早 `createdAt`（优先未归档，同值按 ID 稳定决胜）确认首个页签，仅由首签驱动且跳过 `background=True` 或缺失工作区；跨已注册仓聚合该 `caller_agent_id` 的已执行受管 run，维护四类受管前缀（`🚨 ` `ESCALATED`、`⏸️ ` `WAITING_HUMAN`、`🔄 ` 运行/排队态、`✅ ` `MERGED`）——存在运行/排队态时忽略早于最早活跃任务创建时间的历史告警、仅对同批次告警按 `🚨 ` > `⏸️ ` > `🔄 ` 排序，无活跃任务时取最近更新的已执行任务（`MERGED` 转 `✅ `、`ABORTED` 或无已执行任务时剥离前缀）；按 `workspace_id` 加排他文件锁，实时经 `list_workspaces` 读取最新标题并仅剥离固定受管前缀以保留用户改名，跳过无变更更新后调用 `paseo workspace rename <workspace_id> <title> --json`，异常仅记入 `<run_dir>/logs/notify.log` 且绝不影响交付结果。
 
-关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
+- `origin_agent_id`（不可变发起归属）与 `caller_agent_id`（可选回调目标）的捕获、保留与覆写规则见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#5-resume-语义与并发安全)。
 
-- `factory.cli init` 独立捕获去除首尾空白的环境变量 `PASEO_AGENT_ID` 写入 `RunState.origin_agent_id`（纯空白视作 `None`），并默认将 `RunState.caller_agent_id` 初始化为 `origin_agent_id`；`--notify-agent <id>`（空白串 fail-closed 报 `INVALID_ARGUMENTS`）与 `--no-notify-agent` 仅覆盖或禁用 `caller_agent_id`，绝不修改 `origin_agent_id`。`factory.cli resume` 默认**保留**既有 `caller_agent_id`（包含 `None` 禁用态），不再从当前恢复者的 `PASEO_AGENT_ID` 自动刷新；`--notify-agent` / `--no-notify-agent` 同样仅修改或清除 `caller_agent_id`，`origin_agent_id` 全程不可变。旧版缺失 `origin_agent_id` 或 `caller_agent_id` 的 `state.json` 兼容加载为 `None`（绝不从 `caller_agent_id` 推断填充 `origin_agent_id`）。
-
-用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
-
-**开 PR 前**（节选，已确认开发代理）
-
-[factory-notify] PROGRESS · 🏭 demo · 优化队列 · 开发 · 🔄 进行中
-
-| 环节 | 当前进展 |
-| --- | --- |
-| 准备工作区 | ✅ 已准备 |
-| 开发 | 🔄 进行中 |
-| 初验 | ⏳ 待完成 |
-| 建 PR | ⏳ 待完成 |
-| 审查 | ⏳ 待完成 |
-| 远端 CI | ⏳ 待完成 |
-| 最终合入 | ⏳ 待完成 |
-
-| 轮次额度 | 已用 / 有效上限 |
-| --- | --- |
-| 开发返工 | 0 / 2 |
-| 审查返工 | 0 / 2 |
-| 本地修复 | 0 / 2 |
-| CI 修复 | 0 / 2 |
-| 变基 | 0 / 2 |
-
-审查返工：人工追加 +0 · 冲突补偿 +0
-
-主体：阶段代理 · 动作：正在开发 · 阶段定位 · 开发 r1 · `agent-demo01`
-
-定位：🏭 优化队列 · IMPLEMENTING · `workspace-demo01`
-
-**开 PR 后**（节选）
-
-[factory-notify] PROGRESS · 🏭 demo · 优化队列 · [PR #101](https://github.com/example/demo/pull/101) · CI 修复 · ✅ 已完成，全量复验 · 🔄 进行中
-
-| 环节 | 当前进展 |
-| --- | --- |
-| 准备工作区 | ✅ 已准备 |
-| 开发 | ✅ 已完成 |
-| 初验 | ✅ 通过 |
-| 建 PR | ✅ 已创建 |
-| 第一轮审查 | ❌ 未通过，1 个阻塞项，进入整改 |
-| 审查整改 | ✅ 已修改 |
-| 全量复验 | ❌ 复验失败 |
-| 本地修复 | ✅ 已完成 |
-| 全量复验 | ✅ 通过 |
-| 第二轮审查 | ✅ 通过，评分 96（代码已修改，已失效） |
-| 远端 CI | ❌ 未通过 |
-| CI 修复 | ✅ 已完成 |
-| 全量复验 | 🔄 进行中 |
-| 重新审查 | ⏳ 待完成 |
-| 远端 CI | ⏳ 待完成 |
-| 最终合入 | ⏳ 待完成 |
-
-| 轮次额度 | 已用 / 有效上限 |
-| --- | --- |
-| 开发返工 | 0 / 2 |
-| 审查返工 | 1 / 2 |
-| 本地修复 | 1 / 2 |
-| CI 修复 | 1 / 2 |
-| 变基 | 0 / 2 |
-
-`WAITING_HUMAN` 和 `ESCALATED` 先只读核查报告及证据，再等待用户明确决策。`PROGRESS`、`PR_OPENED` 和 `MERGED` 汇报后无需拍板。未经用户确认，禁止执行 `factory.cli resume`、`factory.cli abort` 或改码。 进度仅发给 `caller_agent_id`，无绑定时不发。`origin_agent_id` 记录任务归属。进度渲染、发送和通知日志故障不改变交付结果，普通进度发送与阶段等待独立执行。可查 `<run_dir>/logs/notify.log`；日志追加失败时静默容错。已启用的宿主机 watchdog 每 5 分钟巡检继续运行。
+前台以简体中文只读汇报，按 `status --run` 的 `progress.summary`、`progress.tables` 与 `progress.limits_source` 同口径原样展示两张表：进度表 `| 环节 | 当前进展 |` 与五项额度表 `| 轮次额度 | 已用 / 有效上限 |`（固定列全 `开发返工`、`审查返工`、`本地修复`、`CI 修复`、`变基`，含零消耗项与人工追加/已结算冲突补偿，受 1500 字符限制）。关键步骤通知覆盖持久化状态转换，`WAITING_HUMAN`/`ESCALATED` 须先只读核查证据再等人工决策，`PROGRESS`/`PR_OPENED`/`MERGED` 汇报后无需拍板；故障不改交付结果，日志见 `<run_dir>/logs/notify.log`。完整开 PR 前/后双表样例、认领去重与轮次计算细节见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#6-交付熔断报告与-paseo-异步回调通知)。
 
 ### 工作区引导与环境诊断
 
