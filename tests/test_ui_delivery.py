@@ -4,14 +4,27 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
 
 from factory.engine_helpers import StageContext
+from factory.engine_stages import _publish_ui
 from factory.engine_ui import begin_cycle
-from factory.models import UIEvidenceConfig, UploadedAsset
+from factory.models import (
+    DesignRef,
+    IntakeSource,
+    IntakeSpec,
+    PRSnapshot,
+    RunState,
+    TargetRepoRef,
+    UIEvidenceConfig,
+    UploadedAsset,
+)
 from factory.scm.base import SCMError
 from factory.states import State
+from factory.store import RunStore
 from factory.ui_delivery import (
     needs_ui_update,
     prepare_ui_section,
@@ -189,3 +202,187 @@ class TestLightweightUIDelivery(unittest.TestCase):
             shot.write_bytes(ui_fixtures.png(1))
             with self.assertRaises(ValueError):
                 upload_ui_assets(ctx, state, {"head_sha": "h1"}, [shot])
+
+
+class _SequencePRSCM:
+    def __init__(self, responses: list[PRSnapshot | None]) -> None:
+        self._responses = list(responses)
+        self.find_calls = 0
+        self.update_calls: list[dict[str, object]] = []
+
+    def find_open_pr(self, _wt: Path, _branch: str) -> PRSnapshot | None:
+        idx = min(self.find_calls, len(self._responses) - 1)
+        self.find_calls += 1
+        return self._responses[idx]
+
+    def create_or_update_pr(
+        self,
+        _wt: Path,
+        base: str,
+        branch: str,
+        title: str,
+        body: str,
+        *,
+        expected_pr: PRSnapshot | None = None,
+        create_only: bool = False,
+    ) -> PRSnapshot:
+        self.update_calls.append({"expected_pr": expected_pr, "body": body, "create_only": create_only})
+        assert expected_pr is not None
+        return replace(expected_pr, title=title, body=body, base_branch=base, head_branch=branch)
+
+
+class TestPublishUiHeadSync(unittest.TestCase):
+    _OLD_SHA = "111111111111" + "a" * 28
+    _NEW_SHA = "222222222222" + "b" * 28
+    _BRANCH = "factory/run-ui-sync"
+    _SECTION = "<!-- factory-ui:start -->\n![view](https://example.invalid/view.png)\n<!-- factory-ui:end -->"
+
+    def _pr(
+        self,
+        *,
+        number: int = 42,
+        head_sha: str | None = None,
+        state: str = "OPEN",
+        head_branch: str | None = None,
+        base_branch: str = "main",
+        body: str = "## Summary\nhello\n",
+    ) -> PRSnapshot:
+        return PRSnapshot(
+            number=number,
+            url=f"https://github.com/o/r/pull/{number}",
+            state=state,
+            head_sha=self._NEW_SHA if head_sha is None else head_sha,
+            head_branch=self._BRANCH if head_branch is None else head_branch,
+            base_branch=base_branch,
+            is_draft=False,
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            title="feat(demo): ui",
+            body=body,
+        )
+
+    def _make_ctx_and_state(
+        self,
+        tmp: Path,
+        scm: _SequencePRSCM,
+        sleeps: list[float],
+        *,
+        stage: State = State.REVERIFYING,
+        pr_number: int | None = 42,
+    ) -> tuple[StageContext, RunState]:
+        store = RunStore(tmp / "run")
+        cfg = _make_repo_cfg(tmp, tmp / "csr", ui=False)
+        intake = IntakeSpec(
+            run_id="run-ui-sync",
+            created_at="2026-12-31T00:00:00Z",
+            source=IntakeSource(type="conversation", ref="c1"),
+            target_repo=TargetRepoRef(name="demo", root=str(tmp), base_branch="main"),
+            title="feat(demo): ui",
+            summary="summary",
+            design=DesignRef(spec_path=str(tmp / "design.md"), frozen=True),
+            ui_touched=True,
+        )
+        state = RunState(
+            run_id="run-ui-sync",
+            repo_name="demo",
+            state=stage,
+            worktree_path=str(tmp),
+            branch=self._BRANCH,
+            pr_number=pr_number,
+            ui_checkpoint={"head_sha": self._NEW_SHA, "required": True, "published": False},
+        )
+        ctx = StageContext(
+            store=store,
+            repo_cfg=cfg,
+            intake=intake,
+            runner=StubRunner(lambda *_: {}),
+            scm=scm,  # type: ignore[arg-type]
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 0.0,
+            sync_skills_script=None,
+            dispatch_agent=lambda *a, **k: state,
+            save_state=lambda _: None,
+        )
+        return ctx, state
+
+    def test_publish_ui_waits_for_head_sha_sync_and_updates_pr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-sync-") as td:
+            stale = self._pr(head_sha=self._OLD_SHA)
+            synced = self._pr(head_sha=self._NEW_SHA)
+            scm = _SequencePRSCM([stale, stale, synced])
+            sleeps: list[float] = []
+            ctx, state = self._make_ctx_and_state(Path(td), scm, sleeps)
+
+            with patch("factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA):
+                updated = _publish_ui(ctx, state, "main", self._BRANCH, "feat(demo): ui", self._SECTION)
+
+            self.assertEqual(updated.head_sha, self._NEW_SHA)
+            self.assertIn("<!-- factory-ui:start -->", updated.body)
+            self.assertEqual(sleeps, [0.5, 1.0])
+            self.assertEqual(scm.find_calls, 3)
+            self.assertEqual(len(scm.update_calls), 1)
+            self.assertEqual(scm.update_calls[0]["expected_pr"], synced)
+
+    def test_publish_ui_raises_pr_update_failed_when_head_sha_sync_times_out(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-sync-timeout-") as td:
+            scm = _SequencePRSCM([self._pr(head_sha=self._OLD_SHA)])
+            sleeps: list[float] = []
+            ctx, state = self._make_ctx_and_state(Path(td), scm, sleeps)
+
+            with (
+                patch("factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA),
+                self.assertRaises(SCMError) as err_ctx,
+            ):
+                _publish_ui(ctx, state, "main", self._BRANCH, "feat(demo): ui", self._SECTION)
+
+            self.assertEqual(err_ctx.exception.code, "PR_UPDATE_FAILED")
+            self.assertTrue(str(err_ctx.exception).startswith("PR 或工作区版本与验收版本不符"))
+            self.assertIn(self._OLD_SHA[:12], str(err_ctx.exception))
+            self.assertIn(self._NEW_SHA[:12], str(err_ctx.exception))
+            self.assertEqual(sleeps, [0.5, 1.0, 1.5, 2.0, 3.0, 4.0])
+            self.assertEqual(scm.find_calls, 7)
+            self.assertEqual(scm.update_calls, [])
+
+    def test_publish_ui_fails_immediately_on_non_head_anomalies(self) -> None:
+        cases = (
+            ("closed_pr", [self._pr(head_sha=self._OLD_SHA, state="CLOSED")], self._NEW_SHA, State.REVERIFYING, 42, "PR_UPDATE_FAILED", []),
+            ("branch_mismatch", [self._pr(head_sha=self._OLD_SHA, head_branch="other")], self._NEW_SHA, State.REVERIFYING, 42, "PR_UPDATE_FAILED", []),
+            ("base_mismatch", [self._pr(head_sha=self._OLD_SHA, base_branch="develop")], self._NEW_SHA, State.REVERIFYING, 42, "PR_BASE_MISMATCH", []),
+            ("pr_number_mismatch", [self._pr(number=99, head_sha=self._OLD_SHA)], self._NEW_SHA, State.REVERIFYING, 42, "PR_QUERY_FAILED", []),
+            ("local_head_drift", [self._pr(head_sha=self._OLD_SHA)], "3" * 40, State.REVERIFYING, 42, "PR_UPDATE_FAILED", []),
+            ("disappeared_mid_poll", [self._pr(head_sha=self._OLD_SHA), None], self._NEW_SHA, State.REVERIFYING, 42, "PR_QUERY_FAILED", [0.5]),
+            (
+                "number_changed_mid_poll_expected",
+                [self._pr(number=42, head_sha=self._OLD_SHA), self._pr(number=43, head_sha=self._OLD_SHA)],
+                self._NEW_SHA,
+                State.REVERIFYING,
+                42,
+                "PR_QUERY_FAILED",
+                [0.5],
+            ),
+            (
+                "number_changed_mid_poll_unpinned",
+                [self._pr(number=42, head_sha=self._OLD_SHA), self._pr(number=43, head_sha=self._OLD_SHA)],
+                self._NEW_SHA,
+                State.PR_OPENING,
+                None,
+                "PR_UPDATE_FAILED",
+                [0.5],
+            ),
+        )
+        for name, responses, local_head, stage, pr_num, expected_code, expected_sleeps in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix=f"sf-ui-{name}-") as td:
+                scm = _SequencePRSCM(responses)
+                sleeps: list[float] = []
+                ctx, state = self._make_ctx_and_state(Path(td), scm, sleeps, stage=stage, pr_number=pr_num)
+
+                with (
+                    patch("factory.engine_stages.git_ops.current_head_sha", return_value=local_head),
+                    self.assertRaises(SCMError) as err_ctx,
+                ):
+                    _publish_ui(ctx, state, "main", self._BRANCH, "feat(demo): ui", self._SECTION)
+
+                self.assertEqual(err_ctx.exception.code, expected_code)
+                self.assertEqual(sleeps, expected_sleeps)
+                self.assertEqual(scm.find_calls, len(expected_sleeps) + 1)
+                self.assertEqual(scm.update_calls, [])
