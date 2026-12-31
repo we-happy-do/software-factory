@@ -7,9 +7,9 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
-from factory.models import IntakeSpec, PaseoWorkspace, RepoConfig, RunState
+from factory.models import AgentStatus, IntakeSpec, PaseoWorkspace, RepoConfig, RunState
 from factory.paseo_locks import registration_lock
-from factory.repo_identity import WorktreeOwner, main_checkout, resolve_worktree_branch
+from factory.repo_identity import main_checkout, resolve_worktree_branch
 from factory.runner.base import RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_payloads import Project, Workspace
@@ -17,8 +17,53 @@ from factory.store import RunStore
 
 _INVALID = "PASEO_BINDING_INVALID"
 _UNCERTAIN = "PASEO_BINDING_UNCERTAIN"
-_RECOVERY = "核对原 daemon、主仓项目、完整工作区 ID 和 worktree 创建凭证，勿补录，恢复原绑定后 resume。无法证实时请 abort 并保留未确认对象。"
+_RECOVERY = "核对原 daemon、主仓项目与工作区绑定后 resume；无法确认时请 abort。"
 _FAILURES = (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired)
+
+DISPATCH_UNCERTAIN = "PASEO_DISPATCH_UNCERTAIN"
+DISPATCH_RECOVERY = "核对原 daemon、工作区、Agent 标签和执行目录，恢复唯一可核验记录后 resume。无法确认时请人工检查后 abort。"
+RUNNING_AGENT_STATUSES = {"initializing", "running", "queued", "starting", "pending", "in_progress", "active", "busy"}
+FAILED_AGENT_STATUSES = {"error", "failed", "crashed", "killed"}
+SETTLED_AGENT_STATUSES = {"idle", "completed", "closed", "done", "stopped", "success"} | FAILED_AGENT_STATUSES
+
+
+def uncertain_dispatch(state: RunState) -> RunnerError:
+    recovery = DISPATCH_RECOVERY
+    if state.pending_dispatch and state.pending_dispatch.receipt_conflict:
+        recovery = "启动回执与派发证据冲突，无法自动续接。请人工核对原 daemon 和 Agent，安全停止后 abort。"
+    if state.paseo_workspace:
+        state.paseo_workspace.error, state.paseo_workspace.recovery = DISPATCH_UNCERTAIN, recovery
+    return RunnerError(recovery, code=DISPATCH_UNCERTAIN)
+
+
+def check_agent_inspection(
+    state: RunState,
+    inspected: AgentStatus,
+    aid: str,
+    labels: dict[str, str] | None = None,
+    *,
+    allow_background: bool = False,
+) -> None:
+    raw = inspected.raw
+    if labels is not None:
+        for key in ("Labels", "labels"):
+            if key in raw and raw[key] != labels:
+                raise uncertain_dispatch(state)
+    if inspected.agent_id != aid or inspected.status.lower() not in RUNNING_AGENT_STATUSES | SETTLED_AGENT_STATUSES:
+        raise uncertain_dispatch(state)
+    binding = state.paseo_workspace
+    ids = [raw[k] for k in ("Id", "id", "AgentId", "agentId", "agent_id") if k in raw]
+    paths = [raw[k] for k in ("Cwd", "cwd") if k in raw]
+    if any(value != aid for value in ids) or any(path != state.worktree_path for path in paths):
+        raise uncertain_dispatch(state)
+    if binding and (
+        not ids or not paths
+        or (binding.server_id and any(value != binding.server_id for key, value in raw.items()
+                                     if key.replace("_", "").lower() == "serverid"))
+        or any(raw[k] != binding.workspace_id for k in ("WorkspaceId", "workspaceId", "workspace_id") if k in raw)
+        or (not allow_background and any(raw[k] is not False for k in ("Background", "background") if k in raw))
+    ):
+        raise uncertain_dispatch(state)
 
 
 def _fail(state: RunState, exc: Exception) -> RunnerError:
@@ -34,21 +79,14 @@ def _fail(state: RunState, exc: Exception) -> RunnerError:
 
 
 def check_resume_checkout(state: RunState, cfg: RepoConfig, *, paseo: bool) -> None:
-    """Guard queued and direct resumes, including stages that perform Git operations first."""
-    if not state.created_worktree_by_factory:
+    """Guard queued and direct Paseo resumes against missing or redirected factory worktrees."""
+    if not state.created_worktree_by_factory or not state.worktree_path:
         return
-    owner = WorktreeOwner(Path(cfg.root).expanduser().resolve(), state.run_id, state.branch or "")
-    legacy = not (
-        state.worktree_receipt_required or state.paseo_workspace or state.pending_dispatch
-        or owner.receipt.exists() or owner.receipt.is_symlink()
-    )
-    if legacy and (not paseo or state.active_agent):
-        return  # Legacy Paseo may finish its original dispatch only.
+    if not paseo and not state.paseo_workspace:
+        return
     try:
-        owner.verify(Path(state.worktree_path or ""))
+        _checkout(state, cfg)
     except _FAILURES as exc:
-        if not paseo and not state.paseo_workspace:
-            raise RunnerError("请核对原始自建工作树和创建凭证，勿补录。", code="WORKTREE_IDENTITY_INVALID") from None
         raise _fail(state, exc) from None
 
 
@@ -62,8 +100,8 @@ def _checkout(state: RunState, cfg: RepoConfig) -> tuple[Path, Path]:
         raise ValueError("Redirected checkout or changed branch")
     if state.branch == state.base_branch.removeprefix("origin/"):
         raise ValueError("Base branch cannot be used as workspace")
-    if state.created_worktree_by_factory:
-        WorktreeOwner(root, state.run_id, state.branch).verify(wt)
+    if state.created_worktree_by_factory and wt != root / ".worktrees" / f"factory-{state.run_id}":
+        raise ValueError("Unexpected factory worktree path")
     return main, wt
 
 

@@ -1293,8 +1293,8 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         self.assertEqual({e["workspace_id"] for e in events}, {binding.workspace_id})
         self.assertEqual({e["cwd"] for e in events}, {str(repo_a / ".worktrees" / f"factory-{run_a}")})
         self.assertEqual(len(set(binding.agent_ids)), len(events))
-        self.assertEqual(binding.archive_status, "archived")
-        self.assertIn("远端", binding.recovery)
+        self.assertEqual(binding.archive_status, "done")
+        self.assertIsNone(binding.recovery)
         self.assertFalse(Path(binding.path).exists())
         self.assertTrue((harness.state_dir / (binding.workspace_id + ".archived")).exists())
         self.assertEqual(dict(os.environ), orig_env_snapshot)
@@ -1925,12 +1925,9 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         )
 
     def test_10e_existing_active_agent_continuation_skips_paseo_run(self) -> None:
-        self._continue_active(proven=True)
+        self._continue_active()
 
-    def test_10f_unproven_legacy_checkout_only_continues_active_agent(self) -> None:
-        self._continue_active(proven=False)
-
-    def _continue_active(self, *, proven: bool) -> None:
+    def _continue_active(self) -> None:
         tmp_path, harness = self._make_harness("sf-e2e-active-")
         repo_a, _ = _init_git_repo_with_remote(tmp_path, "repo-a")
         cfg_path = harness.write_config({"repo-a": {"root": str(repo_a), "base_branch": "main"}})
@@ -1942,12 +1939,9 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
         wt_dir = repo_a / ".worktrees" / f"factory-{run_a}"
         wt_dir.parent.mkdir(parents=True, exist_ok=True)
         branch = f"factory/{run_a}"
-        if proven:
-            from factory.git_ops import prepare_worktree
+        from factory.git_ops import prepare_worktree
 
-            prepare_worktree(repo_a, run_a, branch, "main")
-        else:
-            _run_git(repo_a, "worktree", "add", "-b", branch, str(wt_dir), "main")
+        prepare_worktree(repo_a, run_a, branch, "main")
         (wt_dir / "feature.txt").write_text("preexisting change\n", encoding="utf-8")
 
         pre_agent_id = f"ag-preexisting-{run_a}"
@@ -2004,7 +1998,7 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             paseo_workspace_id="ws-beta",
         )
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out["state"], State.MERGED.value if proven else State.ESCALATED.value)
+        self.assertEqual(out["state"], State.MERGED.value)
 
         inspect_events = harness.read_inspect_events()
         self.assertTrue(
@@ -2016,11 +2010,6 @@ class TestOriginAgentBindingE2E(unittest.TestCase):
             any(ev["stage"] == "implementing" for ev in run_events),
             f"Expected NO paseo run for reused planning stage, got {run_events}",
         )
-        if not proven:
-            self.assertEqual(run_events, [])
-            harness.invoke_cli(["abort", "--run", str(dir_a), "--config", str(cfg_path)])
-            self.assertTrue(wt_dir.is_dir())
-            return
         self._assert_all_stages_bound(
             run_events,
             expected_origin="dialogue-alpha",

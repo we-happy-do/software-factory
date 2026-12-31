@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,10 +14,31 @@ from factory.context_pack import render_stage_brief, stage_config_key
 from factory.csr_bridge import CSRVerificationError
 from factory.engine_helpers import dispatch_round
 from factory.engine_workspace import (
+    DISPATCH_RECOVERY as _RECOVERY,
+)
+from factory.engine_workspace import (
+    DISPATCH_UNCERTAIN as _UNCERTAIN,
+)
+from factory.engine_workspace import (
+    FAILED_AGENT_STATUSES as _FAILED_AGENT_STATUSES,
+)
+from factory.engine_workspace import (
+    RUNNING_AGENT_STATUSES as _RUNNING_AGENT_STATUSES,
+)
+from factory.engine_workspace import (
+    SETTLED_AGENT_STATUSES as _SETTLED,
+)
+from factory.engine_workspace import (
+    check_agent_inspection as _check_inspection,
+)
+from factory.engine_workspace import (
     check_resume_checkout,
     ensure_workspace,
     verify_binding,
     verify_cleanup_binding,
+)
+from factory.engine_workspace import (
+    uncertain_dispatch as _uncertain,
 )
 from factory.execution_probe import ExecutionProbe
 from factory.machine import escalate
@@ -33,16 +55,6 @@ from factory.review_budget import effective_budget_limit
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
 from factory.runner.paseo_payloads import check_activity, check_inspect_fields
-from factory.stage_archive import (
-    _FAILED_AGENT_STATUSES,
-    _RECOVERY,
-    _RUNNING_AGENT_STATUSES,
-    _SETTLED,
-    _UNCERTAIN,
-    _check_inspection,
-    _uncertain,
-    capture_candidate,
-)
 from factory.states import State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
 
@@ -451,14 +463,6 @@ class StageDispatcher:
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-invalid-output.log")
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Invalid JSON in {effective_result_path}: {exc}", [str(log_path), str(effective_result_path)])
 
-        if settled in {"idle", "completed", "done", "success"} and wait_status.exit_code in (None, 0):
-            try:
-                capture_candidate(self.store, self.repo_cfg, state, self.runner, raw_result, stage_key)
-            except (OSError, ValueError, TypeError):
-                return escalate(
-                    state, "RUNTIME_ERROR", "无法保存阶段归档证据。请核对原结果与存储后 resume 续接。",
-                    [str(effective_result_path)],
-                )
         payload: Any = raw_result
         if validator is not None:
             try:
@@ -466,5 +470,28 @@ class StageDispatcher:
             except (ValueError, TypeError, KeyError, OSError, StoreCorruptionError, CSRVerificationError) as exc:
                 log_path = self._capture_agent_logs(state, agent_id, f"{stem}-invalid-output.log")
                 return escalate(state, validation_error_code, str(exc), [str(log_path), str(effective_result_path)])
+
+        archive_on_done = (
+            self.repo_cfg.runner.archive_agent_on_done
+            if state.archive_agent_on_done is None
+            else state.archive_agent_on_done
+        )
+        raw_status = str(raw_result.get("status", "")).strip().lower()
+        if (
+            archive_on_done
+            and not self._legacy_paseo(state)
+            and not state.protects(agent_id)
+            and settled in {"idle", "completed", "done", "success"}
+            and wait_status.exit_code in (None, 0)
+            and raw_status != "needs_human"
+        ):
+            try:
+                self.runner.archive(agent_id)
+            except Exception as exc:
+                with contextlib.suppress(OSError):
+                    self.store.write_log(
+                        "stage-archive.log",
+                        f"[{_utc_now_iso()}] best-effort archive failed for {agent_id} ({stage_key}): {type(exc).__name__}: {exc}\n",
+                    )
 
         return payload, effective_result_path

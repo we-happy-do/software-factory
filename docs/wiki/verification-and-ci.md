@@ -1,7 +1,7 @@
 ---
 title: 本地验证、双钩子与 CI 门禁
 category: 工程与门禁
-summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收与 ACP 夹具、回调送达与分端导航核验、工作树创建凭证与恢复检查
+summary: check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收与 ACP 夹具、回调送达与分端导航核验
 ---
 
 # 本地验证、双钩子与 CI 门禁
@@ -57,17 +57,7 @@ Python 3.12 和 3.10 各自并行运行五个分片。两者都由 `scripts/ci_s
 
 ## Paseo 工作区隔离验收
 
-先运行 `python3 -W error -m unittest tests.test_paseo_dispatch tests.test_paseo_cleanup -v`。在 provider 锁等待期间撤销工作区时，应确认实际启动次数为零。若首次启动后原 token 在重试取锁前出现，启动总次数应为一次，只有证据唯一且一致时才续接。中止前在临时工作树放入被 Git 忽略的草稿，首次清理及重试都应保留草稿，分别核对工作区已归档和 Git 目录仍存在。仅检查终态或异常码无法发现重复派单与误删。
-
-用临时 Git 工作树分别为已跟踪文件设置 `assume-unchanged` 和 `skip-worktree`，再写入草稿。分别测试直接中止和先锁定工作树中止、解锁后重试。核对草稿内容与索引标记未变，状态为 `ABORTED`、`archived`，且 `PASEO_GIT_FAILED` 附有索引检查提示。
-
-另在临时仓库检查 Git 工作树归属。冻结后、首次运行前，手动在预期路径创建同分支工作树。再用独立用例在暂停期间移走工厂工作树，将原工作树切到分离 HEAD，在原路径以原分支创建另一棵干净工作树。记录替换前后的 `git rev-parse --absolute-git-dir`。路径、分支与 HEAD 一致仍不足以证明归属。验收时应确认未向未获授权的工作树派单，中止及清理重试均保留该目录。若目录消失，即使返回 `done` 也判为失败。
-
-归属回归要分开检查每个操作的副作用。恢复时执行 `resume` 后继续执行 `run`，比较派发事件增量。清理时分别在首次中止前、归档失败后重试前以及进入 Git 管理锁时替换目录，独立核对归档记录、原树和替换树。归档前已发生替换时应阻止归档，不能只检查 Git 删除是否被拦截。另在 setup 失败后分别保留原树和换入同分支新树，检查只有创建证据仍匹配的原树能继续执行 setup。
-
-核查创建凭证时，在临时仓库分别移走运行目录中的 `worktree-owner.json` 和 Git 管理目录中的对应随机标记。每次仅移走其中一项，保留原件，核实恢复和清理都不会自动补录证据。对照组保持两项完整，在原树重试 setup 并核对凭证未变化。对旧任务单独核验原 Agent 的续接，不能用新版任务删除凭证来模拟旧状态。
-
-运行 `python3 -W error -m unittest tests.test_worktree_ownership -v` 检查 Git 工作树归属。该离线套件使用真实临时 Git 仓库与模拟 provider，覆盖管理目录名复用、重试查询 Agent 清单时换树、`resume --reverify` 入口和旧版非 Paseo 恢复。它不启动真实 Paseo daemon，实机验收另按下列步骤执行。
+先运行 `python3 -W error -m unittest tests.test_paseo_dispatch tests.test_paseo_cleanup tests.test_best_effort_stage_archive -v`。重点核对 provider 锁等待与防重派、best-effort 阶段归档（跳过发起与回调会话、失败不阻断流程）、自建工作树终态清理、外部工作树保护、并发 `abort` 与 `retry-cleanup` 重试路径。
 
 默认离线运行 `python3 -W error -m unittest tests.test_paseo_workspace_integration -v`，实机用例跳过。不得将跳过、模拟、帮助输出或离线门禁计为实机通过。需要单层 `bwrap` 隔离一键执行实机套件时，可直接运行 `python3 scripts/run_paseo_live.py`（将整棵当前工作树只读挂载至 `/workspace`——测试进程可读工作树内文件，请使用不含生产配置的独立干净检出——不挂宿主 `$HOME`、独立网络回环并自动清理临时目录）。升级前在一次性 Linux 系统中准备 Paseo CLI 与 daemon 0.23.0、Git 和专用测试 provider。仅使用可信测试 PATH，provider 须能在空 HOME 下无交互执行 shell 命令并写入临时 run 的结果目录。不得挂载生产目录或复制用户凭据。以下环境声明须与真实隔离条件一致：
 
@@ -87,7 +77,7 @@ FACTORY_PASEO_INTEGRATION=1 python3 -W error -m unittest tests.test_paseo_worksp
 
 ### 跨仓管理、回调与客户端验收
 
-先离线运行 `python3 -W error -m unittest tests.test_management_docs tests.test_overview tests.test_execution_probe tests.test_navigation tests.test_progress_dispatch tests.test_stage_archive tests.test_paseo_workspace_integration.IsolationTests -v`。在真实临时 Git 树和进程中复核锁等待、PID 复用、恢复与换树。单独记录模拟 provider 的覆盖范围。按上文的隔离步骤运行全组 LiveTests，缺少可销毁环境、专用 provider、原生父关系或收件端证据时标记 `needs_human` 并写明缺项。
+先离线运行 `python3 -W error -m unittest tests.test_management_docs tests.test_overview tests.test_execution_probe tests.test_navigation tests.test_progress_dispatch tests.test_best_effort_stage_archive tests.test_paseo_workspace_integration.IsolationTests -v`。按上文的隔离步骤运行全组 LiveTests，缺少可销毁环境、专用 provider、原生父关系或收件端证据时标记 `needs_human` 并写明缺项。
 
 1. 从隔离的 home_repo 会话初始化两个项目的同名任务，包含同仓并发。分别核对默认总览、显式项目和历史范围、项目注册请求次数、自定义项目名称、工作区及各阶段完整 ID、原生 `ParentAgentId` 和实际 `pwd -P`。对照默认通知、改绑、关闭三种选择。查看各收件端原始用户消息，比对发送次数、内容和未收到的任务，排除助手复述或伪造消息。
 2. 通过引擎和真实发送线程验证进度，核对结果及后继状态先于阶段归档落盘，比较归档前后的成员清单、阶段回执、暂停现场与终态重试。再独立核验跨会话恢复、队列接力、返工、进程强杀与重启后的绑定、实际启动和发送次数。专用 provider 与真实 Codex 结果分列，不读取或修改 Codex 数据库。

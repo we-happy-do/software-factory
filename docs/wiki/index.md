@@ -17,7 +17,7 @@
 
 ## 工程与门禁
 
-- [本地验证、双钩子与 CI 门禁](./verification-and-ci.md)：check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收与 ACP 夹具、回调送达与分端导航核验、工作树创建凭证与恢复检查
+- [本地验证、双钩子与 CI 门禁](./verification-and-ci.md)：check.py / verify.py 验证体系、verify-pass-tree 印章、Git 双钩子、3 分钟 CI 预算、Paseo 隔离验收与 ACP 夹具、回调送达与分端导航核验
 
 ## 常青契约与操作手册
 

@@ -259,21 +259,6 @@ def check_activity(
         raise ValueError("Incomplete activity evidence")
 
 
-def stage_receipt(raw: str, expected: str) -> str:
-    row = receipt(raw)
-    if not _consistent_aliases(row, "agentId", "archivedAt", "archived") or row.get("archived", True) is not True:
-        raise unsupported("contradictory stage archive receipt")
-    if row.get("agentId") != expected or any(
-        row[k] != expected for k in ("id", "Id", "AgentId", "agent_id") if k in row
-    ):
-        raise unsupported("stage archive identity")
-    if row.get("status") == "failed":
-        raise RunnerError("Stage archive rejected", code="ARCHIVE_FAILED")
-    if row.get("status") != "archived" or row.get("ok", True) is not True:
-        raise unsupported("stage archive acknowledgement")
-    return _text(row, "archivedAt")
-
-
 def confirm_archive(raw: str, expected: str) -> None:
     row = receipt(raw)
     if row.get("workspaceId") != expected or row.get("status") != "archived":

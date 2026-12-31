@@ -380,11 +380,6 @@ def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None, *
         "concurrency_metrics": st.concurrency_metrics.to_public_dict(),
         "budgets": st.budgets.to_dict(),
         "review_budget": build_review_budget_summary(st, repo_cfg),
-        "stage_archives": [
-            {key: getattr(row, key) for key in ("agent_id", "stage", "substep", "round_num", "kind",
-                                               "decision", "reason", "paseo", "codex", "retry_reason")}
-            for row in st.stage_archives
-        ],
         "escalation": esc, "active_agent": act, "paseo_workspace": workspace_status(st),
         "origin_agent_id": st.origin_agent_id, "caller_agent_id": st.caller_agent_id,
         "updated_at": st.updated_at,

@@ -31,14 +31,16 @@ from tests.test_origin_agent_binding_e2e import (
 
 def _assert_callbacks(test, messages, mode, state):
     """The alert has an independent delivery path. Only ordinary progress is FIFO."""
-    test.assertCountEqual([m.split()[1] for m in messages], ["PROGRESS", "PROGRESS", "WAITING_HUMAN"])
+    binding = state.paseo_workspace
+    stage_pairs = (
+        [("IMPLEMENTING", binding.agent_ids[0])]
+        if len(binding.agent_ids) == 1
+        else [("PLANNING", binding.agent_ids[0]), ("IMPLEMENTING", binding.agent_ids[1])]
+    )
+    test.assertCountEqual([m.split()[1] for m in messages], ["PROGRESS"] * len(stage_pairs) + ["WAITING_HUMAN"])
     progress = [m for m in messages if m.split()[1] == "PROGRESS"]
     alert = next(m for m in messages if m.split()[1] == "WAITING_HUMAN")
-    binding = state.paseo_workspace
-    plan, impl = binding.agent_ids
-    for message, stage, agent in (
-        (progress[0], "PLANNING", plan), (progress[1], "IMPLEMENTING", impl), (alert, "WAITING_HUMAN", None),
-    ):
+    for message, (stage, agent) in (*zip(progress, stage_pairs, strict=True), (alert, ("WAITING_HUMAN", None))):
         lines = message.splitlines()
         test.assertEqual([s for s in lines if s.startswith("repo=")],
                          [f"repo={state.repo_name} run_id=`{state.run_id}` State: {stage}"])
@@ -47,9 +49,9 @@ def _assert_callbacks(test, messages, mode, state):
         test.assertEqual((len(locations), len(actors)), (1, 1))
         where, who = locations[0], actors[0]
         test.assertEqual(lines.index(who) < lines.index(where), mode == "conversation")
-        if stage == "PLANNING" and "`" not in where:
+        if stage in {"PLANNING", "IMPLEMENTING"} and "`" not in where:
             # Before the first binding, the saved transition only has the worktree.
-            test.assertEqual(where, f"定位：{binding.path} · PLANNING")
+            test.assertEqual(where, f"定位：{binding.path} · {stage}")
         else:
             test.assertEqual(where, f"定位：{binding.title} · {stage} · `{binding.workspace_id}`")
         if agent is None:
@@ -517,7 +519,7 @@ class LiveTests(unittest.TestCase):
                 repo = RepoConfig(name, str(roots[name]), runner=cfg, desktop_notify=False)
                 return FactoryEngine(store, repo, runner, None).run_until_pause()
 
-            archive_stage = runner.archive_stage
+            archive_orig = runner.archive
             before = set()
             launch_attempts = []
             invoke = subprocess.run
@@ -528,28 +530,20 @@ class LiveTests(unittest.TestCase):
                 return invoke(args, *pos, **kw)
 
             def observe_archive(aid):
-                member, = [a for a in runner.list_agents() if a.id == aid]
-                self.assertIsNone(member.archived_at)
-                disk, = [s for s in (store.load_state() for store in stores)
-                         if s.run_id == member.labels["factory_run"] and s.worktree_path == member.cwd]
-                self.assertEqual(disk.state, State.IMPLEMENTING)
-                row, = disk.stage_archives
-                self.assertEqual((row.agent_id, row.decision, row.paseo), (aid, "eligible", "archiving"))
-                self.assertEqual(json.loads(Path(row.result_path).read_text())["status"], "passed")
                 before.add(aid)
-                return archive_stage(aid)
+                return archive_orig(aid)
 
             with (
                 patch("factory.engine_dispatch.render_stage_brief", _engine_brief),
                 patch.object(runner, "create_project", wraps=runner.create_project) as register,
-                patch.object(runner, "archive_stage", side_effect=observe_archive) as archive,
+                patch.object(runner, "archive", side_effect=observe_archive) as archive,
                 patch.object(subprocess, "run", observe_attempts),
                 patch.object(runner, "send_message", wraps=runner.send_message) as send,
                 ThreadPoolExecutor(3) as pool,
             ):
                 states = list(pool.map(run, stores))
             self.assertEqual([s.state for s in states], [State.WAITING_HUMAN] * 3)
-            self.assertEqual(archive.call_count, 3)
+            self.assertEqual(archive.call_count, 0)
             self.assertEqual(register.call_count, 1)
             self.assertEqual(Path(register.call_args.args[0]), roots["east"])
             projects = {p.path: p for p in runner.list_projects()}
@@ -559,14 +553,14 @@ class LiveTests(unittest.TestCase):
             run_ids = [s.run_id for s in states]
             workspace_ids = [s.paseo_workspace.workspace_id for s in states]
             self.assertEqual(len(set(workspace_ids)), len(run_ids))
-            self.assertCountEqual(launch_attempts, workspace_ids * 2)
+            self.assertCountEqual(launch_attempts, workspace_ids)
             print("launch attempts", launch_attempts, "registration requests", register.call_count)
             self.assertEqual(set(workspaces), {home_ws, *workspace_ids})
             self.assertNotEqual(workspaces[workspace_ids[0]].title, workspaces[workspace_ids[2]].title)
             self.assertEqual(len({s.worktree_path for s in states}), 3)
             members = {a.id: a for a in runner.list_agents()}
             self.assertEqual(set(members), {home_id, receiver, *(a for s in states for a in s.paseo_workspace.agent_ids)})
-            self.assertEqual(len(members), 8)
+            self.assertEqual(len(members), 5)
             observed_parent_ids = set()
             for store, state, mode in zip(stores, states, modes, strict=True):
                 self.assertEqual(store.load_state().management_mode, mode)
@@ -574,24 +568,18 @@ class LiveTests(unittest.TestCase):
                 ws = workspaces[binding.workspace_id]
                 self.assertEqual(binding.project_id, projects[str(roots[state.repo_name])].id)
                 self.assertEqual((ws.path, ws.title, ws.background), (state.worktree_path, binding.title, False))
-                plan, impl = store.load_state().stage_archives
-                self.assertEqual([plan.agent_id, impl.agent_id], binding.agent_ids)
-                self.assertEqual((plan.paseo, impl.decision), ("confirmed", "held"))
-                self.assertIn(plan.agent_id, before)
-                self.assertTrue(plan.receipt)
-                self.assertEqual(members[plan.agent_id].archived_at, plan.receipt)
-                self.assertIsNone(members[impl.agent_id].archived_at)
-                for row, stage in ((plan, "planning"), (impl, "implementing")):
-                    member = members[row.agent_id]
-                    raw = runner.inspect(row.agent_id).raw
-                    observed_parent_ids.add(raw["ParentAgentId"])
-                    self.assertEqual((raw["Id"], member.workspace_id), (row.agent_id, ws.id))
-                    self.assertEqual(member.labels["factory_dispatch"], row.token)
-                    self.assertEqual(member.labels["factory_stage"], stage)
-                    pwd, marker = (store.results_dir / f"{stage}-r1.json.pwd").read_text().splitlines()
-                    self.assertEqual({pwd, raw["Cwd"], member.cwd}, {ws.path})
-                    self.assertEqual(marker, f"{state.run_id}-{stage.upper()}-1")
-                    print("stage", state.run_id, ws.id, row.agent_id, raw["ParentAgentId"], pwd, row.paseo)
+                impl_id, = binding.agent_ids
+                self.assertNotIn(impl_id, before)
+                self.assertIsNone(members[impl_id].archived_at)
+                member = members[impl_id]
+                raw = runner.inspect(impl_id).raw
+                observed_parent_ids.add(raw["ParentAgentId"])
+                self.assertEqual((raw["Id"], member.workspace_id), (impl_id, ws.id))
+                self.assertEqual(member.labels["factory_stage"], "implementing")
+                pwd, marker = (store.results_dir / "implementing-r1.json.pwd").read_text().splitlines()
+                self.assertEqual({pwd, raw["Cwd"], member.cwd}, {ws.path})
+                self.assertEqual(marker, f"{state.run_id}-IMPLEMENTING-1")
+                print("stage", state.run_id, ws.id, impl_id, raw["ParentAgentId"], pwd)
             self.assertEqual(observed_parent_ids, {home_id})
             with patch.dict(os.environ, {"PASEO_AGENT_ID": home_id}):
                 overview = _cli(config, "overview", "--budgets")
@@ -602,7 +590,7 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(_cli(config, "overview", "--repo", "west")["count"], 1)
             with patch.dict(os.environ, {"PASEO_AGENT_ID": receiver}):
                 self.assertEqual(_cli(config, "overview")["count"], 0)
-            self.assertEqual(send.call_count, 6)
+            self.assertEqual(send.call_count, 4)
             for target, index in ((receiver, 0), (home_id, 2)):
                 notified_id = run_ids[index]
                 expected = [c.args[1] for c in send.call_args_list if c.args[0] == target]
@@ -614,6 +602,21 @@ class LiveTests(unittest.TestCase):
                 _assert_callbacks(self, received, modes[index], states[index])
                 self.assertTrue(all(len(m) <= 1500 for m in received))
                 print("recipient", target, notified_id, len(received), flush=True)
+            passed_store = stores[0]
+            passed_state = passed_store.load_state()
+            passed_state.state = State.IMPLEMENTING
+            passed_state.active_agent = None
+            passed_store.save_state(passed_state)
+            passed_repo = RepoConfig(passed_state.repo_name, str(roots[passed_state.repo_name]), runner=cfg, desktop_notify=False)
+            with (
+                patch("factory.engine_dispatch.render_stage_brief",
+                      lambda **kw: _brief(result={"status": "passed", "summary": "sandbox"}, **kw)),
+                patch.object(runner, "archive", side_effect=observe_archive) as passed_archive,
+            ):
+                done_id, _, _ = _dispatch(passed_store, passed_repo, runner)
+            self.assertEqual(passed_archive.call_count, 1)
+            self.assertIn(done_id, before)
+            self.assertIsNotNone({a.id: a for a in runner.list_agents()}[done_id].archived_at)
 
     def test_home_alias_registration_and_warm_restart(self):
         from factory.engine_workspace import ensure_workspace

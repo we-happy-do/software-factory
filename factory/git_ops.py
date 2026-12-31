@@ -16,7 +16,7 @@ from pathlib import Path
 
 from factory import repo_identity
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
-from factory.repo_identity import GitError, WorktreeOwner, repo_git_admin_lock
+from factory.repo_identity import GitError, repo_git_admin_lock
 from factory.repo_identity import check_git_credential_for_host as check_git_credential_for_host
 from factory.store import ensure_factory_excluded
 
@@ -159,23 +159,25 @@ def prepare_worktree(
     resolved_root, clean_slug = Path(repo_root).expanduser().resolve(), slug.strip().strip("/")
     if not clean_slug:
         raise GitError("slug must be non-empty")
-    branch_name, owner = (clean_slug if clean_slug.startswith("factory/") else f"factory/{clean_slug}"), None
+    branch_name = clean_slug if clean_slug.startswith("factory/") else f"factory/{clean_slug}"
     if existing_worktree is not None:
         wt = Path(existing_worktree).expanduser().resolve()
         branch, created_by_factory = repo_identity.external_branch(wt, base_branch), False
     else:
-        owner = WorktreeOwner(resolved_root, run_id, branch_name)
+        if not run_id or run_id in {".", ".."} or Path(run_id).name != run_id:
+            raise GitError("Invalid worktree run ID")
+        wt, branch, created_by_factory = resolved_root / ".worktrees" / f"factory-{run_id}", branch_name, True
         with repo_git_admin_lock(resolved_root):
             if _run_git_bytes(resolved_root, ["remote", "get-url", "origin"], check=False).returncode == 0:
                 _run_git_bytes(resolved_root, ["fetch", "origin", base_branch], check=False)
             start_ref = _resolve_base_ref(resolved_root, base_branch)
-            owner.check_destination()
-            wt, branch, created_by_factory = owner.path, branch_name, True
-            if not wt.exists() and not owner.receipt.exists():
+            if wt.resolve() != wt:
+                raise GitError(f"Redirected worktree path: {wt}")
+            if not wt.exists():
                 wt.parent.mkdir(parents=True, exist_ok=True)
                 _run_git_bytes(resolved_root, ["worktree", "add", "-b", branch, str(wt), start_ref])
-                owner.record_creation()
-            owner.verify(wt)
+            elif repo_identity.resolve_worktree_branch(wt) != branch:
+                raise GitError(f"Existing factory worktree {wt} is not on expected branch {branch!r}")
     workspace = WorkspaceResult(worktree_path=wt, branch=branch, created_by_factory=created_by_factory)
     if on_worktree is not None:
         on_worktree(workspace)
@@ -185,23 +187,17 @@ def prepare_worktree(
         if not script.is_file():
             raise GitError(f"sync_skills_script not found: {script}")
         sync_cmd = [str(script), "--repo", str(wt)] if os.access(script, os.X_OK) else ["bash", str(script), "--repo", str(wt)]
-        if owner:
-            owner.verify(wt)
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
         with setup_guard(wt) if setup_guard and raw_cmd else contextlib.nullcontext(()) as fds:
-            if owner:
-                owner.verify(wt)
             _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log", guard_fds=fds)
-    if owner:
-        owner.verify(wt)
     return workspace
 
 
 def cleanup_worktree(
-    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected: tuple[str, str] | None = None, owner: WorktreeOwner | None = None,
+    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected_branch: str | None = None
 ) -> None:
-    """Retain bound checkouts intact because writers need not take our admin lock."""
+    """Remove a factory-created worktree; never touch external user checkouts."""
     if not created_by_factory:
         return
     resolved_root, resolved_wt = Path(repo_root).expanduser().resolve(), Path(worktree_path).expanduser().resolve()
@@ -209,21 +205,20 @@ def cleanup_worktree(
         raise GitError("Refusing to remove main repository root as a worktree")
     with repo_git_admin_lock(resolved_root):
         if resolved_wt.exists():
-            dest = repo_identity.retention_destination(resolved_wt, expected) if expected is not None else None
-            if owner:
-                owner.verify(resolved_wt)
-            if dest is not None:
-                _run_git_bytes(resolved_root, ["worktree", "move", str(resolved_wt), str(dest)])
-                return
+            try:
+                repo_identity.main_checkout(resolved_root, resolved_wt)
+            except (OSError, ValueError) as exc:
+                raise GitError(f"Worktree {resolved_wt} does not match repository {resolved_root}: {exc}") from exc
+            if expected_branch and repo_identity.resolve_worktree_branch(resolved_wt) != expected_branch:
+                raise GitError(f"Worktree {resolved_wt} is not on expected branch {expected_branch!r}")
             proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
             if proc.returncode != 0 and resolved_wt.exists():
                 raise GitError(f"Failed to remove worktree {resolved_wt}: {proc.stderr!r}")
-        if expected is None:
-            _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
+        _run_git_bytes(resolved_root, ["worktree", "prune"], check=False)
 
 
 def delete_merged_branch(repo_root: Path, branch: str, *, expected_head: str | None = None, preserve_remote: bool = False) -> None:
-    """Only remove matching merged refs. A bound run cannot prove remote ref continuity."""
+    """Safely remove matching merged local (and optionally remote) branch refs."""
     root, ref = Path(repo_root).expanduser().resolve(), f"refs/heads/{branch.strip()}"
     if not branch.strip():
         return
@@ -231,14 +226,12 @@ def delete_merged_branch(repo_root: Path, branch: str, *, expected_head: str | N
         _run_git_bytes(root, ["check-ref-format", ref])
         query = ["for-each-ref", "--format=%(objectname) %(worktreepath)", ref]
         local = _run_git_text(root, query)
-        if preserve_remote and expected_head and local.partition(" ")[0] == expected_head:
-            local = ""  # The retained checkout still needs its branch.
         if local and (not _SHA40_RE.fullmatch(local) or (expected_head and local != expected_head)):
             raise GitError("Local branch changed or checked out")
-        if "origin" in _run_git_text(root, ["remote"]).splitlines():
+        if not preserve_remote and "origin" in _run_git_text(root, ["remote"]).splitlines():
             remote = _run_git_text(root, ["ls-remote", "--heads", "origin", ref])
             if remote:
-                if preserve_remote or (expected_head and remote != f"{expected_head}\t{ref}"):
+                if expected_head and remote != f"{expected_head}\t{ref}":
                     raise GitError("Cannot safely delete remote branch")
                 _run_git_bytes(root, ["push", "origin", "--delete", ref], timeout_sec=30)
         if local:

@@ -402,10 +402,6 @@ class PaseoRunner:
         if proc.stderr.strip():
             raise payloads.unsupported("stop confirmation")
 
-    def archive_stage(self, agent_id: str) -> str:
-        raw = self._workspace_command("archive", payloads.identifier(agent_id))
-        return payloads.stage_receipt(raw, agent_id)
-
     def archive(self, agent_id: str) -> None:
         """Archive a completed Paseo agent session."""
         proc = self._run_cli(["archive", agent_id], context="archive", timeout=30)

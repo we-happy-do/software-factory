@@ -5,7 +5,7 @@ import unittest
 
 MODULES = {
     "origin": {"test_origin_agent_binding_e2e"},
-    "cleanup": {"test_paseo_cleanup", "test_worktree_ownership"},
+    "cleanup": {"test_paseo_cleanup"},
     "engine": {"test_engine_e2e", "test_group_concurrency_e2e"},
     "queue": {"test_phase_concurrency_e2e", "test_queue_relay_e2e"},
 }
