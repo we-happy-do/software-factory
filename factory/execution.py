@@ -56,6 +56,8 @@ def describe_execution(st: RunState, *, queue_reason: str | None = None) -> Exec
         label = "等待人工确认" if human else "已熔断"
         return ExecutionView("human" if human else "stopped", label + (f"：{display_text(reason, 120)}" if reason else ""))
     if stage == State.QUEUED:
+        if st.resume_target_state is None and st.created_worktree_by_factory and st.worktree_path:
+            return ExecutionView("factory", "准备工作区")
         reason_key = queue_reason or st.queue_block_reason
         return ExecutionView("queue", _QUEUE_REASONS.get(reason_key, "排队") if reason_key else "排队")
     if stage == State.INTAKE:

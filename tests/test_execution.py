@@ -87,6 +87,21 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("依赖", describe_execution(queued).action)
         self.assertIn("租约", describe_execution(queued, queue_reason="lease").action)
 
+    def test_queued_factory_worktree_shows_workspace_preparation(self):
+        preparing = RunState(
+            "r", "repo", State.QUEUED,
+            worktree_path="/repo/.worktrees/factory-r",
+            created_worktree_by_factory=True,
+        )
+        self.assertEqual(describe_execution(preparing), ExecutionView("factory", "准备工作区"))
+        self.assertEqual(describe_execution(preparing, queue_reason="lease"), ExecutionView("factory", "准备工作区"))
+
+        resuming = replace(preparing, resume_target_state=State.IMPLEMENTING, queue_block_reason="REPO_BUSY")
+        self.assertEqual(describe_execution(resuming), ExecutionView("queue", "等待同仓任务"))
+
+        external = replace(preparing, created_worktree_by_factory=False)
+        self.assertEqual(describe_execution(external), ExecutionView("queue", "排队"))
+
     def test_build_navigation_text_location_only(self):
         st = RunState(
             "r", "repo", State.REVIEWING,

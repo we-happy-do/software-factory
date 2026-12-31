@@ -427,3 +427,80 @@ class DispatchTests(unittest.TestCase):
                 _reconcile(state, runner, settled=True)
             self.assertEqual(ctx_missing.exception.code, "PASEO_DISPATCH_UNCERTAIN")
             mock_missing_inspect.assert_not_called()
+
+    def test_reconcile_settled_rejects_nonzero_background_work_or_waiting_on(self):
+        from factory.engine_dispatch import _reconcile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            result_file = root / "implementing-r1.json"
+            result_file.write_text(json.dumps({"status": "completed", "summary": "done"}), encoding="utf-8")
+
+            runner = PaseoRunner(launch_lock_dir=root, sleep_fn=lambda _: None)
+            dispatch_id = "tok-activity-1"
+            aid = "agent-act-0001"
+            labels = {
+                "factory_run": "rid-act",
+                "factory_stage": "implementing",
+                "factory_round": "1",
+                "factory_dispatch": dispatch_id,
+            }
+            binding = PaseoWorkspace(
+                "rid-act", runner.target_key(), tmp, str(wt), "Task", "bound",
+                "proj-1", "ws-1", "ws-1", agent_ids=[aid], dispatch_tokens={aid: dispatch_id},
+            )
+            active = ActiveAgentRef(
+                aid, State.IMPLEMENTING, None, 1, "codex", str(result_file),
+                "2026-12-30T00:00:00Z", dispatch_token=dispatch_id,
+            )
+            state = RunState(
+                "rid-act", "repo", State.IMPLEMENTING, worktree_path=str(wt),
+                branch="factory/rid-act", active_agent=active, paseo_workspace=binding,
+            )
+            inspected = AgentStatus(
+                aid, "idle",
+                raw={
+                    "Id": aid, "WorkspaceId": "ws-1", "Cwd": str(wt),
+                    "Status": "idle", "Labels": dict(labels), "Background": False,
+                },
+            )
+
+            for bg_work, waiting_on in (
+                ({"count": 1}, 0),
+                ({"count": 0, "shells": 1}, None),
+                (None, 1),
+                ({"count": 0}, 2),
+            ):
+                with self.subTest(reject=(bg_work, waiting_on)):
+                    row = Agent(
+                        aid, "ws-1", str(wt), "idle", dict(labels),
+                        background_work=bg_work, waiting_on=waiting_on, background=False,
+                    )
+                    with (
+                        patch.object(runner, "list_agents", return_value=[row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                        self.assertRaises(RunnerError) as ctx_err,
+                    ):
+                        _reconcile(state, runner, settled=True)
+                    self.assertEqual(ctx_err.exception.code, "PASEO_DISPATCH_UNCERTAIN")
+
+            for bg_work, waiting_on in (
+                (None, None),
+                (None, 0),
+                ({"count": 0}, 0),
+                ({"count": 0, "shells": 0}, None),
+            ):
+                with self.subTest(allow=(bg_work, waiting_on)):
+                    row = Agent(
+                        aid, "ws-1", str(wt), "idle", dict(labels),
+                        background_work=bg_work, waiting_on=waiting_on, background=False,
+                    )
+                    with (
+                        patch.object(runner, "list_agents", return_value=[row]),
+                        patch.object(runner, "inspect", return_value=inspected),
+                    ):
+                        ref, obs = _reconcile(state, runner, settled=True)
+                    self.assertEqual(ref.agent_id, aid)
+                    self.assertEqual(obs.status, "idle")

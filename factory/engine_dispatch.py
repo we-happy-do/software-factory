@@ -121,7 +121,11 @@ def _reconcile(state: RunState, runner: PaseoRunner, *, settled: bool = False, s
             raise _uncertain(state)
         inspected = _inspect(runner, agent.id)
         _check_inspection(state, inspected, agent.id, agent.labels, allow_background=allow_background)
-        if settled and inspected.status.lower() not in _SETTLED:
+        if settled and (
+            inspected.status.lower() not in _SETTLED
+            or (agent.background_work is not None and any(agent.background_work.values()))
+            or (agent.waiting_on is not None and agent.waiting_on > 0)
+        ):
             raise _uncertain(state)
         active.dispatch_token = agent.labels["factory_dispatch"]
         return active, inspected
