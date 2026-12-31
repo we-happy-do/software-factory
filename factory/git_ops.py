@@ -194,7 +194,9 @@ def prepare_worktree(
     return workspace
 
 
-def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory: bool) -> None:
+def cleanup_worktree(
+    repo_root: Path, worktree_path: Path, *, created_by_factory: bool, expected_branch: str | None = None
+) -> None:
     """Remove a factory-created worktree; never touch external user checkouts."""
     if not created_by_factory:
         return
@@ -203,6 +205,12 @@ def cleanup_worktree(repo_root: Path, worktree_path: Path, *, created_by_factory
         raise GitError("Refusing to remove main repository root as a worktree")
     with repo_git_admin_lock(resolved_root):
         if resolved_wt.exists():
+            try:
+                repo_identity.main_checkout(resolved_root, resolved_wt)
+            except (OSError, ValueError) as exc:
+                raise GitError(f"Worktree {resolved_wt} does not match repository {resolved_root}: {exc}") from exc
+            if expected_branch and repo_identity.resolve_worktree_branch(resolved_wt) != expected_branch:
+                raise GitError(f"Worktree {resolved_wt} is not on expected branch {expected_branch!r}")
             proc = _run_git_bytes(resolved_root, ["worktree", "remove", "--force", str(resolved_wt)], check=False)
             if proc.returncode != 0 and resolved_wt.exists():
                 raise GitError(f"Failed to remove worktree {resolved_wt}: {proc.stderr!r}")

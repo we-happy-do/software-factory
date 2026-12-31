@@ -81,6 +81,19 @@ def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
     state.active_agent = state.pending_dispatch = None
 
 
+def _stop_unbound(state: RunState, runner: AgentRunner) -> None:
+    if not state.active_agent:
+        return
+    aid = state.active_agent.agent_id
+    if not state.protects(aid):
+        runner.stop(aid)
+        if isinstance(runner, PaseoRunner):
+            inspected = runner.inspect(aid)
+            if inspected.status.lower() not in _SETTLED:
+                raise ValueError("Unconfirmed stop")
+    state.active_agent = None
+
+
 def _git_cleanup(state: RunState, cfg: RepoConfig) -> None:
     root = Path(cfg.root).expanduser().resolve()
     if state.worktree_path and state.created_worktree_by_factory:
@@ -93,7 +106,7 @@ def _git_cleanup(state: RunState, cfg: RepoConfig) -> None:
                 or state.branch != f"factory/{slugify_run_id(state.run_id)}"
             ):
                 raise ValueError("Redirected worktree")
-        git_ops.cleanup_worktree(root, wt, created_by_factory=True)
+        git_ops.cleanup_worktree(root, wt, created_by_factory=True, expected_branch=state.branch)
     if (
         state.state == State.MERGED
         and cfg.delete_branch_on_merge
@@ -130,13 +143,12 @@ def _failed(store: RunStore, state: RunState, step: str, exc: Exception) -> RunS
     return state
 
 
-def finish_cleanup(
-    store: RunStore, cfg: RepoConfig, state: RunState, runner: AgentRunner, *, retry: bool = False
-) -> RunState:
-    """Caller owns worker.lock. Never turn a cleanup fault into an escalation."""
+def _run_cleanup(
+    store: RunStore, cfg: RepoConfig, state: RunState, runner: AgentRunner
+) -> tuple[RunState, bool]:
     binding = state.paseo_workspace
     if state.state not in TERMINAL_STATES or (binding and binding.archive_status == "done"):
-        return state
+        return state, True
     step = "IDENTITY"
     try:
         if binding:
@@ -158,6 +170,10 @@ def finish_cleanup(
                 store.save_state(state)
         elif state.pending_dispatch:
             raise ValueError("Missing dispatch binding")
+        elif state.active_agent:
+            step = "STOP"
+            _stop_unbound(state, runner)
+            store.save_state(state)
         step = "GIT"
         _git_cleanup(state, cfg)
         if binding:
@@ -165,8 +181,15 @@ def finish_cleanup(
             binding.error = binding.recovery = None
             store.save_state(state)
     except Exception as exc:
-        return _failed(store, state, step, exc)
-    return state
+        return _failed(store, state, step, exc), False
+    return state, True
+
+
+def finish_cleanup(
+    store: RunStore, cfg: RepoConfig, state: RunState, runner: AgentRunner, *, retry: bool = False
+) -> RunState:
+    """Caller owns worker.lock. Never turn a cleanup fault into an escalation."""
+    return _run_cleanup(store, cfg, state, runner)[0]
 
 
 def abort_locked(
@@ -183,12 +206,8 @@ def abort_locked(
             _check_run(store, state, cfg, runner)
             step = "STOP"
             _stop_owned(state, cfg, runner)
-        elif state.active_agent and not state.pending_dispatch and not state.protects(state.active_agent.agent_id):
-            if not isinstance(runner, PaseoRunner):
-                runner.stop(state.active_agent.agent_id)
-            else:
-                with contextlib.suppress(Exception):
-                    runner.stop(state.active_agent.agent_id)
+        elif state.active_agent and not state.pending_dispatch:
+            _stop_unbound(state, runner)
     except Exception as exc:
         failure = exc
     finalize_interrupted_phase_wait(
@@ -213,31 +232,37 @@ def retry_cleanup(
         if state.state not in TERMINAL_STATES:
             raise ValueError("retry-cleanup requires MERGED or ABORTED")
         binding = state.paseo_workspace
+        cfg = None if binding else load_run_repo_config(store.load_intake(), config_path)
         needs_cleanup = bool(
             (binding and binding.archive_status != "done")
             or (
                 not binding
-                and state.created_worktree_by_factory
-                and state.worktree_path
-                and Path(state.worktree_path).exists()
+                and (
+                    state.active_agent
+                    or state.pending_dispatch
+                    or (state.created_worktree_by_factory and state.worktree_path and Path(state.worktree_path).exists())
+                    or (state.state == State.MERGED and cfg is not None and cfg.delete_branch_on_merge and state.branch)
+                )
             )
         )
+        cleaned_ok = True
         if needs_cleanup:
-            cfg = load_run_repo_config(store.load_intake(), config_path)
+            cfg = cfg or load_run_repo_config(store.load_intake(), config_path)
             runner = adapters(cfg)[0]
-            state = finish_cleanup(store, cfg, state, runner, retry=True)
+            state, cleaned_ok = _run_cleanup(store, cfg, state, runner)
             binding = state.paseo_workspace
         retained = not binding and state.created_worktree_by_factory and (
             bool(state.worktree_path) and Path(state.worktree_path).exists()
         )
+        unbound_ok = cleaned_ok and not (retained or state.active_agent or state.pending_dispatch)
         return {
-            "ok": binding.archive_status == "done"
-            if binding
-            else not (retained or state.active_agent or state.pending_dispatch),
+            "ok": binding.archive_status == "done" if binding else unbound_ok,
             "run_id": state.run_id,
             "state": state.state.value,
             "archive_status": binding.archive_status if binding else None,
-            "recovery": binding.recovery if binding else ("自建工作树尚未清理完成，请核对日志后重试。" if retained else None),
+            "recovery": binding.recovery
+            if binding
+            else (None if unbound_ok else "清理未完成，请核对 logs/paseo-cleanup.log 后重试。"),
         }
 
 

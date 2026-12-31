@@ -275,5 +275,86 @@ class CleanupTests(unittest.TestCase):
             runner, "inspect", side_effect=pending
         ):
             engine_cleanup.abort_locked(self.store, cfg, runner, "cancel")
+        self.assertEqual(json.loads(path.read_text())["status"], "closed")
         self.assertEqual(self.store.load_state().paseo_workspace.error, "PASEO_STOP_FAILED")
         self.assertTrue(Path(state.worktree_path).exists())
+
+    def test_retry_cleanup_preserves_worktree_switched_to_other_branch(self):
+        state = self.pause()
+        wt = Path(state.worktree_path)
+        _run_git(self.repo, "worktree", "lock", str(wt))
+        self.cli("abort")
+        self.assertEqual(self.store.load_state().paseo_workspace.archive_status, "archived")
+        _run_git(self.repo, "worktree", "unlock", str(wt))
+        _run_git(wt, "switch", "-c", "user-work")
+        draft = wt / "draft.txt"
+        draft.write_text("keep me\n", encoding="utf-8")
+        res = self.cli("retry-cleanup")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["archive_status"], "archived")
+        self.assertTrue(draft.is_file())
+        self.assertEqual(draft.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_unbound_stop_failure_preserves_active_agent_and_retries_safely(self):
+        state = self.pause()
+        aid, = state.paseo_workspace.agent_ids
+        agent_file = self.h.state_dir / "agents" / (aid + ".json")
+        agent_file.write_text(json.dumps(dict(json.loads(agent_file.read_text()), status="running")))
+        state.paseo_workspace = None
+        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
+        self.store.save_state(state)
+        self.h.set_behavior({"fail_stop": True})
+        self.cli("abort")
+        saved = self.store.load_state()
+        self.assertEqual(saved.state, State.ABORTED)
+        self.assertIsNotNone(saved.active_agent)
+        self.assertTrue(Path(saved.worktree_path).exists())
+        self.h.set_behavior({})
+        res = self.cli("retry-cleanup")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(json.loads(agent_file.read_text())["status"], "closed")
+        self.assertIsNone(self.store.load_state().active_agent)
+        self.assertFalse(Path(saved.worktree_path).exists())
+
+    def test_unbound_retry_skips_stop_for_protected_agent(self):
+        state = self.pause()
+        aid, = state.paseo_workspace.agent_ids
+        agent_file = self.h.state_dir / "agents" / (aid + ".json")
+        agent_file.write_text(json.dumps(dict(json.loads(agent_file.read_text()), status="running")))
+        state.paseo_workspace = None
+        state.origin_agent_id = aid
+        state.state = State.ABORTED
+        state.active_agent = ActiveAgentRef(aid, State.IMPLEMENTING)
+        self.store.save_state(state)
+        res = self.cli("retry-cleanup")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(json.loads(agent_file.read_text())["status"], "running")
+        self.assertIsNone(self.store.load_state().active_agent)
+        self.assertFalse(Path(state.worktree_path).exists())
+
+    def test_unbound_merged_branch_failure_retries_and_reports_status(self):
+        state = self.pause()
+        state.paseo_workspace = None
+        state.state = State.MERGED
+        state.head_sha = _run_git(self.repo, "rev-parse", state.branch)
+        cfg = load_run_repo_config(self.store.load_intake(), Path(self.args[-1]))
+        runner = PaseoRunner(binary=str(self.h.bin_dir / "paseo"))
+        with (
+            self.store.acquire_lock(),
+            patch.dict(os.environ, self.h.make_env(), clear=True),
+            patch.object(git_ops, "delete_merged_branch", side_effect=git_ops.GitError("rejected")),
+        ):
+            self.store.save_state(state)
+            finish_cleanup(self.store, cfg, state, runner)
+        self.assertFalse(Path(state.worktree_path).exists())
+        self.assertEqual(_run_git(self.repo, "rev-parse", "--verify", f"refs/heads/{state.branch}"), state.head_sha)
+        with (
+            patch.dict(os.environ, self.h.make_env(), clear=True),
+            patch.object(git_ops, "delete_merged_branch", side_effect=git_ops.GitError("still rejected")),
+        ):
+            failed = engine_cleanup.retry_cleanup(self.directory, Path(self.args[-1]), lambda _: (runner,))
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["recovery"])
+        done = self.cli("retry-cleanup")
+        self.assertTrue(done["ok"], done)
+        self.assertNotIn(state.branch, _run_git(self.repo, "branch", "--list", state.branch))

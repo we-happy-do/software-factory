@@ -251,7 +251,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort \
   --reason "<abort reason>"
 ```
 
-已进入 `MERGED` 或 `ABORTED` 且归档或 Git 收尾未完成时，核查 `logs/paseo-cleanup.log` 与 `archive_status` 后执行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>`。此操作只重试清理（归档专属工作区与清理自建 worktree，外部 worktree 始终保留），不重新派单或合入。
+已进入 `MERGED` 或 `ABORTED` 且归档或 Git 收尾未完成时，先检查自建工作树并备份其中需保留的未提交改动与未跟踪文件（重试会强制删除工厂自建 worktree），再核查 `logs/paseo-cleanup.log` 与 `archive_status` 后执行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>`。此操作只重试清理（归档专属工作区与清理自建 worktree，外部 worktree 始终保留），不重新派单或合入。
 
 ### 4. 死进程巡检与宿主机定时守护（`watchdog`）
 
