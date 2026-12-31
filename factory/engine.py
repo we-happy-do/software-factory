@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from factory.caller_title import sync_caller_title
 from factory.csr_bridge import (
     CSRVerificationError,
     evaluate_csr_review,
@@ -71,11 +72,13 @@ class FactoryEngine(StageDispatcher):
         clock_fn: Callable[[], float] = time.monotonic,
         queue_dir: Path | None = None,
         phase_locks: PhaseLockManager | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.store, self.repo_cfg, self.runner, self.scm = store, repo_cfg, runner, scm
         self.sleep_fn, self.sync_skills_script = sleep_fn, sync_skills_script
         self.clock_fn = clock_fn
         self.queue_dir = queue_dir
+        self.config_path = config_path
         self.phase_locks = phase_locks if phase_locks is not None else PhaseLockManager(
             queue_dir if queue_dir is not None else resolve_queue_dir(repo_cfg.queue)
         )
@@ -243,7 +246,9 @@ class FactoryEngine(StageDispatcher):
         raise ValueError(f"FactoryEngine cannot run in foreground state {st.value}; freeze design first")
 
     def _finalize(self, intake: IntakeSpec, state: RunState) -> None:
-        finalize_run_reports_and_notify(self.store, self.repo_cfg, intake, state, self.runner)
+        finalize_run_reports_and_notify(
+            self.store, self.repo_cfg, intake, state, self.runner, config_path=self.config_path
+        )
 
     def run_until_pause(self) -> RunState:
         """Acquire exclusive lock and advance state machine until MERGED/WAITING_HUMAN/ESCALATED/ABORTED."""
@@ -252,6 +257,15 @@ class FactoryEngine(StageDispatcher):
             state = self.store.load_state()
             if state.state in {State.INTAKE, State.DESIGNING}:
                 raise ValueError(f"FactoryEngine cannot run in foreground state {state.state.value}")
+            if state.state not in PAUSED_STATES and state.state not in TERMINAL_STATES:
+                sync_caller_title(
+                    state.caller_agent_id,
+                    repo_cfg=self.repo_cfg,
+                    runner=self.runner,
+                    current_state=state,
+                    store=self.store,
+                    config_path=self.config_path,
+                )
             ctx = StageContext(
                 store=self.store, repo_cfg=self.repo_cfg, intake=intake, runner=self.runner, scm=self.scm,
                 sleep_fn=self.sleep_fn, clock_fn=self.clock_fn, sync_skills_script=self.sync_skills_script,
@@ -304,4 +318,6 @@ class FactoryEngine(StageDispatcher):
     def abort(self, reason: str = "aborted by user") -> RunState:
         """Stop active agent, transition to ABORTED, and clean up factory-created worktree."""
         with self.store.acquire_lock():
-            return abort_locked(self.store, self.repo_cfg, self.runner, reason)[0]
+            return abort_locked(
+                self.store, self.repo_cfg, self.runner, reason, config_path=self.config_path
+            )[0]

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from factory.caller_title import sync_caller_title
 from factory.execution import ExecutionView, describe_execution
 from factory.models import VALID_PASEO_NOTIFY_EVENTS, IntakeSpec, RepoConfig, RunState
 from factory.notify import send_desktop_notification
@@ -363,6 +364,8 @@ def finalize_run_reports_and_notify(
     intake: IntakeSpec,
     state: RunState,
     runner: AgentRunner,
+    *,
+    config_path: Path | None = None,
 ) -> None:
     """Write delivery/escalation reports and dispatch desktop + Paseo callbacks."""
     if state.state == State.MERGED:
@@ -392,4 +395,12 @@ def finalize_run_reports_and_notify(
     notify_paseo_caller(
         state.state.value, store=store, repo_cfg=repo_cfg, intake=intake,
         state=state, runner=runner, report_path=report_path,
+    )
+    sync_caller_title(
+        state.caller_agent_id,
+        repo_cfg=repo_cfg,
+        runner=runner,
+        current_state=state,
+        store=store,
+        config_path=config_path,
     )

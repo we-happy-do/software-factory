@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from factory import git_ops, repo_registry, watchdog
+from factory.caller_title import sync_caller_title
 from factory.engine_dispatch import _reconcile, _utc_now_iso
 from factory.engine_helpers import slugify_run_id
 from factory.engine_workspace import verify_binding
@@ -192,7 +193,12 @@ def finish_cleanup(
 
 
 def abort_locked(
-    store: RunStore, cfg: RepoConfig, runner: AgentRunner, reason: str
+    store: RunStore,
+    cfg: RepoConfig,
+    runner: AgentRunner,
+    reason: str,
+    *,
+    config_path: Path | None = None,
 ) -> tuple[RunState, bool]:
     state = store.load_state()
     if state.state in TERMINAL_STATES:
@@ -214,9 +220,20 @@ def abort_locked(
         aborted.active_agent = state.active_agent
     aborted.updated_at = _utc_now_iso()
     store.save_state(aborted)
-    if failure:
-        return _failed(store, aborted, step, failure), True
-    return finish_cleanup(store, cfg, aborted, runner), True
+    result_state = (
+        _failed(store, aborted, step, failure)
+        if failure
+        else finish_cleanup(store, cfg, aborted, runner)
+    )
+    sync_caller_title(
+        result_state.caller_agent_id,
+        repo_cfg=cfg,
+        runner=runner,
+        current_state=result_state,
+        store=store,
+        config_path=config_path,
+    )
+    return result_state, True
 
 
 def retry_cleanup(
@@ -289,7 +306,11 @@ def abort_run(
                 reason = store.read_json_strict(request)["reason"]
             with store.acquire_lock():
                 state, changed = abort_locked(
-                    store, cfg, adapters(cfg)[0], reason or "aborted by user"
+                    store,
+                    cfg,
+                    adapters(cfg)[0],
+                    reason or "aborted by user",
+                    config_path=config_path,
                 )
             if changed:
                 for name in (watchdog.WORKER_PID_FILE, watchdog.SUPERVISOR_PID_FILE, _REQUEST):
