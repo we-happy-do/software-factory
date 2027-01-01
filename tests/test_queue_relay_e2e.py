@@ -330,7 +330,7 @@ class TestQueueRelayE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sf-q-batch-") as tmp:
             tmp_path = Path(tmp)
             tb_repo, _ = _init_git_repo(tmp_path / "traceboard")
-            ww_repo, _ = _init_git_repo(tmp_path / "winwin")
+            wb_repo, _ = _init_git_repo(tmp_path / "web-app-b")
             csr_repo, _ = _init_git_repo(tmp_path / "code-swarm-review")
             cfg_path = _write_multi_repo_config(
                 tmp_path,
@@ -340,8 +340,8 @@ class TestQueueRelayE2E(unittest.TestCase):
                         "base_branch": "main",
                         "queue": {"concurrency_group": "heavy-web", "weight": 1},
                     },
-                    "winwin": {
-                        "root": str(ww_repo),
+                    "web-app-b": {
+                        "root": str(wb_repo),
                         "base_branch": "main",
                         "queue": {"concurrency_group": "heavy-web", "weight": 1},
                     },
@@ -359,7 +359,7 @@ class TestQueueRelayE2E(unittest.TestCase):
             design.write_text(_VALID_DESIGN_MD, encoding="utf-8")
 
             tb_id, tb_dir = _init_and_freeze("traceboard", "TB task", design, cfg_path, env)
-            ww_id, ww_dir = _init_and_freeze("winwin", "WW task", design, cfg_path, env)
+            wb_id, wb_dir = _init_and_freeze("web-app-b", "WB task", design, cfg_path, env)
             csr1_id, csr1_dir = _init_and_freeze("code-swarm-review", "CSR 1", design, cfg_path, env)
             csr2_id, csr2_dir = _init_and_freeze(
                 "code-swarm-review", "CSR 2", design, cfg_path, env, after=[csr1_id]
@@ -389,7 +389,7 @@ class TestQueueRelayE2E(unittest.TestCase):
                             "--run",
                             str(tb_dir),
                             "--run",
-                            str(ww_dir),
+                            str(wb_dir),
                             "--run",
                             str(csr1_dir),
                             "--run",
@@ -403,8 +403,8 @@ class TestQueueRelayE2E(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
                 self.assertEqual(len(out["dispatched"]), 2)
                 dispatched_ids = {d["run_id"] for d in out["dispatched"]}
-                # heavy-web mutex: traceboard & winwin cannot run together
-                self.assertFalse({tb_id, ww_id}.issubset(dispatched_ids))
+                # heavy-web mutex: traceboard & web-app-b cannot run together
+                self.assertFalse({tb_id, wb_id}.issubset(dispatched_ids))
                 self.assertIn(csr1_id, dispatched_ids)
                 self.assertNotIn(csr2_id, dispatched_ids)
 
@@ -414,12 +414,12 @@ class TestQueueRelayE2E(unittest.TestCase):
                 self.assertEqual(qst["running_count"], 2)
                 self.assertEqual(qst["queued_count"], 2)
                 queued_by_id = {q["run_id"]: q for q in qst["queued"]}
-                other_web = ww_id if tb_id in dispatched_ids else tb_id
+                other_web = wb_id if tb_id in dispatched_ids else tb_id
                 self.assertEqual(queued_by_id[other_web]["blocking_reason"], "CONCURRENCY_GROUP_BUSY")
                 self.assertEqual(queued_by_id[csr2_id]["blocking_reason"], "WAITING_DEPENDENCY")
 
                 # Finish first heavy-web run -> on_worker_exit relays the second heavy-web run
-                first_web_dir = tb_dir if tb_id in dispatched_ids else ww_dir
+                first_web_dir = tb_dir if tb_id in dispatched_ids else wb_dir
                 first_web_store = RunStore(first_web_dir)
                 st_web = first_web_store.load_state()
                 st_web.state = State.MERGED

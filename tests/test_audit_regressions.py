@@ -822,10 +822,6 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(r_pass.state, State.CI_WAITING)
         self.assertIsNone(r_pass.pending_human_decision)
 
-    def test_f020_winwin_example_config_uses_root_npm_ci(self) -> None:
-        raw = json.loads((REPO_ROOT / "config" / "repos.example.json").read_text(encoding="utf-8"))
-        self.assertEqual(raw["repos"]["winwin"]["workspace_setup"], [["bash", "-lc", "npm ci --prefer-offline"]])
-
     def test_f021_check_py_compile_catches_syntax_warning_without_writing_pyc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -262,7 +262,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             ),
             target_repo=TargetRepoRef(
                 name="traceboard",
-                root="/home/lv5railgun/code/traceboard",
+                root="/home/example-user/code/traceboard",
                 base_branch="main",
             ),
             title="Add filter preset",
@@ -338,7 +338,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             created_at="2026-12-28T09:35:00+08:00",
             updated_at="2026-12-28T10:15:00+08:00",
             base_branch="main",
-            worktree_path="/home/lv5railgun/code/traceboard/.worktrees/factory-20261228",
+            worktree_path="/home/example-user/code/traceboard/.worktrees/factory-20261228",
             branch="factory/add-filter-preset",
             created_worktree_by_factory=True,
             commit_message="feat(traceboard): add filter preset",
@@ -457,7 +457,7 @@ class TestModelsAndProtocols(unittest.TestCase):
         )
         eligible_item = QueueItemView(
             run_id="r3",
-            repo="winwin",
+            repo="web-app-b",
             state="QUEUED",
             depends_on=[],
             weight=1,
@@ -467,7 +467,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             blocking_runs=[],
             root_blockers=[],
             queued_at="2026-12-29T01:11:00+08:00",
-            run_dir="/tmp/winwin/.factory/runs/r3",
+            run_dir="/tmp/web-app-b/.factory/runs/r3",
         )
         paused_blocker = PausedOrFailedBlockerView(
             run_id="r0",
@@ -483,7 +483,7 @@ class TestModelsAndProtocols(unittest.TestCase):
             running_count=1,
             queued_count=2,
             blocked_count=1,
-            running=[{"run_id": "r-active", "repo": "winwin", "state": "IMPLEMENTING", "weight": 1}],
+            running=[{"run_id": "r-active", "repo": "web-app-b", "state": "IMPLEMENTING", "weight": 1}],
             queued=[item, eligible_item],
             paused_or_failed_blockers=[paused_blocker],
         )
@@ -537,7 +537,7 @@ class TestModelsAndProtocols(unittest.TestCase):
                 self.assertEqual(type(model).from_dict(encoded), model)
 
         # RepoConfig carries QueueConfig with defaults and custom overrides
-        default_cfg = RepoConfig(name="winwin", root="~/code/winwin")
+        default_cfg = RepoConfig(name="web-app-b", root="~/code/web-app-b")
         self.assertEqual(default_cfg.queue, QueueConfig())
         custom_cfg = RepoConfig(
             name="traceboard",

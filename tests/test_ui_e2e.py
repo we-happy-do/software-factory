@@ -128,7 +128,7 @@ class TestLightweightUIE2E(unittest.TestCase):
         )
         for expected in ("AGENTS.md", "验证规范", "影响面", "视口", "交互", "避免全站截图", "逐张查看", "UI 截图目录："):
             self.assertIn(expected, brief)
-        for forbidden in ("采集命令", "命令生成", "Playwright", "traceboard", "winwin", "verify:evidence"):
+        for forbidden in ("采集命令", "命令生成", "Playwright", "traceboard", "verify:evidence"):
             self.assertNotIn(forbidden, brief)
 
     def test_agent_captures_on_demand_without_ui_command(self) -> None:
