@@ -368,13 +368,14 @@ def load_repo_config(
     defaults_queue = _parse_defaults_queue(merged_defaults)
     repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
     cfg = _build_repo_config(repo_name, repo_entry or {"root": str(repo_root)}, repo_root, merged_defaults, defaults_queue, reader=reader)
-    if require_commands and repo_entry is None and not (
-        cfg.commands.get("check") or cfg.commands.get("verify")
-    ):
-        raise ConfigError(
-            f"未登记仓库缺少 commands.check 或 commands.verify，请在 {repo_root}/.factory/repo.json "
-            '配置项目校验命令，例如 {"commands":{"check":["make","check"],"verify":["make","verify"]}}'
-        )
+    if repo_entry is None and not cfg.commands.get("verify"):
+        if check := cfg.commands.get("check"):
+            cfg.commands["verify"] = check.copy()
+        elif require_commands:
+            raise ConfigError(
+                f"未登记仓库缺少 commands.check 或 commands.verify，请在 {repo_root}/.factory/repo.json "
+                '配置项目校验命令，例如 {"commands":{"check":["make","check"],"verify":["make","verify"]}}'
+            )
     return cfg
 
 

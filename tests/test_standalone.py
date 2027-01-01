@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from factory import repo_registry
 from factory.doctor import run_doctor
-from factory.engine_helpers import run_csr_resolve_comments
+from factory.engine_helpers import run_cmd, run_csr_resolve_comments
 from factory.git_ops import prepare_worktree
 from factory.store import RunStore
 from tests.test_cli_e2e import (
@@ -63,13 +64,29 @@ class StandaloneTests(unittest.TestCase):
                          ["resolve-comments", "--comments", "c", "--decisions", "d", "--resolutions", "r",
                           "--repo-root", str(self.root)])
 
+    def test_check_only_unregistered_repo_runs_verify_on_each_attempt(self):
+        repo = _init_git_repo(self.root / "demo")
+        (repo / ".factory/repo.json").write_text('{"commands":{"check":["touch","checked"]}}')
+        for require in (True, False):
+            cfg = repo_registry.load_repo_config(repo, self.cfg, require_commands=require)
+            ctx = SimpleNamespace(store=RunStore(self.root), repo_cfg=cfg)
+            ok, err, _ = run_cmd(ctx, repo, "verify", "verify.log")
+            self.assertTrue(ok, err)
+            self.assertTrue((repo / "checked").exists())
+            (repo / "checked").unlink()
+
     def test_local_skills_visible_in_clean_worktree(self):
         repo = _init_git_repo(self.root / "demo", configure=False)
         skill = Path(".agents/skills/local/SKILL.md")
         (repo / skill).parent.mkdir(parents=True)
         (repo / skill).write_text("local")
+        tracked = Path(".agents/skills/tracked")
+        (repo / tracked).mkdir()
+        (repo / tracked / "SKILL.md").write_text("tracked")
+        _run_git(repo, "add", "-f", str(tracked))
         (repo / ".git/info/exclude").write_text(".factory/\n")
         wt = prepare_worktree(repo, "run", "demo", "main").worktree_path
+        self.assertFalse((wt / tracked).exists())
         self.assertTrue((wt / skill).is_file())
         self.assertEqual((wt / skill).read_text(), "local")
         self.assertEqual(_run_git(wt, "status", "--porcelain"), "")
@@ -98,7 +115,7 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn(".factory/repo.json", result["message"])
         local = repo / ".factory/repo.json"
         local.parent.mkdir(exist_ok=True)
-        commands = json.dumps({"commands": {key: ["touch", str(self.root / key)] for key in ("check", "verify")}})
+        commands = json.dumps({"commands": {key: ["touch", str(self.root / f"{key} marker")] for key in ("check", "verify")}})
         local.write_text(commands)
         _, run_dir, _ = harness.init_and_freeze(str(repo), "standalone", cfg)
         run = ["run", "--run", str(run_dir), "--config", str(cfg)]
@@ -112,5 +129,5 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(rc, 0, result)
         self.assertEqual(result["state"], "MERGED", result)
         brief = next((run_dir / "prompts").glob("implementing-*-brief.md")).read_text()
-        self.assertIn(f"touch {self.root / 'check'}", brief)
-        self.assertTrue((self.root / "verify").exists())
+        self.assertIn(shlex.join(["touch", str(self.root / "check marker")]), brief)
+        self.assertTrue((self.root / "verify marker").exists())

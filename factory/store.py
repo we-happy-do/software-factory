@@ -173,9 +173,11 @@ def link_local_skills(repo_root: Path, worktree: Path) -> None:
     source, dest = repo_root / ".agents/skills", worktree / ".agents/skills"
     if not source.is_dir() or dest.resolve() != dest:
         return
+    paths = subprocess.check_output(["git", "ls-files", "-z", "--", ".agents/skills"], cwd=repo_root)
+    tracked = {Path(os.fsdecode(path)).parts[2] for path in paths.split(b"\0") if path.count(b"/") >= 2}
     for skill in source.iterdir():
         target = dest / skill.name
-        if not skill.is_dir() or target.exists() or target.is_symlink():
+        if skill.name in tracked or not skill.is_dir() or target.exists() or target.is_symlink():
             continue
         if any(c in skill.name for c in "\r\n*?[]\\") or skill.name.endswith(" "):
             continue
