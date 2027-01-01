@@ -84,6 +84,12 @@ class FactorySimplifySkillTests(unittest.TestCase):
         self.assertIn("intake.json", step1_text)
         self.assertIn("可选", step1_text)
         self.assertIn("只读", step1_text)
+        confirmation = step1_text[simplify_pos:init_pos]
+        self.assertIn("纯文本选项", confirmation)
+        self.assertRegex(confirmation, r"(?m)^\s*A\. 先做 .*factory-simplify.*只读减法审查")
+        self.assertRegex(confirmation, r"(?m)^\s*B\. 跳过减法审查.*继续")
+        self.assertRegex(step1_text, r"1A.*1B.*2A.*2B.*不混用")
+        self.assertRegex(step1_text, r"回复编号.*语音.*自由.*调整")
 
         step2_match = re.search(
             r"## 步骤二：.*?(?=\n## 步骤三：|\Z)",
@@ -98,6 +104,7 @@ class FactorySimplifySkillTests(unittest.TestCase):
         self.assertRegex(before_approval, r"需要.*先.*只读减法审查")
         self.assertRegex(before_approval, r"明确跳过.*直接进入冻结确认")
         self.assertIn("不重复询问", before_approval)
+        self.assertRegex(before_approval, r"步骤一.*选项格式.*补问.*等待答复")
         self.assertIn("已有明确批准且方案未变时，直接沿用", approval)
         self.assertIn("LGTM 不代表用户批准", approval)
 
