@@ -72,8 +72,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --note "<instruction>" --detach
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<reason>"
 PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
-PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-run
+software-factory watchdog --all
+software-factory watchdog --all --dry-run
 
 # 周期性只读复盘聚合（返工基线、高频缺陷与人工介入/豁免账本）
 PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --all --days 7
@@ -84,7 +84,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --
 
 ## 在 Paseo 中找任务
 
-从 home_repo 或其他发起会话运行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli overview`。默认按 `PASEO_AGENT_ID` 匹配最初发起者，跨已登记项目展示在途、暂停或熔断的任务。缺身份返回 `SCOPE_REQUIRED`，由用户明确选择 `--repo <repo>` 或 `--all`，两者都可看到其他会话的任务。加 `--pending` 筛查暂停、熔断、排队受阻和终态待清理，`--budgets` 查五项已用、上限与余额，`--history` 纳入历史。结果标记 `partial` 时检查 `warnings`，勿据此断言没有任务。
+从 home_repo 或其他发起会话运行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli overview`。默认按 `PASEO_AGENT_ID` 匹配最初发起者，跨配置清单和队列注册表中的项目展示在途、暂停或熔断的任务。缺身份返回 `SCOPE_REQUIRED`，由用户明确选择 `--repo <repo>` 或 `--all`，两者都可看到其他会话的任务。加 `--pending` 筛查暂停、熔断、排队受阻和终态待清理，`--budgets` 查五项已用、上限与余额，`--history` 纳入历史。结果标记 `partial` 时检查 `warnings`，勿据此断言没有任务。
 
 依照[配置模板](./config/repos.example.json)设置 `notifications.management_mode`，新任务默认 `conversation`，回调先列主体再列定位。选 `project` 则先列定位，可继续用 `status --repo`。视图不改变任务归属、执行目录或查询权限。默认关闭 `runner.archive_agent_on_done`，启用后阶段正常完成时按 best-effort 归档阶段代理（自动跳过发起与回调会话，失败仅记录日志、不阻断流程）。`init` 可传 `--management-mode project`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖配置，选择随任务保存。
 

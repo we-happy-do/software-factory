@@ -16,6 +16,7 @@ from typing import Any
 from factory import machine
 from factory.cli_stubs import StubRunner
 from factory.models import IntakeSpec, RepoConfig, RunState
+from factory.overview_store import queue_entries, queue_roots
 from factory.repo_registry import ConfigError, list_registered_repo_names, load_repo_config
 from factory.reporting import finalize_run_reports_and_notify
 from factory.runner import AgentRunner, RunnerError, create_runner
@@ -349,11 +350,15 @@ def _scan_repo_runs(
         errors.append({"repo": repo_cfg.name, "root": str(repo_root), "error": f"Repository root not found: {repo_root}"})
         return 0
     runs_root = repo_root / ".factory" / "runs"
-    if not runs_root.is_dir():
+    if runs_root.parent.is_symlink() or runs_root.is_symlink() or not runs_root.is_dir():
         return 0
 
     scanned = 0
-    for run_dir in sorted(p for p in runs_root.iterdir() if p.is_dir() and (p / "state.json").is_file()):
+    for run_dir in sorted(runs_root.iterdir()):
+        if run_dir.is_symlink() or not run_dir.is_dir():
+            continue
+        if (run_dir / "state.json").is_symlink() or (run_dir / "intake.json").is_symlink() or not (run_dir / "state.json").is_file():
+            continue
         scanned += 1
         store = RunStore(run_dir)
         try:
@@ -411,7 +416,7 @@ def run_watchdog(
     runner_factory: Callable[[RepoConfig], AgentRunner] | None = None,
     example_config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Scan one or all registered repos and escalate dead runs deterministically."""
+    """Scan one or all managed repos and escalate dead runs deterministically."""
     alive: list[dict[str, Any]] = []
     escalated: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -420,12 +425,24 @@ def run_watchdog(
     target_specs = [repo] if repo is not None else list_registered_repo_names(
         user_config_path=config_path, example_config_path=example_config_path
     )
+    targets = {}
     for spec in target_specs:
         try:
             repo_cfg = load_repo_config(spec, user_config_path=config_path, example_config_path=example_config_path)
         except ConfigError as exc:
             errors.append({"repo": spec, "error": str(exc)})
             continue
+        targets.setdefault(Path(repo_cfg.root).resolve(), repo_cfg)
+    if repo is None:
+        try:
+            # Pin discovery to the recorded root. Escalation loads notification settings separately.
+            for root, name in queue_roots(queue_entries(config_path)).items():
+                targets.setdefault(root, RepoConfig(name, str(root)))
+        except FileNotFoundError:
+            pass  # No user configuration, only example repos.
+        except Exception as exc:
+            errors.append({"repo": "queue", "error": str(exc)})
+    for repo_cfg in targets.values():
         scanned += _scan_repo_runs(
             repo_cfg, config_path=config_path, dry_run=dry_run, runner_factory=runner_factory,
             alive=alive, escalated=escalated, errors=errors,

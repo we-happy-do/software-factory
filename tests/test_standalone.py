@@ -11,14 +11,20 @@ from factory import repo_registry
 from factory.doctor import run_doctor
 from factory.engine_helpers import run_cmd, run_csr_resolve_comments
 from factory.git_ops import prepare_worktree
+from factory.queue_models import QueueRegistryEntry
+from factory.queue_store import QueueStore
+from factory.states import State
 from factory.store import RunStore
+from factory.watchdog import run_watchdog
 from tests.test_cli_e2e import (
     _HealthRunnerStub,
     _HealthySCMStub,
     _init_git_repo,
+    _invoke_cli,
     _run_git,
 )
 from tests.test_origin_agent_binding_e2e import _E2EHarness, _init_git_repo_with_remote
+from tests.test_systemd_watchdog import _make_isolated_run
 
 
 class StandaloneTests(unittest.TestCase):
@@ -131,3 +137,66 @@ class StandaloneTests(unittest.TestCase):
         brief = next((run_dir / "prompts").glob("implementing-*-brief.md")).read_text()
         self.assertIn(shlex.join(["touch", str(self.root / "check marker")]), brief)
         self.assertTrue((self.root / "verify marker").exists())
+
+        rc, result = harness.invoke_cli(["retro", "--all", "--days", "7", "--config", str(cfg)])
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(result["baseline"]["total_runs"], 1)
+
+    def test_standalone_discovery_and_dead_worker(self):
+        harness = _E2EHarness(self.root)
+        self.addCleanup(harness.cleanup_processes)
+        repo = _init_git_repo(self.root / "demo")
+        cfg = harness.write_config({})
+        rid, run_dir, _ = harness.init_and_freeze(str(repo), "standalone", cfg)
+        store = RunStore(run_dir)
+        state = store.load_state()
+        state.state = State.IMPLEMENTING
+        store.save_state(state)
+
+        def invoke(*args):
+            rc, result = harness.invoke_cli([*args, "--config", str(cfg)])
+            self.assertEqual(rc, 0, result)
+            return result
+
+        for scope in (["--all"], ["--repo", str(repo)]):
+            with self.subTest(scope=scope):
+                result = invoke("overview", *scope)
+                self.assertFalse(result["partial"], result)
+                self.assertEqual([(r["run_id"], r["limits_source"]) for r in result["runs"]], [(rid, "config")])
+        for extra, expected in [(["--dry-run"], State.IMPLEMENTING), ([], State.ESCALATED)]:
+            with self.subTest(extra=extra):
+                result = invoke("watchdog", "--all", *extra)
+                self.assertEqual(result["errors"], [])
+                self.assertEqual(result["scanned"], 1)
+                self.assertEqual([(r["run_id"], r["code"]) for r in result["escalated"]], [(rid, "WORKER_DEAD")])
+                self.assertEqual(store.load_state().state, expected)
+
+    def test_watchdog_deduplicates_roots_and_skips_linked_runs(self):
+        repo = self.root / "demo"
+        first = _make_isolated_run(repo, "one", State.IMPLEMENTING)
+        second = _make_isolated_run(repo, "two", State.DESIGN_FROZEN)
+        foreign = _make_isolated_run(self.root / "outside", "foreign", State.IMPLEMENTING)
+        (first.run_dir.parent / "linked").symlink_to(foreign.run_dir)
+        QueueStore(self.root / "queue").save_registry([
+            QueueRegistryEntry(store.run_dir.name, repo.name, str(store.run_dir))
+            for store in (first, second)
+        ])
+        (repo / ".factory/repo.json").write_text(json.dumps({"root": str(self.root / "outside")}))
+        self.assertEqual(run_watchdog(config_path=self.cfg, dry_run=True)["scanned"], 2)
+        (repo / ".factory/repo.json").unlink()
+        for repos in ({}, {"demo": {"root": str(repo)}, "alias": {"root": str(repo)}}):
+            with self.subTest(repos=repos):
+                self.cfg.write_text(json.dumps({"repos": repos}))
+                result = run_watchdog(config_path=self.cfg, dry_run=True)
+                self.assertEqual(result["scanned"], 2, result)
+                self.assertEqual([r["run_id"] for r in result["escalated"]], ["one"])
+
+    def test_duplicate_standalone_init_preserves_original_registration(self):
+        intake = self.root / "intake.json"
+        intake.write_text('{"run_id":"duplicate","title":"demo"}')
+        for name, success in (("one", True), ("two", False)):
+            repo = _init_git_repo(self.root / name)
+            rc, result, _ = _invoke_cli(["init", "--repo", str(repo), "--intake", str(intake), "--config", str(self.cfg)])
+            self.assertEqual(rc == 0, success, result)
+        self.assertFalse((repo / ".factory/runs/duplicate/state.json").exists())
+        self.assertEqual(QueueStore(self.root / "queue").load_registry()["duplicate"].repo_name, "one")

@@ -112,7 +112,10 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(self.overview("--repo", selector, "--history", origin="")["count"], 6)
         self.assertEqual({r["run_id"] for r in self.overview("--pending")["runs"]}, {"a", "b", "cleanup"})
         self.overview("--repo", str(self.base / "one/.factory"), success=False)
-        self.overview("--repo", str(self.base / "outside"), success=False)
+        outside = self.overview("--repo", str(self.base / "outside"))
+        self.assertEqual([r["run_id"] for r in outside["runs"]], ["foreign"])
+        (self.base / "linked").symlink_to(self.base / "outside")
+        self.overview("--repo", str(self.base / "linked"), success=False)
 
     def test_no_mutation_or_scope_escape(self):
         root = self.base / "one/.factory"
@@ -169,7 +172,8 @@ class OverviewTest(unittest.TestCase):
         self.assertTrue(all(r["budgets"][1]["remaining"] == 8 for r in rows))
         self.cfg.write_text('{"repos":{}}')
         self.assertEqual(self.overview("--all")["count"], 0)
-        self.overview("--repo", str(self.base / "two"), success=False)
+        rows = self.overview("--repo", str(self.base / "two"), "--budgets")["runs"]
+        self.assertEqual([r["budgets"][1]["remaining"] for r in rows], [8, 8, 8])
 
     def test_pending_includes_unresolved_unbound_terminal_runs(self):
         self.create("one", "missing", State.ABORTED, created_worktree_by_factory=True)

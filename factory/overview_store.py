@@ -1,4 +1,4 @@
-"""Read-only discovery. Only the user registry grants authority over roots."""
+"""Read-only discovery of configured and standalone repositories without following links."""
 
 from __future__ import annotations
 
@@ -87,13 +87,34 @@ def queue_entries(config: Path | None) -> dict[str, QueueRegistryEntry]:
     return queue.load_registry(reader=_read)
 
 
-def _config(name: str, root: Path, user: dict) -> RepoConfig:
+def queue_roots(entries: dict[str, QueueRegistryEntry]) -> dict[Path, str]:
+    """Derive each root from one matching <root>/.factory/runs/<id> intake."""
+    roots = {}
+    for entry in entries.values():
+        try:
+            path = Path(entry.run_dir)
+            if not path.is_absolute() or path.parts[-3:] != (".factory", "runs", entry.run_id):
+                continue
+            root = _normalized(path.parents[2])
+            if root in roots:
+                continue
+            with directory(root / ".factory/runs" / entry.run_id) as fd:
+                intake = IntakeSpec.from_dict(read_object(fd, "intake.json"))
+            if (intake.run_id == entry.run_id and intake.target_repo.name == entry.repo_name
+                    and intake.target_repo.root == str(root)):
+                roots[root] = entry.repo_name
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return roots
+
+
+def _config(name: str | None, root: Path, user: dict) -> RepoConfig:
     # Keep the authorization snapshot immutable and isolate other invalid entries.
     def reader(path: Path, *, required: bool) -> dict:
         if path == registry.DEFAULT_EXAMPLE_CONFIG_PATH:
             return _read(path, required=True)
         if path == registry.DEFAULT_USER_CONFIG_PATH:
-            return {**user, "repos": {name: user["repos"][name]}}
+            return {**user, "repos": {name: user["repos"][name]} if name else {}}
         if path != root / ".factory/repo.json":
             raise ValueError("unexpected configuration path")
         override = _read(path)
@@ -101,13 +122,13 @@ def _config(name: str, root: Path, user: dict) -> RepoConfig:
             raise ValueError("root override")
         return override
 
-    cfg = registry.load_repo_config(name, reader=reader)
+    cfg = registry.load_repo_config(name or root, reader=reader)
     if cfg.root != str(root):
         raise ValueError("root changed")
     return cfg
 
 
-def _records(root: Path, name: str, user: dict):
+def _records(root: Path, name: str | None, user: dict):
     try:
         cfg = _config(name, root, user)
     except Exception:
@@ -134,7 +155,7 @@ def _records(root: Path, name: str, user: dict):
 
 
 def iter_managed_runs(
-    config_path: Path | None, repo: str | None,
+    config_path: Path | None, repo: str | None, *, queue: dict[str, QueueRegistryEntry] | None = None,
 ) -> Iterator[tuple[RunState | None, IntakeSpec | None, RepoConfig | None, str]]:
     try:
         user = _registry(config_path)
@@ -157,10 +178,19 @@ def iter_managed_runs(
         except Exception:
             if repo is None or repo == name:
                 yield None, None, None, "INVALID_ROOT"
-    if repo is not None:
+    if repo is None:
+        try:
+            for root in queue_roots(queue if queue is not None else queue_entries(config_path)):
+                roots.setdefault(root, None)
+        except Exception:
+            yield None, None, None, "QUEUE_UNAVAILABLE"
+    else:
         if repo not in entries and repo.strip():
             try:
-                selected = Path(repo).expanduser().resolve()
+                selected = _normalized(Path(repo))
+                if selected not in roots:
+                    with directory(selected / ".factory/runs"):
+                        roots[selected] = None
             except (ValueError, OSError, RuntimeError):
                 selected = None
         if selected not in roots:
