@@ -65,6 +65,26 @@ class FactorySimplifySkillTests(unittest.TestCase):
         self.assertIn("skills/factory-simplify/SKILL.md", readme_text)
 
         deliver_text = DELIVER_SKILL.read_text(encoding="utf-8")
+        step1_match = re.search(
+            r"## 步骤一：.*?(?=\n## 步骤二：|\Z)",
+            deliver_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(step1_match, "Expected 步骤一 section in skills/factory-deliver/SKILL.md")
+        step1_text = step1_match.group(0)
+        init_pos = step1_text.find("factory.cli init")
+        simplify_pos = step1_text.find("factory-simplify")
+        self.assertNotEqual(init_pos, -1, "步骤一 must contain factory.cli init command")
+        self.assertNotEqual(simplify_pos, -1, "步骤一 must mention optional factory-simplify check")
+        self.assertLess(
+            simplify_pos,
+            init_pos,
+            "factory-simplify confirmation should appear before factory.cli init in 步骤一",
+        )
+        self.assertIn("intake.json", step1_text)
+        self.assertIn("可选", step1_text)
+        self.assertIn("只读", step1_text)
+
         step2_match = re.search(
             r"## 步骤二：.*?(?=\n## 步骤三：|\Z)",
             deliver_text,
@@ -72,13 +92,10 @@ class FactorySimplifySkillTests(unittest.TestCase):
         )
         self.assertIsNotNone(step2_match, "Expected 步骤二 section in skills/factory-deliver/SKILL.md")
         step2_text = step2_match.group(0)
-        freeze_pos = step2_text.find("factory.cli freeze")
-        simplify_pos = step2_text.find("factory-simplify")
-        self.assertNotEqual(simplify_pos, -1, "步骤二 must mention optional factory-simplify hint")
-        self.assertLess(
-            simplify_pos,
-            freeze_pos,
-            "factory-simplify optional hint should appear before freeze in 步骤二",
+        self.assertNotIn(
+            "factory-simplify",
+            step2_text,
+            "步骤二 should not duplicate the factory-simplify hint moved to 步骤一",
         )
 
 
