@@ -218,17 +218,17 @@ def collect_runner_config_targets(
                 rcfg.provider_modes.get(rcfg.default_provider),
             )
         )
-        for stage, ov in rcfg.stage_overrides.items():
-            prov = str(ov.get("provider") or rcfg.default_provider)
-            referenced.add(prov)
+        for stage in rcfg.configured_stages():
+            resolved = rcfg.resolve_stage(stage)
+            referenced.add(resolved.provider)
             effective_specs.append(
                 (
                     repo.name,
                     stage,
-                    prov,
-                    ov.get("model") or rcfg.default_model,
-                    ov.get("thinking") or rcfg.default_thinking,
-                    ov.get("mode") or rcfg.provider_modes.get(prov),
+                    resolved.provider,
+                    resolved.model,
+                    resolved.thinking,
+                    resolved.mode,
                 )
             )
         for prov, mode in rcfg.provider_modes.items():

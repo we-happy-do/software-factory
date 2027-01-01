@@ -13,6 +13,11 @@
         "better-paseo-antigravity": "auto",
         "codex": "auto-review"
       },
+      "models": {
+        "flash": {},
+        "pro": {},
+        "cross_validation": {}
+      },
       "stage_overrides": {
         "implementing": {
           "timeout_sec": 5400
