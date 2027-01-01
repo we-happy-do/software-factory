@@ -47,7 +47,33 @@ class FactoryRetroSkillTests(unittest.TestCase):
 
     def test_retro_hides_internal_details_by_default(self) -> None:
         text = RETRO_SKILL.read_text(encoding="utf-8")
-        self.assertRegex(text, r"默认隐藏.*run_id.*英文状态码.*代码变量.*文件名.*内部字段名")
+        self.assertRegex(text, r"默认隐藏.*run_id.*英文状态码.*代码变量.*文件名.*路径.*内部字段名")
+
+    def test_retro_uses_a_teammate_voice_and_stays_read_only_until_selection(self) -> None:
+        text = RETRO_SKILL.read_text(encoding="utf-8")
+        rules, _, card = text.partition("## 极简人话决策卡")
+        self.assertIn("工程搭档", rules)
+        self.assertRegex(card, r"口语.*体感.*卡点.*取舍")
+        self.assertRegex(rules, r"拉取.*抽查.*决策卡.*严格只读")
+        self.assertRegex(rules, r"严禁.*改码.*rules\.md.*AGENTS\.md.*resume.*abort")
+        self.assertRegex(rules, r"仅在用户.*按序号.*拍板后.*GitHub Issue.*factory-deliver")
+
+    def test_next_steps_offer_issue_local_delivery_or_record_only(self) -> None:
+        text = RETRO_SKILL.read_text(encoding="utf-8")
+        decision = text.partition("### 下一步决策")[2]
+        self.assertIn("本期仅记录", decision)
+        self.assertRegex(decision, r"(?m)^1\. .*提交 GitHub Issue.*已安装.*已登录.*`gh`")
+        self.assertRegex(decision, r"(?m)^2\. .*本地修复.*factory-deliver.*独立小 run")
+
+    def test_issue_requires_successful_deduplication_in_factory_repo(self) -> None:
+        text = RETRO_SKILL.read_text(encoding="utf-8")
+        issue = text.partition("### 下一步决策")[2]
+        repo = "we-happy-do/software-factory"
+        self.assertRegex(issue, r"未安装.*未登录.*权限.*网络.*停止.*不创建")
+        self.assertRegex(issue, rf"(?s)gh auth status.*先查重.*gh issue list --repo {repo} --state open.*语义")
+        self.assertRegex(issue, r"已有类似问题.*不重复创建.*编号.*标题.*链接")
+        self.assertRegex(issue, rf"无类似问题.*gh issue create --repo {repo}`.*编号.*链接")
+        self.assertLess(issue.index("gh issue list"), issue.index("gh issue create"))
 
     def test_readme_references_retro_command_and_skill(self) -> None:
         readme = README_MD.read_text(encoding="utf-8")
