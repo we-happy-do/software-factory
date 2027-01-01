@@ -73,6 +73,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.progress_dispatch": "L4",
     "factory.caller_title": "L4",
     "factory.reporting": "L4",
+    "factory.retro": "L4",
     "factory.doctor": "L4",
     "factory.watchdog": "L4",
     "factory.queue_relay": "L4",

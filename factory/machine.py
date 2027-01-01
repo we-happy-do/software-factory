@@ -270,7 +270,7 @@ def on_review_done(state: RunState, outcome: models.CSRReviewOutcome | None, rep
         rb.sync_review_snapshot(esc, head_sha=sha, fps=fps, details=details, merge_allowed=False)
         return esc
 
-    nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count)
+    nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count, blocking_details=rb.compact_blocking_details(details))
     nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
     rb.sync_review_snapshot(nxt, head_sha=sha, fps=fps, details=details, merge_allowed=False)
     nxt.csr_post_push_resolve = nxt.pending_human_decision = None
@@ -466,7 +466,7 @@ def apply_resume(
             granted_key, granted_rounds = rb.infer_budget_key(state, esc, target=target), extra_rounds
 
     keep_comp = target == State.REVERIFYING or (target == State.LOCAL_FIXING and state.reverify_origin == ReverifyOrigin.MERGING_REBASE)
-    nxt = _transition(state, target, "resume", keep_pending_compensation=keep_comp, extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None)
+    nxt = _transition(state, target, "resume", keep_pending_compensation=keep_comp, extra_budget_key=granted_key, extra_rounds=granted_rounds if granted_rounds > 0 else None, reverify=reverify or None, review_rounds=(state.budgets.review_rounds + 1) if osc_resume else None, blocking_details=rb.compact_blocking_details(state.last_review_blocking_details) if osc_resume else None)
     nxt.escalation = None
     if reverify and nxt.ui_checkpoint:
         nxt.ui_checkpoint["closed"] = True

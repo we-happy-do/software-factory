@@ -271,6 +271,20 @@ def normalize_blocking_details(
     return [by_fp[fp] for fp in norm_fps]
 
 
+def compact_blocking_details(
+    details: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]] | None:
+    """Return compact normalized (fp, file, category) entries for review_failed history."""
+    compacted: list[dict[str, str]] = []
+    for item in details:
+        fp = str(item.get("fp") or "").strip()
+        file_path = normalize_review_file(str(item.get("file") or "")) or str(item.get("file") or "").strip()
+        category = str(item.get("category") or "").strip()
+        if fp or file_path or category:
+            compacted.append({"fp": fp, "file": file_path, "category": category})
+    return compacted or None
+
+
 def sync_review_snapshot(
     target: RunState,
     *,
