@@ -4,6 +4,9 @@
     "base_branch": "main",
     "merge_method": "squash",
     "delete_branch_on_merge": true,
+    "whiteboard": {
+      "theme": "dark"
+    },
     "runner": {
       "type": "paseo",
       "default_provider": "better-paseo-antigravity",

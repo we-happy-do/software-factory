@@ -15,6 +15,7 @@ from factory.models import (
     MANAGEMENT_MODES,
     VALID_MERGE_METHODS,
     VALID_PASEO_NOTIFY_EVENTS,
+    WHITEBOARD_THEMES,
     QueueConfig,
     RepoConfig,
 )
@@ -131,12 +132,20 @@ def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, 
 
 
 def _normalize_repo_layer(layer: Mapping[str, Any]) -> dict[str, Any]:
-    """Flatten config-file sections (`csr`, `redlines`, `notifications`) into RepoConfig keys."""
+    """Flatten config-file sections into RepoConfig keys."""
     out: dict[str, Any] = {}
     for key, val in layer.items():
-        if key in {"csr", "redlines", "notifications"}:
+        if key in {"csr", "redlines", "notifications", "whiteboard"}:
             continue
         out[key] = copy.deepcopy(val)
+
+    whiteboard = layer.get("whiteboard", {})
+    if not isinstance(whiteboard, Mapping):
+        raise ConfigError("whiteboard must be a JSON object")
+    if "theme" in whiteboard:
+        if whiteboard["theme"] not in WHITEBOARD_THEMES:
+            raise ConfigError("whiteboard.theme must be dark or light")
+        out["whiteboard_theme"] = whiteboard["theme"]
 
     csr = layer.get("csr")
     if isinstance(csr, Mapping):
@@ -313,6 +322,8 @@ def _build_repo_config(
             cfg.ui_evidence.validate()
     except (ValueError, TypeError, KeyError) as exc:
         raise ConfigError(f"Invalid RepoConfig for {repo_name!r}: {exc}") from exc
+    if cfg.whiteboard_theme not in WHITEBOARD_THEMES:
+        raise ConfigError("whiteboard.theme must be dark or light")
     if not cfg.name.strip() or not cfg.root.strip():
         raise ConfigError("RepoConfig.name and RepoConfig.root must be non-empty")
     if cfg.merge_method not in VALID_MERGE_METHODS:
