@@ -188,7 +188,7 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     repo_arg = args.repo or raw_target.get("root") or raw_target.get("name")
     if not isinstance(repo_arg, str) or not repo_arg.strip():
         raise _CliError("MISSING_REPO", "Specify --repo or provide target_repo in --intake")
-    repo_cfg = repo_registry.load_repo_config(repo_arg, user_config_path=cfg_path)
+    repo_cfg = repo_registry.load_repo_config(repo_arg, user_config_path=cfg_path, require_commands=True)
     repo_root = Path(repo_cfg.root).resolve()
     base_branch, repo_name = str(raw_target.get("base_branch") or repo_cfg.base_branch), str(raw_target.get("name") or repo_cfg.name)
     title = args.title if args.title is not None else raw.get("title")
@@ -312,6 +312,9 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 queue_relay.trigger_dispatch(config_path=cfg_path, clear_run_id=sup_res.get("run_id"))
         return sup_res
     if args.detach:
+        for run_dir in run_dirs:
+            target = RunStore(run_dir).load_intake().target_repo
+            repo_registry.load_repo_config(target.root or target.name, cfg_path, require_commands=True)
         return queue_relay.enqueue_and_dispatch(run_dirs, after_refs=after_refs, config_path=cfg_path, single_mode=(len(run_dirs) == 1))
     if len(run_dirs) > 1:
         raise _CliError("BATCH_REQUIRES_DETACH", "Multiple --run arguments require --detach (or use 'queue enqueue')")
@@ -321,7 +324,8 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     if after_refs:
         queue_relay.attach_dependencies_locked(store, after_refs, config_path=cfg_path, expected_states=set(ACTIVE_STATES - {State.INTAKE, State.DESIGNING}), require_satisfied=True)
     intake, state = store.load_intake(), store.load_state()
-    repo_cfg = _load_run_repo_config(intake, cfg_path)
+    repo_cfg = repo_registry.load_repo_config(intake.target_repo.root or intake.target_repo.name, cfg_path, require_commands=True)
+    repo_cfg.base_branch = intake.target_repo.base_branch or repo_cfg.base_branch
     queue_dir = queue_relay_helpers.assert_foreground_admission_allowed(store.run_dir, state, config_path=cfg_path)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
 

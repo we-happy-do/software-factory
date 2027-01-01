@@ -15,8 +15,10 @@ description: Use when 需要通过 software-factory 后台自主软件工厂交�
   3. 严禁把临时设计稿写入目标仓 `docs/superpowers/` 或 `docs/research/`；设计稿统一落盘 `<run_dir>/design.md`（由 `.git/info/exclude` 托管）。
   4. 严禁在前台直接运行 `gh` 或 `paseo` 替代内核；所有控制操作统一经唯一 CLI 入口（可选 `--config <repos.json>`，stdout 仅输出紧凑 JSON）：
 
+优先使用全局命令 `software-factory`。仓内开发时可将命令前缀替换为 `PYTHONPATH=~/code/software-factory python3 -m factory.cli`。
+
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
+software-factory --help
 ```
 
 ---
@@ -31,8 +33,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 2. **简明设计落盘与 `init` 前确认**：核对代码后起草设计方案（要解决的问题、最小改动面、不做项与验收标准，非空正文即放行，不强卡固定标题模板）。在执行 `init` 之前，**主动向用户确认一次是否需要先调用 `factory-simplify` 做只读减法审查**（完全可选，用户跳过时直接继续 `init` / `freeze`；先瘦身定型再 `init` 可避免 `intake.json` 固化的标题/验收标准与瘦身后的 `design.md` 冲突）。确认定型后，必要时先执行 `doctor` 自检，再 `init` 将设计落盘至 `<run_dir>/design.md`：
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli doctor
-PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
+software-factory doctor
+software-factory init \
   --repo <repo_name_or_path> \
   --title "<concise title>" \
   --summary "<concise summary>" \
@@ -55,9 +57,9 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
 2. 获批后依次执行 `freeze` 与 `run --detach`：
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli freeze \
+software-factory freeze \
   --run <run_dir> --design-file <run_dir>/design.md --frozen-by human
-PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
+software-factory run \
   --run <run_dir> --detach
 ```
 
@@ -66,8 +68,8 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli run \
 4. 批量投递可重复传 `--run`（按需附 `--after`），或获批后经 `queue enqueue` 入队、`queue dispatch` 派发。同仓无真实依赖的独立任务可直接并发投递，由并发配额与同仓 `MERGING` 串行锁协调；阶段超时优先级与三层崩溃监督详见 [状态机与队列 Wiki](../../docs/wiki/state-machine-and-gates.md#8-跨仓-dag-依赖队列同仓串行合入与零守护进程接力) 与 [Runner 与配置 Wiki](../../docs/wiki/runner-and-superpowers.md#4-外循环输入契约三层配置合并与工作区引导)。
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli queue enqueue --run <run_dir_1> --run <run_dir_2>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
+software-factory queue enqueue --run <run_dir_1> --run <run_dir_2>
+software-factory queue dispatch
 ```
 
 ---
@@ -76,7 +78,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 
 ### 1. 查询范围、文本定位与只读巡检（`overview`、`status`、`queue`）
 
-用户问“有哪些任务”或“进展如何”时，以下子命令接在 `PYTHONPATH=~/code/software-factory python3 -m factory.cli` 后只读查询：
+用户问“有哪些任务”或“进展如何”时，以下子命令接在 `software-factory` 后只读查询：
 
 | 用户意图 | 只读查询 |
 | --- | --- |
@@ -90,10 +92,10 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli queue dispatch
 - **终态与暂停先核证**：`MERGED` 读 `<run_dir>/delivery-report.md` 汇报；`WAITING_HUMAN`/`ESCALATED` 须先只读核查 `<run_dir>/escalation-report.md` 与 `escalation.evidence_paths` 再征求决策。未决派发（`pending_dispatch`）不能用 `--reverify` 跳过；缺失回执、身份冲突或版本不兼容时保留现场请用户决策，升级前核验 [Paseo 隔离验收规程](../../docs/wiki/verification-and-ci.md)。
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli overview
-PYTHONPATH=~/code/software-factory python3 -m factory.cli status --run <run_dir>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli status --repo <repo_name_or_path>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status --repo <repo_name>
+software-factory overview
+software-factory status --run <run_dir>
+software-factory status --repo <repo_name_or_path>
+software-factory queue status --repo <repo_name>
 ```
 
 ### 2. 恢复暂停或熔断的运行（`resume`）
@@ -108,11 +110,11 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli queue status --repo <r
 - **身份与通知保持**：`origin_agent_id` 全程不可变；`resume` 默认原样保留既有 `caller_agent_id`（含 `None`），仅显式传 `--notify-agent` 或 `--no-notify-agent` 时变更。
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --note "<decision>" --detach
-PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --accept-review --note "<reason>" --detach
-PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --extra-rounds 1 --detach
-PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --allow-ratchet-once --detach
-PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir> --reverify --detach
+software-factory resume --run <run_dir> --note "<decision>" --detach
+software-factory resume --run <run_dir> --accept-review --note "<reason>" --detach
+software-factory resume --run <run_dir> --extra-rounds 1 --detach
+software-factory resume --run <run_dir> --allow-ratchet-once --detach
+software-factory resume --run <run_dir> --reverify --detach
 ```
 
 详细路由与防重派规则见 [状态机 Wiki](../../docs/wiki/state-machine-and-gates.md#5-resume-语义与并发安全)。
@@ -125,11 +127,11 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir>
 - **`retro`**：只读聚合近 N 天跨仓/单仓返工基线、高频缺陷与人工介入/豁免账本，完整复盘与护栏升级流程见 [factory-retro](../factory-retro/SKILL.md)。
 
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<abort reason>"
-PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>
-PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
-PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_name_or_path> --dry-run
-PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --all --days 7
+software-factory abort --run <run_dir> --reason "<abort reason>"
+software-factory retry-cleanup --run <run_dir>
+software-factory watchdog --all
+software-factory watchdog --repo <repo_name_or_path> --dry-run
+software-factory retro --all --days 7
 ```
 
 ### 4. `[factory-notify]` 异步回调与原样双表汇报纪律

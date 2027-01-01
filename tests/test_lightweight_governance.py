@@ -200,6 +200,7 @@ class LightweightGovernanceTests(unittest.TestCase):
             root = Path(tmp)
             store = RunStore(root / "run")
             cfg = _make_cfg(stage_timeout_sec=1800)
+            cfg.csr_home = str(root)
             ctx = StageContext(
                 store=store,
                 repo_cfg=cfg,

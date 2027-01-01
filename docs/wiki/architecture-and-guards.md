@@ -32,6 +32,14 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 
 `python3 -m factory.cli retro --all --days 7` 的 `timing.duration_sec` 统计已合入和已中止任务从创建到最后更新的平均秒数，并列出最慢的 5 个任务。`timing.stages.items` 按累计秒数降序排列，包含进行中任务已结束的区间。相邻记录的时间差计入前一条的 `to` 阶段，返工重复计次，均值按次数计算。缺失、无效或倒序的时间对跳过，两组 `sampled_runs` 分别统计提供有效样本的任务数。
 
+### 独立运行
+
+用户配置存在时，只有显式登记的仓库参与查找和自检。同名登记项保留模板的基础配置。清单为空时，`software-factory doctor` 使用合并后的 `defaults` 校验 Paseo 和 CSR。缺少用户配置文件时仍兼容模板仓库。
+
+未登记的 Git 仓库可直接用 `--repo <目录>`。工厂在 `init` 和 `run` 时检查合并配置，至少要有一项非空的 `commands.check` 或 `commands.verify`。可在目标仓 `.factory/repo.json` 中按参数数组配置命令。
+
+CSR 优先使用配置的源码目录，目录不存在时调用 PATH 中的 `code-swarm-review`。没有同步脚本时，工厂为自建 worktree 链接主仓中缺少的本地技能，并通过 Git 共享排除文件忽略链接。已有技能保留原样。
+
 ### 极简并发防线
 
 工厂仅保留两道轻量并发防线：L2 `CapacityTracker` 的跨仓配额调度（默认总权重 `max_concurrent_runs=6`、单项 `weight=1`、同规范仓 `max_concurrent_runs_per_repo=2`、`concurrency_group` 全程互斥与工作区冲突检查），以及 L1 `phase_locks.py` 的同规范仓 `MERGING` 串行 `fcntl.flock` 文件锁。排查排队时通过 `queue status` 查看 `queued[].blocking_reason` 与 `repo_usage`；历史 `repos.json` / `state.json` 中的旧并发字段自动宽容忽略。

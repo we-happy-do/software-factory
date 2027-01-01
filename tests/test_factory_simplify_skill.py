@@ -72,14 +72,14 @@ class FactorySimplifySkillTests(unittest.TestCase):
         )
         self.assertIsNotNone(step1_match, "Expected 步骤一 section in skills/factory-deliver/SKILL.md")
         step1_text = step1_match.group(0)
-        init_pos = step1_text.find("factory.cli init")
+        init_pos = step1_text.find("software-factory init")
         simplify_pos = step1_text.find("factory-simplify")
-        self.assertNotEqual(init_pos, -1, "步骤一 must contain factory.cli init command")
+        self.assertNotEqual(init_pos, -1, "步骤一 must contain software-factory init command")
         self.assertNotEqual(simplify_pos, -1, "步骤一 must mention optional factory-simplify check")
         self.assertLess(
             simplify_pos,
             init_pos,
-            "factory-simplify confirmation should appear before factory.cli init in 步骤一",
+            "factory-simplify confirmation should appear before software-factory init in 步骤一",
         )
         self.assertIn("intake.json", step1_text)
         self.assertIn("可选", step1_text)

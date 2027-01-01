@@ -168,8 +168,27 @@ def _upsert_managed_exclude_block(existing: str) -> str:
     return "\n".join(kept) + "\n\n" + block
 
 
-def ensure_factory_excluded(repo_root: Path) -> bool:
-    """Ensure `.factory/` is excluded in `<git-common-dir>/info/exclude` if not already gitignored.
+def link_local_skills(repo_root: Path, worktree: Path) -> None:
+    """Link missing local skill directories without replacing checkout content."""
+    source, dest = repo_root / ".agents/skills", worktree / ".agents/skills"
+    if not source.is_dir() or dest.resolve() != dest:
+        return
+    for skill in source.iterdir():
+        target = dest / skill.name
+        if not skill.is_dir() or target.exists() or target.is_symlink():
+            continue
+        if any(c in skill.name for c in "\r\n*?[]\\") or skill.name.endswith(" "):
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        relative = target.relative_to(worktree).as_posix()
+        ensure_factory_excluded(worktree, skill_path=relative)
+        # A tracked .gitignore can explicitly negate the shared exclude rule.
+        if _check_ignore_source(worktree, relative) is not None:
+            target.symlink_to(skill, target_is_directory=True)
+
+
+def ensure_factory_excluded(repo_root: Path, *, skill_path: str | None = None) -> bool:
+    """Exclude `.factory/` or one local skill link via `<git-common-dir>/info/exclude`.
 
     Returns True if `<git-common-dir>/info/exclude` was written/updated, False if skipped or
     already up to date. Safe under repeated and concurrent calls across worktrees.
@@ -185,11 +204,18 @@ def ensure_factory_excluded(repo_root: Path) -> bool:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
+        existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+        if skill_path:
+            pattern = f"/{skill_path}"
+            if pattern in existing.splitlines() or _check_ignore_source(resolved_root, skill_path) is not None:
+                return False
+            _write_text_atomic(exclude_path, f"{existing}\n{pattern}\n")
+            return True
+
         ignore_source = _check_ignore_source(resolved_root, ".factory/probe")
         if ignore_source is not None and ignore_source != exclude_path.resolve():
             return False
 
-        existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
         has_markers = EXCLUDE_BEGIN_MARKER in existing or EXCLUDE_END_MARKER in existing
         if ignore_source == exclude_path.resolve() and not has_markers:
             return False
