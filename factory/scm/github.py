@@ -88,9 +88,20 @@ def _active_account_scope_lines(output: str) -> list[str]:
 def _truncate_log_tail(text: str, max_lines: int) -> str:
     lines = text.splitlines()
     tail = "\n".join(lines[-max_lines:]) if max_lines > 0 else text
-    if len(tail) > _MAX_LOG_TAIL_CHARS:
-        return tail[-_MAX_LOG_TAIL_CHARS:]
-    return tail
+    return tail[-_MAX_LOG_TAIL_CHARS:]
+
+
+def _latest_checks(rollup: Any) -> list[Mapping[str, Any]]:
+    latest: dict[tuple[str | None, str], tuple[str, Mapping[str, Any]]] = {}
+    for entry in rollup if isinstance(rollup, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        key = (None, entry["context"]) if "context" in entry else (entry.get("workflowName") or "", entry.get("name"))
+        times = (entry.get(field) for field in ("completedAt", "startedAt", "createdAt"))
+        timestamp = next((t for t in times if t and t != "0001-01-01T00:00:00Z"), "")
+        if key not in latest or timestamp >= latest[key][0]:
+            latest[key] = timestamp, entry
+    return [entry for _, entry in latest.values()]
 
 
 def _classify_check_entry(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
@@ -332,32 +343,23 @@ class GitHubAdapter:
         observed = actual_sha if isinstance(data.get("headRefOid"), str) else None
         if actual_sha and head_sha.strip() and actual_sha != head_sha.strip():
             return CIStatus(
-                head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at,
-                state="PENDING",
+                head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at, state="PENDING",
                 summary=f"Waiting for PR headRefOid ({actual_sha}) to match {head_sha}",
             )
 
-        rollup = data.get("statusCheckRollup")
-        entries = rollup if isinstance(rollup, list) else []
         passed_names: list[str] = []
         pending_names: list[str] = []
         failed_entries: list[dict[str, Any]] = []
         log_cache: dict[str, str] = {}
 
-        for raw_entry in entries:
-            if not isinstance(raw_entry, Mapping):
-                continue
+        for raw_entry in _latest_checks(data.get("statusCheckRollup")):
             category, name, detail_status, url = _classify_check_entry(raw_entry)
             if category == "pass":
                 passed_names.append(name)
             elif category == "pending":
                 pending_names.append(name)
             else:
-                fail_item: dict[str, Any] = {
-                    "name": name,
-                    "status": detail_status,
-                    "url": url,
-                }
+                fail_item: dict[str, Any] = {"name": name, "status": detail_status, "url": url}
                 job_match = _ACTIONS_JOB_ID_RE.search(url)
                 run_match = _ACTIONS_RUN_ID_RE.search(url)
                 if run_match:
