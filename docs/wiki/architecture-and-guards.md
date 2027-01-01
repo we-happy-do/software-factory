@@ -26,6 +26,12 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 | **L3 外部平台适配层** | `runner`, `runner.paseo`, `runner.paseo_helpers`, `runner.paseo_payloads`, `scm`, `scm.github` | L0 + L1 + L3 | `paseo` CLI 严格收口于 `factory/runner/paseo.py`（`runner.paseo_helpers` 仅含纯 JSON/校验辅助，零 `paseo` CLI 与 `subprocess` 调用，`ARCH-005`），`gh` CLI 严格收口于 `factory/scm/github.py`；禁反向依赖 L2/L4 |
 | **L4 编排入口与 CLI** | `engine`, `engine_merge`, `overview`, `retro`, `cli_parser`, `engine_stages`, `engine_helpers`, `engine_ui`, `ui_delivery`, `engine_workspace`, `engine_dispatch`, `engine_cleanup`, `reporting`, `progress_dispatch`, `doctor`, `watchdog`, `queue_relay`, `queue_relay_helpers`, `cli`, `cli_stubs` | L0–L4 | 轻量按需 UI 采集/视觉巡检与 `gist_git` 嵌图交付、后台确定性编排循环、按主仓和 daemon 串行登记 Paseo 项目及核验工作区归属、同仓串行合入锁保护、只读周期复盘聚合、交付/熔断报告与异步回调编排、保存后进度派发、`doctor` 环境诊断、崩溃监督与 `watchdog` 死进程巡检、零守护进程跨仓队列接力与配置冲突校验、`--detach` 脱离运行与紧凑 JSON CLI 子命令 |
 
+### 只读复盘耗时
+
+`RunStore.save_state` 只为新增且缺少 `at` 的历史条目记录时间，优先使用 `updated_at`，为空时取当前 UTC 时间。恢复旧任务时保留原有历史。
+
+`python3 -m factory.cli retro --all --days 7` 的 `timing.duration_sec` 统计已合入和已中止任务从创建到最后更新的平均秒数，并列出最慢的 5 个任务。`timing.stages.items` 按累计秒数降序排列，包含进行中任务已结束的区间。相邻记录的时间差计入前一条的 `to` 阶段，返工重复计次，均值按次数计算。缺失、无效或倒序的时间对跳过，两组 `sampled_runs` 分别统计提供有效样本的任务数。
+
 ### 极简并发防线
 
 工厂仅保留两道轻量并发防线：L2 `CapacityTracker` 的跨仓配额调度（默认总权重 `max_concurrent_runs=6`、单项 `weight=1`、同规范仓 `max_concurrent_runs_per_repo=2`、`concurrency_group` 全程互斥与工作区冲突检查），以及 L1 `phase_locks.py` 的同规范仓 `MERGING` 串行 `fcntl.flock` 文件锁。排查排队时通过 `queue status` 查看 `queued[].blocking_reason` 与 `repo_usage`；历史 `repos.json` / `state.json` 中的旧并发字段自动宽容忽略。

@@ -98,7 +98,8 @@ class RetroCliTests(unittest.TestCase):
         st.budgets.local_fix_rounds = local_fix_rounds
         st.budgets.dev_fix_rounds = dev_fix_rounds
         st.budgets.rebase_rounds = rebase_rounds
-        store.save_state(st)
+        # Preserve legacy fixtures without synthesizing transition timestamps.
+        store.write_json_atomic(store.state_path, st.to_dict())
         return store.run_dir
 
     def _run_retro(self, *options: str, expected_rc: int = 0) -> dict:
@@ -109,6 +110,49 @@ class RetroCliTests(unittest.TestCase):
         self.assertEqual(rc, expected_rc, raw)
         self.assertLessEqual(len(raw.splitlines()), 30, f"stdout exceeded 30 lines:\n{raw}")
         return json.loads(raw)
+
+    def test_timing_uses_terminal_durations_and_only_adjacent_valid_intervals(self):
+        def at(sec):
+            return _iso(self.now - timedelta(days=1) + timedelta(seconds=sec))
+
+        self._create_run("alpha", "old", State.ABORTED, updated_at=at(100), history=[{"to": "CI"}])
+        self._create_run("beta", "new", State.MERGED, updated_at=at(60), history=[
+            {"to": "VERIFYING", "at": at(0)}, {"to": "RESOLVING", "at": at(10)},
+            {"to": "VERIFYING", "at": at(15)}, {"to": "MERGED", "at": at(45)},
+        ])
+        self._create_run("alpha", "active", State.REVIEWING, history=[
+            {"to": "RESOLVING", "at": at(0)}, {"to": "REVIEWING", "at": at(3)},
+        ])
+        self._create_run("alpha", "reverse", State.MERGED, updated_at=at(-1), history=[
+            {"to": "CI", "at": at(5)}, {"to": "VERIFYING", "at": at(0)},
+            {"to": "REVIEWING"}, {"to": "CI", "at": at(10)}, {"at": "broken"},
+        ])
+        self._create_run("alpha", "bad", State.ABORTED, updated_at="0001-01-01T00:00:00+01:00")
+        out = self._run_retro("--all", "--days", "7")
+        self.assertIn("timing", out)
+        self.assertEqual(out["timing"]["duration_sec"], {
+            "sampled_runs": 2, "avg_sec": 80, "top_slow_runs": [
+                {"run_id": "old", "repo": "alpha", "state": "ABORTED", "duration_sec": 100},
+                {"run_id": "new", "repo": "beta", "state": "MERGED", "duration_sec": 60},
+            ],
+        })
+        self.assertEqual(out["timing"]["stages"], {
+            "sampled_runs": 2, "items": [
+                {"stage": "VERIFYING", "total_sec": 40, "avg_sec": 20, "count": 2},
+                {"stage": "RESOLVING", "total_sec": 8, "avg_sec": 4, "count": 2},
+            ],
+        })
+
+    def test_slow_run_limit_does_not_limit_average(self):
+        for sec in range(7):
+            self._create_run("alpha", f"r{sec}", State.MERGED,
+                             created_at=_iso(self.now - timedelta(days=1, seconds=sec)))
+        out = self._run_retro("--all")
+        self.assertIn("timing", out)
+        duration = out["timing"]["duration_sec"]
+        self.assertEqual(duration["avg_sec"], 3)
+        self.assertEqual([r["duration_sec"] for r in duration["top_slow_runs"]], [6, 5, 4, 3, 2])
+        self.assertEqual(out["timing"]["stages"], {"sampled_runs": 0, "items": []})
 
     def test_multi_repo_aggregation_metrics_defects_and_interventions(self) -> None:
         # 1. Clean first-pass merged run
