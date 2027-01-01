@@ -267,7 +267,7 @@ class TestQueueScheduler(unittest.TestCase):
             _snap("q-same-repo", repo="traceboard", queued_at="2026-12-29T00:01:00Z", concurrency_group="heavy-web", max_concurrent_runs_per_repo=1),
             _snap(
                 "q-same-group",
-                repo="winwin",
+                repo="web-app-b",
                 concurrency_group="heavy-web",
                 queued_at="2026-12-29T00:01:00Z",
                 max_concurrent_runs_per_repo=1,
@@ -636,7 +636,7 @@ class TestQueueScheduler(unittest.TestCase):
         web_runs = [
             _snap("W1", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:01:00Z", max_concurrent_runs_per_repo=2),
             _snap("W2", repo="traceboard", concurrency_group="heavy-web", queued_at="2026-12-29T00:02:00Z", max_concurrent_runs_per_repo=2),
-            _snap("W3", repo="winwin", concurrency_group="heavy-web", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=2),
+            _snap("W3", repo="web-app-b", concurrency_group="heavy-web", queued_at="2026-12-29T00:03:00Z", max_concurrent_runs_per_repo=2),
         ]
         web_plan = evaluate_queue_and_plan(web_runs, max_concurrent_runs=4)
         self.assertEqual(web_plan.dispatch_run_ids, ["W1"])

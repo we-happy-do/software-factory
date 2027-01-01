@@ -96,24 +96,6 @@
         "upload_strategy": "gist_git"
       }
     },
-    "winwin": {
-      "root": "~/code/winwin",
-      "queue": {
-        "concurrency_group": "heavy-web",
-        "weight": 1
-      },
-      "workspace_setup": [
-        ["bash", "-lc", "npm ci --prefer-offline"]
-      ],
-      "command_env_template_files": [],
-      "commands": {
-        "check": ["node", "scripts/check.mjs"],
-        "verify": ["node", "scripts/verify.mjs"],
-        "wiki_index_check": ["node", "scripts/wiki-index.mjs", "--check"],
-        "pr_docs_check": ["node", "scripts/check-pr-docs.mjs"]
-      },
-      "ui_evidence": null
-    },
     "code-swarm-review": {
       "root": "~/code/code-swarm-review",
       "workspace_setup": [],

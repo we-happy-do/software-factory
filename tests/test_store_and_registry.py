@@ -1514,10 +1514,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             tb_repo = tmp_path / "traceboard"
-            ww_repo = tmp_path / "winwin"
             csr_repo = tmp_path / "code-swarm-review"
             sf_repo = tmp_path / "software-factory"
-            for repo_dir in (tb_repo, ww_repo, csr_repo, sf_repo):
+            for repo_dir in (tb_repo, csr_repo, sf_repo):
                 repo_dir.mkdir()
 
             # Baseline from example config (with missing user config file and isolated HOME)
@@ -1539,7 +1538,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 ),
             )
             self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
-            self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
             self.assertIsNone(base_repos["code-swarm-review"].queue.concurrency_group)
             self.assertEqual(base_repos["traceboard"].queue.max_concurrent_runs, 6)
             self.assertEqual(base_repos["traceboard"].queue.weight, 1)
@@ -1557,7 +1555,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 },
                 "repos": {
                     "traceboard": {"root": str(tb_repo)},
-                    "winwin": {"root": str(ww_repo)},
                     "code-swarm-review": {"root": str(csr_repo)},
                     "software-factory": {"root": str(sf_repo)},
                 },
@@ -1570,8 +1567,8 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 json.dumps({"queue": {"weight": 2}}),
                 encoding="utf-8",
             )
-            (ww_repo / ".factory").mkdir()
-            (ww_repo / ".factory" / "repo.json").write_text(
+            (sf_repo / ".factory").mkdir()
+            (sf_repo / ".factory" / "repo.json").write_text(
                 json.dumps({"queue": {"concurrency_group": "  heavy-web  "}}),
                 encoding="utf-8",
             )
@@ -1593,9 +1590,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertTrue(repo_configs["traceboard"].queue.auto_pull_on_merge)
             self.assertEqual(repo_configs["traceboard"].queue.state_dir, expected_state_dir)
 
-            self.assertEqual(repo_configs["winwin"].queue.max_concurrent_runs, 3)
-            self.assertEqual(repo_configs["winwin"].queue.weight, 1)
-            self.assertEqual(repo_configs["winwin"].queue.concurrency_group, "heavy-web")
+            self.assertEqual(repo_configs["software-factory"].queue.max_concurrent_runs, 3)
+            self.assertEqual(repo_configs["software-factory"].queue.weight, 1)
+            self.assertEqual(repo_configs["software-factory"].queue.concurrency_group, "heavy-web")
 
             single_tb = load_repo_config(
                 "traceboard",
@@ -1676,9 +1673,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             tb_repo = tmp_path / "traceboard"
-            ww_repo = tmp_path / "winwin"
+            sf_repo = tmp_path / "software-factory"
             tb_repo.mkdir()
-            ww_repo.mkdir()
+            sf_repo.mkdir()
 
             with mock.patch.dict(os.environ, {"HOME": str(tmp_path)}):
                 defaults_q, base_repos = load_all_repo_configs(
@@ -1688,7 +1685,6 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(defaults_q.max_concurrent_runs, 6)
             self.assertEqual(defaults_q.max_concurrent_runs_per_repo, 2)
             self.assertEqual(base_repos["traceboard"].queue.concurrency_group, "heavy-web")
-            self.assertEqual(base_repos["winwin"].queue.concurrency_group, "heavy-web")
 
             user_cfg_path = tmp_path / "user-repos.json"
             user_cfg_path.write_text(
@@ -1698,7 +1694,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                         "defaults": {"queue": {"max_concurrent_runs": 2}},
                         "repos": {
                             "traceboard": {"root": str(tb_repo)},
-                            "winwin": {"root": str(ww_repo)},
+                            "software-factory": {"root": str(sf_repo)},
                         },
                     }
                 ),
@@ -1726,7 +1722,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                                     "max_concurrent_runs": 9,
                                 },
                             },
-                            "winwin": {"root": str(ww_repo)},
+                            "software-factory": {"root": str(sf_repo)},
                         },
                     }
                 ),
@@ -1739,7 +1735,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(ov_defaults_q.max_concurrent_runs, 3)
             self.assertEqual(ov_defaults_q.max_concurrent_runs_per_repo, 2)
             self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs_per_repo, 1)
-            self.assertEqual(ov_repos["winwin"].queue.max_concurrent_runs_per_repo, 2)
+            self.assertEqual(ov_repos["software-factory"].queue.max_concurrent_runs_per_repo, 2)
             self.assertEqual(ov_repos["traceboard"].queue.max_concurrent_runs, 3)
 
             single_tb = load_repo_config(

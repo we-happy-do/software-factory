@@ -795,7 +795,7 @@ class TestArchitectureGuards(unittest.TestCase):
         )
 
         repos = data["repos"]
-        for repo_name in ("traceboard", "winwin", "code-swarm-review", "software-factory"):
+        for repo_name in ("traceboard", "code-swarm-review", "software-factory"):
             self.assertIn(repo_name, repos, f"[ARCH-008] repos 缺少目标仓条目 `{repo_name}`。")
             entry = repos[repo_name]
             for field in ("root", "workspace_setup", "command_env_template_files", "commands", "ui_evidence"):
@@ -827,15 +827,6 @@ class TestArchitectureGuards(unittest.TestCase):
             repos["traceboard"].get("queue", {}).get("concurrency_group"),
             "heavy-web",
             "[ARCH-008] traceboard.queue.concurrency_group 须为 'heavy-web'。",
-        )
-        self.assertEqual(
-            repos["winwin"].get("queue", {}).get("concurrency_group"),
-            "heavy-web",
-            "[ARCH-008] winwin.queue.concurrency_group 须为 'heavy-web'。",
-        )
-        self.assertIsNone(
-            repos["winwin"]["ui_evidence"],
-            "[ARCH-008] 私有仓 winwin.ui_evidence 默认须保持 null。",
         )
 
     def test_arch_009_skill_frontmatter(self) -> None:
