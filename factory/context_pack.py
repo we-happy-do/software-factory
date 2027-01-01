@@ -122,7 +122,8 @@ def _stage_specific_contract(
         )
         skill_line = (
             f"- 严格遵循所配 CSR 评论处理技能与 `receiving-code-review` / `test-driven-development` 纪律"
-            f"（CSR 路径：`{repo_cfg.csr_home}`）；使用 `fetch-comments --blocking-only` 仅拉取阻塞检视意见。"
+            f"（CSR 路径：`{repo_cfg.csr_home}`）；按上游技能用 `fetch-comments --pr <ref> --repo-root <root>` 拉取评论，"
+            "依据本轮审查结果筛选阻塞项并保持原 `item_id` 与后续分诊文件一致。"
         )
         if auto_resolve:
             return [
