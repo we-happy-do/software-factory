@@ -24,6 +24,7 @@ from factory.cmd_runner import (
 )
 from factory.models import IntakeSpec, PRSnapshot, RepoConfig, RunState
 from factory.phase_locks import PhaseLockManager
+from factory.repo_identity import run_git_network_with_retry
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
 from factory.scm.base import SCMAdapter, SCMError
@@ -226,9 +227,11 @@ def _remote_branch_exists(wt: Path, branch: str) -> bool:
                 f"origin push target #{idx} could not be resolved consistently by git ls-remote --get-url"
             )
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(wt), "ls-remote", "--heads", target, ref],
-                capture_output=True, text=True, env=env, check=False, timeout=60,
+            proc = run_git_network_with_retry(
+                lambda target=target: subprocess.run(
+                    ["git", "-C", str(wt), "ls-remote", "--heads", target, ref],
+                    capture_output=True, text=True, env=env, check=False, timeout=60,
+                )
             )
         except subprocess.TimeoutExpired as exc:
             raise git_ops.GitError(

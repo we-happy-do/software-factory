@@ -1079,6 +1079,53 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             with self.subTest(non_transient=msg):
                 self.assertFalse(is_transient_git_network_error(msg))
 
+    def test_ls_remote_branch_probes_retry_only_transient_errors(self) -> None:
+        from factory.engine_helpers import _remote_branch_exists
+
+        real_run = subprocess.run
+        tls = "TLS connect error: unexpected eof while reading https://user:secret@example.com/repo"
+        with tempfile.TemporaryDirectory() as tmp:
+            _, repo = _init_repo_with_origin(Path(tmp))
+            for case, failures, delays in (
+                ("recover", 2, [1, 2]),
+                ("exhaust", 3, [1, 2]),
+                ("timeout", 3, [1, 2]),
+                ("403", 1, []),
+                ("git_ops", 1, [1]),
+            ):
+                attempts = 0
+                sleeps = []
+
+                def flaky_run(cmd, case=case, failures=failures, **kwargs):
+                    nonlocal attempts
+                    if "ls-remote" in cmd and "--heads" in cmd:
+                        attempts += 1
+                        if attempts <= failures:
+                            if case == "timeout":
+                                raise subprocess.TimeoutExpired(cmd, 60)
+                            error = "403 Repository is disabled" if case == "403" else tls
+                            return subprocess.CompletedProcess(cmd, 128, stderr=error if kwargs.get("text") else error.encode())
+                    return real_run(cmd, **kwargs)
+
+                with (
+                    self.subTest(case=case),
+                    mock.patch("subprocess.run", side_effect=flaky_run),
+                    mock.patch("factory.repo_identity.time.sleep", sleeps.append),
+                ):
+                    if case == "git_ops":
+                        proc = _run_git_bytes(repo, ["ls-remote", "--heads", "origin", "refs/heads/main"])
+                        self.assertIn(b"refs/heads/main", proc.stdout)
+                    elif case == "recover":
+                        self.assertTrue(_remote_branch_exists(repo, "main"))
+                    else:
+                        with self.assertRaises(GitError) as caught:
+                            _remote_branch_exists(repo, "main")
+                        detail = str(caught.exception)
+                        self.assertNotIn("secret", detail)
+                        self.assertIn({"exhaust": "https://***@example.com", "timeout": "timed out", "403": "403"}[case], detail)
+                    self.assertEqual(attempts, 1 + len(delays))
+                    self.assertEqual(sleeps, delays)
+
     def test_run_git_network_with_retry_retries_up_to_two_times_and_stops_on_non_transient(self) -> None:
         from factory.repo_identity import run_git_network_with_retry
 
