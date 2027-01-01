@@ -92,11 +92,14 @@ class FactorySimplifySkillTests(unittest.TestCase):
         )
         self.assertIsNotNone(step2_match, "Expected 步骤二 section in skills/factory-deliver/SKILL.md")
         step2_text = step2_match.group(0)
-        self.assertNotIn(
-            "factory-simplify",
-            step2_text,
-            "步骤二 should not duplicate the factory-simplify hint moved to 步骤一",
-        )
+        before_approval, marker, approval = step2_text.partition("请求冻结时")
+        self.assertTrue(marker)
+        self.assertRegex(before_approval, r"必须.*提醒.*确认.*是否.*factory-simplify")
+        self.assertRegex(before_approval, r"需要.*先.*只读减法审查")
+        self.assertRegex(before_approval, r"明确跳过.*直接进入冻结确认")
+        self.assertIn("不重复询问", before_approval)
+        self.assertIn("已有明确批准且方案未变时，直接沿用", approval)
+        self.assertIn("LGTM 不代表用户批准", approval)
 
 
 if __name__ == "__main__":
