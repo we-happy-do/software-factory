@@ -705,6 +705,8 @@ class TestArchitectureGuards(unittest.TestCase):
             True,
             "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
         )
+        self.assertIsInstance(defaults.get("whiteboard"), dict, "[ARCH-008] defaults.whiteboard 必须为对象。")
+        self.assertEqual(defaults["whiteboard"].get("theme"), "dark", "[ARCH-008] 白板默认主题须为 dark。")
         defaults_budgets = defaults["budgets"]
         self.assertIsInstance(defaults_budgets, dict, "[ARCH-008] defaults.budgets 必须为 JSON 对象。")
         max_comp = defaults_budgets.get("max_conflict_review_compensations")

@@ -21,6 +21,7 @@ _VERIFY_SUBSTEP_VALUES: frozenset[str] = frozenset(s.value for s in VerifySubste
 VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset({"conversation", "github_issue", "scheduled_audit", "custom"})
 MANAGEMENT_MODES = ("conversation", "project")
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
+WHITEBOARD_THEMES = ("dark", "light")
 DEFAULT_PASEO_NOTIFY_EVENTS = ("WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS")
 VALID_PASEO_NOTIFY_EVENTS: frozenset[str] = frozenset((*DEFAULT_PASEO_NOTIFY_EVENTS, "PR_OPENED", "HEARTBEAT"))
 
@@ -185,6 +186,7 @@ class RepoConfig(SerializableModel):
     )
     heartbeat_interval_sec: int = 300
     management_mode: str = "conversation"
+    whiteboard_theme: str = "dark"
 
 
 def freeze_management(cfg: RepoConfig, overrides: IntakeOverrides) -> tuple[str, bool]:

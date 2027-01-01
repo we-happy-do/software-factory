@@ -59,5 +59,5 @@ CSR 优先使用配置的源码目录，目录不存在时调用 PATH 中的 `co
 - **`ARCH-005` `paseo` CLI 隔离**：`paseo` 子进程调用与探测仅限 `factory/runner/paseo.py`（配置字面量比较与枚举不受影响）。
 - **`ARCH-006` 源文件行数与逃生舱棘轮**：所有 `factory/**/*.py` 默认不超过 500 行，逃生舱注释（`# noqa` / `# type: ignore`）上限为 0；放宽基线必须先征得人工同意。
 - **`ARCH-007` 密钥文件读取红线**：拦截硬编码读取 `.env` / `.env.*`（放行 `.env.example` / `.env.sample`）或 `.config.json`。
-- **`ARCH-008` 配置模板有效性**：校验 [repos.example.json](../../config/repos.example.json) 的 `version`/`defaults`（含 `defaults.budgets.max_conflict_review_compensations=3` 及 `defaults.queue` 字段与默认值：`max_concurrent_runs=6`、`max_concurrent_runs_per_repo=2`、`weight=1`、`concurrency_group`、`auto_pull_on_merge`）/ `repos` 结构与三仓默认配置（含 `traceboard` 的 `heavy-web` 并发组）。
+- **`ARCH-008` 配置模板有效性**：校验 [repos.example.json](../../config/repos.example.json) 的 `version`/`defaults`（含 `defaults.whiteboard.theme="dark"`、`defaults.budgets.max_conflict_review_compensations=3` 及 `defaults.queue` 字段与默认值：`max_concurrent_runs=6`、`max_concurrent_runs_per_repo=2`、`weight=1`、`concurrency_group`、`auto_pull_on_merge`）/ `repos` 结构与三仓默认配置（含 `traceboard` 的 `heavy-web` 并发组）。
 - **`ARCH-009` Skill Frontmatter 契约**：校验 `skills/*/SKILL.md`（存在时）具备合法 YAML frontmatter 及必填非空 `name` 与 `description`。
