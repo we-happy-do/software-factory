@@ -62,7 +62,9 @@ def _run_timestamp(st: RunState, intake: IntakeSpec) -> datetime | None:
 
 def _effective_local_fix_rounds(st: RunState) -> int:
     hist_count = sum(
-        1 for e in st.history if isinstance(e, dict) and e.get("event") in _LOCAL_FIX_EVENTS
+        1
+        for e in st.history
+        if isinstance(e, dict) and isinstance(e.get("event"), str) and e["event"] in _LOCAL_FIX_EVENTS
     )
     return max(int(st.budgets.local_fix_rounds), hist_count)
 
@@ -72,20 +74,65 @@ def _collect_defects(
     defect_counts: Counter[tuple[str, str]],
     warnings: Counter[str],
 ) -> None:
-    has_review_rework = st.budgets.review_rounds >= 1 or any(
-        isinstance(e, dict) and e.get("event") == "review_failed" for e in st.history
-    )
-    if not has_review_rework:
-        return
-    raw_items: list[dict[str, Any]] = [
-        d for d in st.last_review_blocking_details if isinstance(d, dict)
-    ]
+    rework_entries: list[dict[str, Any]] = []
+    snapshot_attributable: bool | None = None
+    prev_was_osc_pause = False
+
     for entry in st.history:
-        if isinstance(entry, dict) and isinstance(entry.get("blocking_details"), list):
-            raw_items.extend(d for d in entry["blocking_details"] if isinstance(d, dict))
+        if not isinstance(entry, dict):
+            prev_was_osc_pause = False
+            continue
+        event = entry.get("event")
+        to_state = entry.get("to")
+        from_state = entry.get("from")
+        if event == "review_failed":
+            rework_entries.append(entry)
+            snapshot_attributable = True
+            prev_was_osc_pause = False
+        elif event == "resume" and to_state == State.RESOLVING.value:
+            if (
+                prev_was_osc_pause
+                or isinstance(entry.get("blocking_details"), list)
+                or isinstance(entry.get("review_rounds"), int)
+            ):
+                rework_entries.append(entry)
+            snapshot_attributable = True
+            prev_was_osc_pause = False
+        elif event == "review_passed" or (event == "resume" and entry.get("accept_review") is True):
+            snapshot_attributable = False
+            prev_was_osc_pause = False
+        elif (event == "waiting_human" or to_state == State.WAITING_HUMAN.value) and from_state == State.REVIEWING.value:
+            snapshot_attributable = False
+            prev_was_osc_pause = entry.get("review_oscillation") is True
+        elif (event == "escalate" or to_state == State.ESCALATED.value) and from_state == State.REVIEWING.value:
+            snapshot_attributable = False
+            prev_was_osc_pause = False
+        else:
+            prev_was_osc_pause = False
+
+    if st.state in PAUSED_STATES and st.escalation and st.escalation.paused_from_state == State.REVIEWING:
+        snapshot_attributable = False
+
+    if st.budgets.review_rounds < 1 and not rework_entries:
+        return
+
+    raw_items: list[dict[str, Any]] = []
+    missing_in_history = False
+    for entry in rework_entries:
+        details = entry.get("blocking_details")
+        if isinstance(details, list) and any(isinstance(d, dict) for d in details):
+            raw_items.extend(d for d in details if isinstance(d, dict))
+        else:
+            missing_in_history = True
+
+    if missing_in_history or (not rework_entries and st.budgets.review_rounds >= 1):
+        snapshot_items = [d for d in st.last_review_blocking_details if isinstance(d, dict)]
+        if snapshot_attributable is not False and snapshot_items:
+            raw_items.extend(snapshot_items)
+        else:
+            warnings["MISSING_DEFECT_DETAILS"] += 1
 
     if not raw_items:
-        warnings["MISSING_DEFECT_DETAILS"] += 1
         return
 
     seen_fps: set[str] = set()
@@ -218,7 +265,10 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
         return 1, {"ok": False, "error_code": "CONFIG_UNAVAILABLE"}
 
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cutoff = current - timedelta(days=days)
+    try:
+        cutoff = current - timedelta(days=days)
+    except OverflowError:
+        return 2, {"ok": False, "error_code": "INVALID_ARGUMENTS", "message": "--days is out of range"}
 
     warnings: Counter[str] = Counter()
     total_runs = 0
