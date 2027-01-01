@@ -10,11 +10,15 @@ from typing import Any
 
 from factory.models import IntakeSpec, RunState
 from factory.overview_store import iter_managed_runs
+from factory.review_budget import normalize_review_file
 from factory.states import PAUSED_STATES, State
 
 _TOP_DEFECTS = 5
 _TOP_RUNS = 5
 _TOP_INTERVENTIONS = 10
+_LOCAL_FIX_EVENTS: frozenset[str] = frozenset(
+    {"reverify_failed_to_local_fix", "merge_conflict_to_local_fix"}
+)
 _BUDGET_KEYS: tuple[str, ...] = (
     "dev_fix_rounds",
     "review_rounds",
@@ -56,7 +60,18 @@ def _run_timestamp(st: RunState, intake: IntakeSpec) -> datetime | None:
     return None
 
 
-def _collect_defects(st: RunState, defect_counts: Counter[tuple[str, str]]) -> None:
+def _effective_local_fix_rounds(st: RunState) -> int:
+    hist_count = sum(
+        1 for e in st.history if isinstance(e, dict) and e.get("event") in _LOCAL_FIX_EVENTS
+    )
+    return max(int(st.budgets.local_fix_rounds), hist_count)
+
+
+def _collect_defects(
+    st: RunState,
+    defect_counts: Counter[tuple[str, str]],
+    warnings: Counter[str],
+) -> None:
     has_review_rework = st.budgets.review_rounds >= 1 or any(
         isinstance(e, dict) and e.get("event") == "review_failed" for e in st.history
     )
@@ -69,6 +84,10 @@ def _collect_defects(st: RunState, defect_counts: Counter[tuple[str, str]]) -> N
         if isinstance(entry, dict) and isinstance(entry.get("blocking_details"), list):
             raw_items.extend(d for d in entry["blocking_details"] if isinstance(d, dict))
 
+    if not raw_items:
+        warnings["MISSING_DEFECT_DETAILS"] += 1
+        return
+
     seen_fps: set[str] = set()
     for item in raw_items:
         fp = str(item.get("fp") or "").strip()
@@ -76,13 +95,15 @@ def _collect_defects(st: RunState, defect_counts: Counter[tuple[str, str]]) -> N
             if fp in seen_fps:
                 continue
             seen_fps.add(fp)
-        file_name = str(item.get("file") or item.get("path") or "<unknown>").strip() or "<unknown>"
+        raw_file = str(item.get("file") or item.get("path") or "").strip()
+        file_name = normalize_review_file(raw_file) or raw_file or "<unknown>"
         category = str(item.get("category") or "<unknown>").strip() or "<unknown>"
         defect_counts[(file_name, category)] += 1
 
 
 def _collect_interventions(
     st: RunState,
+    run_ts: float,
     waiting_items: list[dict[str, Any]],
     esc_by_code: Counter[str],
     esc_items: list[dict[str, Any]],
@@ -90,7 +111,7 @@ def _collect_interventions(
 ) -> None:
     found_waiting = False
     found_escalate = False
-    for entry in st.history:
+    for idx, entry in enumerate(st.history):
         if not isinstance(entry, dict):
             continue
         event = entry.get("event")
@@ -104,12 +125,14 @@ def _collect_interventions(
                     "from_state": str(entry.get("from") or ""),
                     "reason": _truncate(str(entry.get("reason") or "")),
                     "active": False,
+                    "_ts": run_ts,
+                    "_idx": idx,
                 }
             )
         elif event == "escalate" or to_state == State.ESCALATED.value:
             found_escalate = True
-            code = str(entry.get("code") or (st.escalation.code if st.escalation else "") or "UNKNOWN").strip() or "UNKNOWN"
-            reason = str(entry.get("reason") or (st.escalation.reason if st.escalation else "") or "")
+            code = str(entry.get("code") or "UNKNOWN").strip() or "UNKNOWN"
+            reason = str(entry.get("reason") or "")
             esc_by_code[code] += 1
             esc_items.append(
                 {
@@ -118,6 +141,8 @@ def _collect_interventions(
                     "code": code,
                     "reason": _truncate(reason),
                     "active": False,
+                    "_ts": run_ts,
+                    "_idx": idx,
                 }
             )
         elif event == "resume" and entry.get("accept_review") is True:
@@ -128,12 +153,16 @@ def _collect_interventions(
                     "repo": st.repo_name,
                     "reason": _truncate(str(entry.get("accept_review_reason") or "")),
                     "waived_count": len(waived) if isinstance(waived, list) else 0,
+                    "_ts": run_ts,
+                    "_idx": idx,
                 }
             )
 
     if st.state == State.WAITING_HUMAN:
         if found_waiting:
             waiting_items[-1]["active"] = True
+            if not waiting_items[-1]["reason"] and st.escalation and st.escalation.reason:
+                waiting_items[-1]["reason"] = _truncate(st.escalation.reason)
         else:
             esc = st.escalation
             waiting_items.append(
@@ -143,11 +172,22 @@ def _collect_interventions(
                     "from_state": esc.paused_from_state.value if (esc and esc.paused_from_state) else "",
                     "reason": _truncate(esc.reason if esc else ""),
                     "active": True,
+                    "_ts": run_ts,
+                    "_idx": len(st.history),
                 }
             )
     if st.state == State.ESCALATED:
         if found_escalate:
             esc_items[-1]["active"] = True
+            if st.escalation:
+                if not esc_items[-1]["reason"] and st.escalation.reason:
+                    esc_items[-1]["reason"] = _truncate(st.escalation.reason)
+                if esc_items[-1]["code"] == "UNKNOWN" and st.escalation.code:
+                    esc_by_code["UNKNOWN"] -= 1
+                    if esc_by_code["UNKNOWN"] <= 0:
+                        del esc_by_code["UNKNOWN"]
+                    esc_items[-1]["code"] = st.escalation.code
+                    esc_by_code[st.escalation.code] += 1
         else:
             esc = st.escalation
             code = (esc.code if esc else "UNKNOWN") or "UNKNOWN"
@@ -159,6 +199,8 @@ def _collect_interventions(
                     "code": code,
                     "reason": _truncate(esc.reason if esc else ""),
                     "active": True,
+                    "_ts": run_ts,
+                    "_idx": len(st.history),
                 }
             )
 
@@ -208,20 +250,22 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
 
         total_runs += 1
         b = st.budgets
+        local_fix_rounds = _effective_local_fix_rounds(st)
         for key in _BUDGET_KEYS:
-            budget_totals[key] += int(getattr(b, key, 0))
+            val = local_fix_rounds if key == "local_fix_rounds" else int(getattr(b, key, 0))
+            budget_totals[key] += val
 
         if st.state == State.MERGED:
             merged_runs += 1
-            if b.review_rounds == 0 and b.ci_fix_rounds == 0 and b.local_fix_rounds == 0:
+            if b.review_rounds == 0 and b.ci_fix_rounds == 0 and local_fix_rounds == 0:
                 first_pass_runs += 1
         elif st.state == State.ABORTED:
             aborted_runs += 1
         elif st.state in PAUSED_STATES:
             paused_runs += 1
 
-        _collect_defects(st, defect_counts)
-        rework_total = b.review_rounds + b.ci_fix_rounds + b.local_fix_rounds + b.dev_fix_rounds
+        _collect_defects(st, defect_counts, warnings)
+        rework_total = b.review_rounds + b.ci_fix_rounds + local_fix_rounds + b.dev_fix_rounds
         if rework_total >= 1:
             rework_runs.append(
                 {
@@ -230,13 +274,13 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
                     "state": st.state.value,
                     "review_rounds": b.review_rounds,
                     "ci_fix_rounds": b.ci_fix_rounds,
-                    "local_fix_rounds": b.local_fix_rounds,
+                    "local_fix_rounds": local_fix_rounds,
                     "dev_fix_rounds": b.dev_fix_rounds,
                     "run_dir": path,
                     "_score": rework_total,
                 }
             )
-        _collect_interventions(st, waiting_items, esc_by_code, esc_items, accept_items)
+        _collect_interventions(st, ts.timestamp(), waiting_items, esc_by_code, esc_items, accept_items)
 
     top_defects = [
         {"file": f, "category": c, "count": cnt}
@@ -244,6 +288,13 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
     ]
     rework_runs.sort(key=lambda r: (-r["_score"], -r["review_rounds"], -r["ci_fix_rounds"], r["run_id"]))
     top_runs = [{k: v for k, v in r.items() if k != "_score"} for r in rework_runs[:_TOP_RUNS]]
+
+    waiting_items.sort(key=lambda it: (not it["active"], -it["_ts"], -it["_idx"], it["run_id"]))
+    esc_items.sort(key=lambda it: (not it["active"], -it["_ts"], -it["_idx"], it["run_id"]))
+    accept_items.sort(key=lambda it: (-it["_ts"], -it["_idx"], it["run_id"]))
+
+    def _strip_meta(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in it.items() if not k.startswith("_")} for it in items[:_TOP_INTERVENTIONS]]
 
     avg_rounds = {
         k: (round(budget_totals[k] / total_runs, 2) if total_runs > 0 else 0.0)
@@ -267,12 +318,22 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
             "top_runs": top_runs,
         },
         "interventions": {
-            "waiting_human": waiting_items[:_TOP_INTERVENTIONS],
+            "waiting_human": _strip_meta(waiting_items),
             "escalated": {
                 "by_code": dict(sorted(esc_by_code.items(), key=lambda kv: (-kv[1], kv[0]))),
-                "items": esc_items[:_TOP_INTERVENTIONS],
+                "items": _strip_meta(esc_items),
             },
-            "accept_review": accept_items[:_TOP_INTERVENTIONS],
+            "accept_review": _strip_meta(accept_items),
+            "totals": {
+                "waiting_human": len(waiting_items),
+                "escalated": len(esc_items),
+                "accept_review": len(accept_items),
+            },
+            "truncated": {
+                "waiting_human": len(waiting_items) > _TOP_INTERVENTIONS,
+                "escalated": len(esc_items) > _TOP_INTERVENTIONS,
+                "accept_review": len(accept_items) > _TOP_INTERVENTIONS,
+            },
         },
         "partial": bool(warnings),
         "warnings": dict(warnings),

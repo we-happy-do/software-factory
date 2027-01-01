@@ -270,7 +270,7 @@ def on_review_done(state: RunState, outcome: models.CSRReviewOutcome | None, rep
         rb.sync_review_snapshot(esc, head_sha=sha, fps=fps, details=details, merge_allowed=False)
         return esc
 
-    nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count)
+    nxt = _transition(state, State.RESOLVING, "review_failed", review_rounds=state.budgets.review_rounds + 1, blocking_count=outcome.blocking_count, blocking_details=rb.compact_blocking_details(details))
     nxt.budgets.review_rounds, nxt.budgets.local_fix_rounds = state.budgets.review_rounds + 1, 0
     rb.sync_review_snapshot(nxt, head_sha=sha, fps=fps, details=details, merge_allowed=False)
     nxt.csr_post_push_resolve = nxt.pending_human_decision = None

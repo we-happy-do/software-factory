@@ -10,12 +10,14 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from factory import cli
+from factory import cli, machine
 from factory.models import (
+    CSRReviewOutcome,
     DesignRef,
     EscalationInfo,
     IntakeSource,
     IntakeSpec,
+    RepoConfig,
     RunState,
     TargetRepoRef,
 )
@@ -127,9 +129,30 @@ class RetroCliTests(unittest.TestCase):
             ci_fix_rounds=1,
             local_fix_rounds=1,
             blocking_details=[
-                {"fp": "fp1", "file": "factory/cli.py", "category": "error_handling", "severity": "P1"},
-                {"fp": "fp2", "file": "factory/cli.py", "category": "error_handling", "severity": "P1"},
-                {"fp": "fp3", "file": "factory/retro.py", "category": "edge_case", "severity": "P1"},
+                {
+                    "id": "F-001",
+                    "fp": "fp1",
+                    "file": "factory/cli.py",
+                    "category": "error_handling",
+                    "severity": "P1",
+                    "title": "missing error handling in cli",
+                },
+                {
+                    "id": "F-002",
+                    "fp": "fp2",
+                    "file": "factory/cli.py",
+                    "category": "error_handling",
+                    "severity": "P1",
+                    "title": "uncaught exception in cli",
+                },
+                {
+                    "id": "F-003",
+                    "fp": "fp3",
+                    "file": "factory/retro.py",
+                    "category": "edge_case",
+                    "severity": "P1",
+                    "title": "edge case in retro",
+                },
             ],
             history=[
                 {"from": "RESOLVING", "to": "WAITING_HUMAN", "event": "waiting_human", "reason": "oscillation"},
@@ -140,7 +163,7 @@ class RetroCliTests(unittest.TestCase):
                     "accept_review": True,
                     "accept_review_reason": "false positive style nit",
                     "head_sha": "abc123",
-                    "waived_blocking_fps": ["fp1", "fp2"],
+                    "waived_blocking_fps": ["fp1", "fp2", "fp3"],
                 },
             ],
         )
@@ -153,7 +176,14 @@ class RetroCliTests(unittest.TestCase):
             days_ago=3,
             review_rounds=1,
             blocking_details=[
-                {"fp": "fp9", "file": "factory/cli.py", "category": "error_handling", "severity": "P0"},
+                {
+                    "id": "F-009",
+                    "fp": "fp9",
+                    "file": "factory/cli.py",
+                    "category": "error_handling",
+                    "severity": "P0",
+                    "title": "critical error handling bug",
+                },
             ],
             escalation=EscalationInfo(
                 code="BUDGET_EXHAUSTED",
@@ -211,7 +241,7 @@ class RetroCliTests(unittest.TestCase):
         self.assertEqual(len(interventions["waiting_human"]), 2)
         self.assertEqual(len(interventions["accept_review"]), 1)
         self.assertEqual(interventions["accept_review"][0]["reason"], "false positive style nit")
-        self.assertEqual(interventions["accept_review"][0]["waived_count"], 2)
+        self.assertEqual(interventions["accept_review"][0]["waived_count"], 3)
 
     def test_repo_filter_default_scope_and_days_validation(self) -> None:
         self._create_run("alpha", "r-a", State.MERGED, days_ago=1)
@@ -256,6 +286,200 @@ class RetroCliTests(unittest.TestCase):
         self.assertEqual(out["baseline"]["total_runs"], 1)
         self.assertGreaterEqual(out["warnings"].get("INVALID_RUN", 0), 1)
         self.assertGreaterEqual(out["warnings"].get("MISSING_TIMESTAMP", 0), 1)
+
+    def test_resolved_review_defects_survive_pass_and_warn_on_legacy_missing_details(self) -> None:
+        # Run 1: real state machine review_failed -> review_passed (clears last_review_blocking_details) -> MERGED
+        cfg = RepoConfig(name="alpha", root=str(self.base / "alpha"))
+        st = RunState(
+            "r-fixed",
+            "alpha",
+            State.REVIEWING,
+            created_at=_iso(self.now - timedelta(days=1)),
+            updated_at=_iso(self.now - timedelta(days=1)),
+            head_sha="sha-1",
+            pr_number=10,
+            pr_url="https://example.invalid/pr/10",
+        )
+        fail_outcome = CSRReviewOutcome(
+            head_sha="sha-1",
+            merge_allowed=False,
+            blocking_count=1,
+            open_blocking_fps=["fp-fixed-1"],
+            open_blocking_details=[
+                {
+                    "id": "F-101",
+                    "fp": "fp-fixed-1",
+                    "file": "./factory/engine.py",
+                    "category": "contract",
+                    "severity": "P1",
+                    "title": "contract mismatch",
+                }
+            ],
+        )
+        st = machine.on_review_done(st, fail_outcome, cfg)
+        st.state = State.REVIEWING
+        st.head_sha = "sha-2"
+        pass_outcome = CSRReviewOutcome(head_sha="sha-2", merge_allowed=True, blocking_count=0)
+        st = machine.on_review_done(st, pass_outcome, cfg)
+        st.state = State.MERGED
+        self.assertEqual(st.last_review_blocking_details, [])
+
+        store = RunStore(self.base / "alpha" / ".factory" / "runs" / "r-fixed")
+        store.ensure_layout()
+        store.save_intake(
+            IntakeSpec(
+                "r-fixed",
+                st.created_at,
+                IntakeSource(),
+                TargetRepoRef("alpha", str(self.base / "alpha")),
+                "title-r-fixed",
+                "",
+                DesignRef("design.md"),
+            )
+        )
+        store.save_state(st)
+
+        # Run 2: legacy rework run with review_failed history lacking blocking_details
+        self._create_run(
+            "alpha",
+            "r-legacy",
+            State.MERGED,
+            days_ago=1,
+            review_rounds=1,
+            blocking_details=[],
+            history=[{"from": "REVIEWING", "to": "RESOLVING", "event": "review_failed", "blocking_count": 1}],
+        )
+
+        out = self._run_retro("--repo", "alpha")
+        self.assertEqual(
+            out["rework"]["top_defects"],
+            [{"file": "factory/engine.py", "category": "contract", "count": 1}],
+        )
+        self.assertTrue(out["partial"])
+        self.assertEqual(out["warnings"].get("MISSING_DEFECT_DETAILS"), 1)
+
+    def test_historical_escalation_does_not_inherit_current_reason(self) -> None:
+        self._create_run(
+            "alpha",
+            "r-two-esc",
+            State.ESCALATED,
+            days_ago=1,
+            escalation=EscalationInfo(
+                code="MERGE_CONFLICT",
+                reason="rebase conflict in foo.py",
+                paused_from_state=State.MERGING,
+            ),
+            history=[
+                {"from": "REVIEWING", "to": "ESCALATED", "event": "escalate", "code": "BUDGET_EXHAUSTED"},
+                {"from": "ESCALATED", "to": "REVIEWING", "event": "resume"},
+                {"from": "MERGING", "to": "ESCALATED", "event": "escalate", "code": "MERGE_CONFLICT"},
+            ],
+        )
+        self._create_run(
+            "alpha",
+            "r-esc-then-wait",
+            State.WAITING_HUMAN,
+            days_ago=1,
+            escalation=EscalationInfo(
+                code="NEEDS_HUMAN",
+                reason="need human clarification",
+                paused_from_state=State.IMPLEMENTING,
+            ),
+            history=[
+                {"from": "VERIFYING", "to": "ESCALATED", "event": "escalate", "code": "VERIFY_FAILED"},
+                {"from": "ESCALATED", "to": "IMPLEMENTING", "event": "resume"},
+                {"from": "IMPLEMENTING", "to": "WAITING_HUMAN", "event": "waiting_human", "reason": "need human clarification"},
+            ],
+        )
+
+        out = self._run_retro("--repo", "alpha")
+        esc_items = out["interventions"]["escalated"]["items"]
+        by_key = {(item["run_id"], item["code"]): item for item in esc_items}
+        self.assertEqual(by_key[("r-two-esc", "BUDGET_EXHAUSTED")]["reason"], "")
+        self.assertFalse(by_key[("r-two-esc", "BUDGET_EXHAUSTED")]["active"])
+        self.assertEqual(by_key[("r-two-esc", "MERGE_CONFLICT")]["reason"], "rebase conflict in foo.py")
+        self.assertTrue(by_key[("r-two-esc", "MERGE_CONFLICT")]["active"])
+        self.assertEqual(by_key[("r-esc-then-wait", "VERIFY_FAILED")]["reason"], "")
+        self.assertFalse(by_key[("r-esc-then-wait", "VERIFY_FAILED")]["active"])
+
+    def test_cross_round_local_fix_rounds_accumulated_from_history(self) -> None:
+        # Reset local_fix_rounds=0 on later review round, but history has 3 local fix events
+        self._create_run(
+            "alpha",
+            "r-multi-local",
+            State.MERGED,
+            days_ago=1,
+            review_rounds=2,
+            local_fix_rounds=0,
+            history=[
+                {"from": "REVERIFYING", "to": "LOCAL_FIXING", "event": "reverify_failed_to_local_fix"},
+                {"from": "REVERIFYING", "to": "LOCAL_FIXING", "event": "reverify_failed_to_local_fix"},
+                {"from": "MERGING", "to": "LOCAL_FIXING", "event": "merge_conflict_to_local_fix"},
+            ],
+        )
+        # Missing history events, falls back to budget snapshot floor = 2
+        self._create_run(
+            "alpha",
+            "r-snapshot-only",
+            State.MERGED,
+            days_ago=1,
+            review_rounds=0,
+            local_fix_rounds=2,
+            history=[],
+        )
+
+        out = self._run_retro("--repo", "alpha")
+        self.assertEqual(out["baseline"]["first_pass_runs"], 0)
+        self.assertAlmostEqual(out["baseline"]["avg_rounds"]["local_fix_rounds"], 2.5)
+        top_runs = out["rework"]["top_runs"]
+        self.assertEqual(top_runs[0]["run_id"], "r-multi-local")
+        self.assertEqual(top_runs[0]["local_fix_rounds"], 3)
+        self.assertEqual(top_runs[1]["run_id"], "r-snapshot-only")
+        self.assertEqual(top_runs[1]["local_fix_rounds"], 2)
+
+    def test_interventions_report_totals_truncation_and_prioritize_active_and_recent(self) -> None:
+        for i in range(1, 13):
+            run_id = f"r-{i:02d}"
+            is_latest = i == 12
+            self._create_run(
+                "alpha",
+                run_id,
+                State.WAITING_HUMAN if is_latest else State.MERGED,
+                days_ago=max(0.1, 6.0 - i * 0.4),
+                escalation=(
+                    EscalationInfo(
+                        code="NEEDS_HUMAN",
+                        reason=f"active wait {run_id}",
+                        paused_from_state=State.REVIEWING,
+                    )
+                    if is_latest
+                    else None
+                ),
+                history=[
+                    {"from": "REVIEWING", "to": "WAITING_HUMAN", "event": "waiting_human", "reason": f"wait {run_id}"},
+                    {
+                        "from": "WAITING_HUMAN",
+                        "to": "CI_WAITING",
+                        "event": "resume",
+                        "accept_review": True,
+                        "accept_review_reason": f"accept {run_id}",
+                        "waived_blocking_fps": ["fp1"],
+                    },
+                ],
+            )
+
+        out = self._run_retro("--repo", "alpha")
+        interventions = out["interventions"]
+        self.assertEqual(len(interventions["waiting_human"]), 10)
+        self.assertEqual(interventions["waiting_human"][0]["run_id"], "r-12")
+        self.assertTrue(interventions["waiting_human"][0]["active"])
+        self.assertEqual(len(interventions["accept_review"]), 10)
+        self.assertEqual(interventions["accept_review"][0]["run_id"], "r-12")
+        self.assertEqual(interventions["totals"]["waiting_human"], 12)
+        self.assertEqual(interventions["totals"]["accept_review"], 12)
+        self.assertTrue(interventions["truncated"]["waiting_human"])
+        self.assertTrue(interventions["truncated"]["accept_review"])
+        self.assertFalse(interventions["truncated"]["escalated"])
 
 
 class FactoryRetroSkillTests(unittest.TestCase):
