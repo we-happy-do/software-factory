@@ -122,22 +122,24 @@ def _stage_specific_contract(
         )
         skill_line = (
             f"- 严格遵循所配 CSR 评论处理技能与 `receiving-code-review` / `test-driven-development` 纪律"
-            f"（CSR 路径：`{repo_cfg.csr_home}`）。"
+            f"（CSR 路径：`{repo_cfg.csr_home}`）；按上游技能用 `fetch-comments --pr <ref> --repo-root <root>` 拉取评论，"
+            "依据本轮审查结果筛选阻塞项并保持原 `item_id` 与后续分诊文件一致。"
         )
         if auto_resolve:
             return [
                 skill_line,
                 "- 已授权无头全自主分诊模式（`autonomous_triage=true`）：跳过所配 CSR 评论处理技能的 Step 2 人工确认停顿，"
-                "直接读码评估 → 落盘审计用分诊报告（`triage_report_path`）与 `triage.json` → 执行 `apply-reactions` → "
+                "直接读码评估 → 落盘审计用分诊报告（`triage_report_path`）与 `triage.json` → "
+                '仅在存在 `vote == "down"` 且需本 PR 消噪的阻塞 `P1`/`P2` 条目时调用 `dismiss-comments` 发送显式 `dismiss <ID>: <reason>`（零表情反应；全判 `up` 修复时无需调用）→ '
                 '仅对 `vote == "up"` 修改工作区代码并补回归单测（严禁 `git commit`、`git push`）→ '
                 "如需推送后自动执行 `resolve-comments`，在 `csr_post_push_resolve` 中填齐 `comments`/`decisions`/`resolutions` 路径，无需时填 `null`。",
                 "- 唯一保留的 `needs_human` 安全阀：仅当遇到无法自洽的真实需求歧义或作者无法自消的 `P0` 误报争议时，"
-                '才允许返回 `status: "needs_human"` 与 `triage_report_path`；`P0` 绝不可单方面点踩或忽略，`vote == "down"` 严禁改码也不得列入 `resolutions.json`。',
+                '才允许返回 `status: "needs_human"` 与 `triage_report_path`；`P0` 绝不可单方面驳回或忽略，`vote == "down"` 严禁改码也不得列入 `resolutions.json`。',
             ]
         return [
             skill_line,
             '- 若当前技能要求人工确认分诊表且尚未提供人类决策，写 `status: "needs_human"` 与 `triage_report_path` 退出。',
-            "- 若已获人工确认，仅在工作区修改代码并补回归单测（严禁 `git commit`、`git push`）；如需推送后自动执行 `resolve-comments`，在 `csr_post_push_resolve` 中填齐 `comments`/`decisions`/`resolutions` 路径，无需时填 `null`。",
+            '- 若已获人工确认，仅在存在 `vote == "down"` 且需本 PR 消噪的阻塞 `P1`/`P2` 条目时调用 `dismiss-comments` 发送显式 `dismiss <ID>: <reason>`（零表情反应；`P0` 不可单方面驳回），仅对 `vote == "up"` 在工作区修改代码并补回归单测（严禁 `git commit`、`git push`）；如需推送后自动执行 `resolve-comments`，在 `csr_post_push_resolve` 中填齐 `comments`/`decisions`/`resolutions` 路径，无需时填 `null`。',
         ]
     if stage in {State.LOCAL_FIXING, State.CI_FIXING}:
         return [
