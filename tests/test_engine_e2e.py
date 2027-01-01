@@ -475,7 +475,6 @@ def _seed_frozen_run(
             frozen_by="human",
             frozen_at="2026-12-28T10:05:00Z",
         ),
-        risk_tier="tier_b",
         ui_touched=ui_touched,
         acceptance_criteria=["Toolbar renders presets cleanly at 1280x800 and 1920x1080"],
     )

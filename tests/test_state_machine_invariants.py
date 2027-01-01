@@ -103,7 +103,6 @@ def _make_intake(
     *,
     frozen: bool = False,
     spec_path: str = ".factory/runs/r1/design.md",
-    risk_tier: str = "tier_a",
     ui_touched: bool = False,
     overrides: IntakeOverrides | None = None,
 ) -> IntakeSpec:
@@ -115,7 +114,6 @@ def _make_intake(
         title="Add filter preset toolbar",
         summary="Allow saving and switching filter presets in the workspace table.",
         design=DesignRef(spec_path=spec_path, frozen=frozen),
-        risk_tier=risk_tier,
         ui_touched=ui_touched,
         acceptance_criteria=[
             "No toolbar wrapping at 1280x800 and 1920x1080",
@@ -1016,7 +1014,7 @@ class TestStateMachineInvariants(unittest.TestCase):
 
     def test_context_pack_embeds_superpowers_headless_contract_and_caps_bytes(self) -> None:
         cfg = _make_repo_cfg(brief_max_bytes=4096)
-        intake = _make_intake(frozen=True, risk_tier="tier_b", ui_touched=True)
+        intake = _make_intake(frozen=True, ui_touched=True)
         state = RunState(
             run_id=intake.run_id,
             repo_name=cfg.name,
@@ -1051,13 +1049,14 @@ class TestStateMachineInvariants(unittest.TestCase):
         visual_brief = render_stage_brief(
             stage=State.VERIFYING,
             substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
-            intake=_make_intake(frozen=True, risk_tier="tier_b", ui_touched=True),
+            intake=_make_intake(frozen=True, ui_touched=True),
             state=state,
             repo_cfg=_make_repo_cfg(brief_max_bytes=12000),
             result_path="/tmp/run/results/visual.json",
         )
         self.assertIn("verification-before-completion", visual_brief)
-        self.assertIn("tier_b", visual_brief)
+        self.assertIn("**UI Touched**: `True`", visual_brief)
+        self.assertNotIn("Risk Tier", visual_brief)
 
         # Verify default CSR skill names are csr-swarm-review / csr-pr-comment-resolver
         review_intake = _make_intake(frozen=True)
@@ -1251,7 +1250,7 @@ class TestStateMachineInvariants(unittest.TestCase):
             on_pr_opened(reverify_state, pr_number=1, pr_url="https://example.com/pr/1", head_sha="sha1")
 
     def test_context_pack_tight_budget_never_truncates_required_json_output(self) -> None:
-        intake = _make_intake(frozen=True, risk_tier="tier_b", ui_touched=True)
+        intake = _make_intake(frozen=True, ui_touched=True)
         state = RunState(
             run_id=intake.run_id,
             repo_name="traceboard",
@@ -1505,7 +1504,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         with self.assertRaises(ValueError):
             freeze_design(
                 designing,
-                _make_intake(frozen=False, risk_tier="tier_b"),
+                _make_intake(frozen=False),
                 frozen_at="2026-12-28T10:05:00+08:00",
                 design_text=comment_only,
             )

@@ -233,7 +233,7 @@ def render_stage_brief(
         f"- **Run ID**: `{intake.run_id}`",
         f"- **Repo**: `{repo_cfg.name}` (base: `{state.base_branch}`)",
         f"- **Branch**: `{state.branch or 'pending'}`",
-        f"- **Risk Tier**: `{intake.risk_tier}` | **UI Touched**: `{intake.ui_touched}`",
+        f"- **UI Touched**: `{intake.ui_touched}`",
         f"- **Design Spec**: `{intake.design.spec_path}`",
     ]
     cp = state.ui_checkpoint or {}

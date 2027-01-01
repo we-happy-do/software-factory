@@ -73,7 +73,6 @@ def _sample_intake(repo_root: Path) -> IntakeSpec:
             frozen_by="human",
             frozen_at="2026-12-28T10:05:00+08:00",
         ),
-        risk_tier="tier_b",
         ui_touched=False,
         acceptance_criteria=["Atomic writes leave no temp artifacts"],
     )
