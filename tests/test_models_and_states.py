@@ -362,7 +362,6 @@ class TestModelsAndProtocols(unittest.TestCase):
                 review_rounds=2,
                 local_fix_rounds=1,
                 ci_fix_rounds=0,
-                rebase_rounds=1,
             ),
             extra_budgets=BudgetLedger(review_rounds=1),
             active_agent=ActiveAgentRef(

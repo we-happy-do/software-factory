@@ -270,7 +270,7 @@ class TestReporting(unittest.TestCase):
                 for header in ("环节 | 当前进展", "轮次额度 | 已用 / 有效上限"):
                     self.assertEqual(msg.count(f"| {header} |\n| --- | --- |"), 1)
                 for line in ("开发返工 | 0 / 2", "审查返工 | 1 / 2", "本地修复 | 0 / 2",
-                             "CI 修复 | 0 / 2", "变基 | 0 / 2"):
+                             "CI 修复 | 0 / 2"):
                     self.assertIn(f"| {line} |", msg.splitlines())
                 if report:
                     self.assertIn(f"Report: {report}", msg)
@@ -325,7 +325,7 @@ class TestReporting(unittest.TestCase):
             self.assertNotIn("| 假行", msg)
             for item in ("#42", "第200轮审查", "第201轮审查", "最终合入", "待完成", "Code: BLOCK",
                          "Report:", "escalation-report.md", "Reason:", "Evidence:", "轮次额度",
-                         "开发返工", "审查返工", "本地修复", "CI 修复", "变基", "熔断"):
+                         "开发返工", "审查返工", "本地修复", "CI 修复", "熔断"):
                 self.assertIn(item, msg)
             if len(str(root)) < 50:
                 self.assertIn(str(root / "log-0"), msg)

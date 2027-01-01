@@ -97,7 +97,7 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual({r["run_id"] for r in rows}, {"a", "b"})
         self.assertEqual(len({r["run_dir"] for r in rows}), 3)
         self.assertEqual(len({r["title"] for r in rows}), 3)
-        self.assertEqual(len(rows[0]["budgets"]), 5)
+        self.assertEqual(len(rows[0]["budgets"]), 4)
         self.assertEqual(rows[0]["budgets"][0]["remaining"], 0)
         self.assertTrue(all("location" in r["navigation"] for r in rows))
 

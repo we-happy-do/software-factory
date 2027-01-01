@@ -414,7 +414,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 "version": 1,
                 "defaults": {
                     "csr": {"max_review_rounds": 4},
-                    "budgets": {"max_local_fix_rounds": 5},
+                    "budgets": {"max_local_fix_rounds": 5, "max_rebase_rounds": 0},
                     "runner": {"default_provider": "codex"},
                 },
                 "repos": {
@@ -468,6 +468,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertEqual(cfg_by_name.runner.default_provider, "codex")
             self.assertEqual(cfg_by_name.budgets.max_review_rounds, 4)
             self.assertEqual(cfg_by_name.budgets.max_local_fix_rounds, 5)
+            self.assertNotIn("max_rebase_rounds", cfg_by_name.budgets.to_dict())
             self.assertEqual(cfg_by_name.commands["check"], ["npm", "run", "check:fast"])
 
             # Layer 3 overrides Layer 2 & Layer 1

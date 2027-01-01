@@ -96,6 +96,8 @@ def _render_accept_review_lines(state: RunState) -> list[str]:
 
 def _format_history_line(idx: int, entry: dict[str, Any]) -> str:
     base = f"{idx}. `{entry.get('from')}` -> `{entry.get('to')}` ({entry.get('event')})"
+    if entry.get("review_carried_over") is True:
+        return f"{base} review_carried_over=true, {entry.get('review_source_head_sha')} -> {entry.get('head_sha')}"
     if entry.get("accept_review") is True:
         fps = ",".join(str(fp) for fp in (entry.get("waived_blocking_fps") or []))
         sha = entry.get("head_sha") or ""
@@ -135,7 +137,6 @@ def render_delivery_report(
         f"- `review_rounds`: {state.budgets.review_rounds}",
         f"- `local_fix_rounds`: {state.budgets.local_fix_rounds}",
         f"- `ci_fix_rounds`: {state.budgets.ci_fix_rounds}",
-        f"- `rebase_rounds`: {state.budgets.rebase_rounds}",
         "",
         *_render_review_budget_lines(state, repo_cfg),
         *_render_accept_review_lines(state),

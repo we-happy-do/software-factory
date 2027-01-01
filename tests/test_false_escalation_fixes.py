@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import git_ops, machine
+from factory import git_ops, machine, repo_identity
 from factory.engine import FactoryEngine
 from factory.engine_helpers import StageContext, commit_and_verify
 from factory.engine_merge import _execute_merging_under_lock
@@ -80,7 +80,6 @@ def _make_cfg(
     max_dev_fix_rounds: int = 2,
     max_local_fix_rounds: int = 2,
     max_ci_fix_rounds: int = 2,
-    max_rebase_rounds: int = 2,
     default_thinking: str = "medium",
     verify_cmd: list[str] | None = None,
 ) -> RepoConfig:
@@ -94,7 +93,6 @@ def _make_cfg(
             max_dev_fix_rounds=max_dev_fix_rounds,
             max_local_fix_rounds=max_local_fix_rounds,
             max_ci_fix_rounds=max_ci_fix_rounds,
-            max_rebase_rounds=max_rebase_rounds,
         ),
     )
 
@@ -337,6 +335,56 @@ class TestConflictAndAutoHeal(unittest.TestCase):
             self.assertEqual((out.state, out.escalation.code, out.conflict_review_compensations, out.pending_conflict_review_compensation),
                              (State.ESCALATED, "MERGE_REBASE_FAILED", 0, comp))
 
+    def test_review_diff_checks_binary_and_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            origin, wt = _init_repo(Path(td))
+            _git(wt, "checkout", "-b", "topic")
+            binary = wt / "bin\nfile"
+            binary.write_bytes(b"\0payload")
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-m", "feat: binary")
+            head = git_ops.current_head_sha(wt)
+            base = _push_upstream(Path(td), origin, "upstream\n")
+            _git(wt, "fetch", "origin")
+            pre = repo_identity.rebase_review_diff(wt, base, head, before=True)
+            self.assertTrue(pre)
+            self.assertTrue(git_ops.rebase_onto_base(wt, "main")[0])
+            self.assertEqual(repo_identity.rebase_review_diff(wt, base, "HEAD", before=False), pre)
+            for mode in (True, False):
+                if mode:
+                    binary.chmod(0o755)
+                else:
+                    binary.chmod(0o644)
+                    binary.write_bytes(b"\0changed")
+                _git(wt, "commit", "-am", "test: change net diff")
+                self.assertNotEqual(repo_identity.rebase_review_diff(wt, base, "HEAD", before=False), pre)
+            self.assertIsNone(repo_identity.rebase_review_diff(wt, "missing-ref", head, before=True))
+            self.assertIsNone(repo_identity.rebase_review_diff(wt, base, base, before=True))
+
+    def test_overlapping_clean_rebase_requires_review(self):
+        for rename in (False, True):
+            with self.subTest(rename=rename), tempfile.TemporaryDirectory() as td:
+                _, wt = _init_repo(Path(td))
+                _git(wt, "branch", "topic")
+                if rename:
+                    _git(wt, "mv", "README.md", "renamed.md")
+                else:
+                    (wt / "README.md").write_text("upstream\n# Demo\nbase-line\n", encoding="utf-8")
+                _git(wt, "commit", "-am", "docs: move base")
+                _git(wt, "push", "origin", "main")
+                _git(wt, "checkout", "topic")
+                (wt / "README.md").write_text("# Demo\nbase-line\ntopic\n", encoding="utf-8")
+                _git(wt, "commit", "-am", "docs: topic")
+                head = git_ops.current_head_sha(wt)
+                state = _merging_state(wt, "r", 1, head, git_ops.current_head_tree(wt))
+                ctx = _make_ctx(RunStore(Path(td) / "run"), _make_cfg(wt), state, scm=_StubSCM(_pr_snap(1, head, "topic")))
+                with patch("factory.engine_merge._run_gates_and_redlines", return_value=(True, "", [], None)):
+                    pending = _execute_merging_under_lock(ctx, wt, "main", state)
+                self.assertEqual(pending.state, State.REVERIFYING)
+                self.assertIsNone(pending.review_carryover_head_sha)
+                done = machine.on_reverify_done(pending, passed=True, repo_cfg=ctx.repo_cfg, head_sha=pending.head_sha)
+                self.assertEqual(done.state, State.REVIEWING)
+
     def test_clean_squash_routing_with_net_changes_and_empty_diff(self) -> None:
         for empty_net in (False, True):
             with self.subTest(empty_net=empty_net), tempfile.TemporaryDirectory() as td:
@@ -366,8 +414,8 @@ class TestConflictAndAutoHeal(unittest.TestCase):
                 if empty_net:
                     self.assertEqual((nxt.state, nxt.escalation.code), (State.ESCALATED, "PRE_VERIFY_REBASE_NO_CHANGES"))
                 else:
-                    self.assertEqual((nxt.state, nxt.reverify_origin, nxt.budgets.rebase_rounds, nxt.budgets.local_fix_rounds),
-                                     (State.REVERIFYING, ReverifyOrigin.MERGING_REBASE, 1, 0))
+                    self.assertEqual((nxt.state, nxt.reverify_origin, nxt.budgets.local_fix_rounds),
+                                     (State.REVERIFYING, ReverifyOrigin.MERGING_REBASE, 0))
                     with patch("factory.engine_stages._run_gates_and_redlines", return_value=(True, "", [], None)):
                         done = handle_reverifying(ctx, nxt)
                     self.assertEqual(done.state, State.REVIEWING)

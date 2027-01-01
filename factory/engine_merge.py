@@ -19,7 +19,11 @@ from factory.engine_helpers import (
 )
 from factory.engine_helpers import run_gates_and_redlines as _run_gates_and_redlines
 from factory.models import RepoConfig, RunState
-from factory.repo_identity import fetch_and_check_base_included, resolve_repo_identity
+from factory.repo_identity import (
+    fetch_and_check_base_included,
+    rebase_review_diff,
+    resolve_repo_identity,
+)
 from factory.scm.base import SCMError
 from factory.states import State
 from factory.store import RunStore
@@ -51,10 +55,10 @@ def _validate_pr_merge_snapshot(
     return None
 
 
-def rebase_pr(store: RunStore, repo_cfg: RepoConfig, state: RunState, wt: Path, base: str, tag: str) -> RunState:
-    max_rebases = repo_cfg.budgets.max_rebase_rounds + state.extra_budgets.rebase_rounds
-    if state.budgets.rebase_rounds >= max_rebases:
-        return machine.on_merge_behind_rebased(state, repo_cfg=repo_cfg, conflict=False)
+def rebase_pr(store: RunStore, repo_cfg: RepoConfig, state: RunState, wt: Path, base: str, tag: str, *, base_sha: str | None = None) -> RunState:
+    pre = None
+    if base_sha and state.head_sha and rb.can_preserve_review(state):
+        pre = rebase_review_diff(wt, base_sha, state.head_sha, before=True)
     try:
         rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
     except git_ops.GitError as exc:
@@ -84,8 +88,9 @@ def rebase_pr(store: RunStore, repo_cfg: RepoConfig, state: RunState, wt: Path, 
             conflict=True, failure_summary=detail, evidence_paths=[str(log_p)],
         )
     head_after = git_ops.current_head_sha(wt)
+    preserve = bool(pre and base_sha and rebase_review_diff(wt, base_sha, head_after, before=False) == pre)
     return machine.on_merge_behind_rebased(
-        state, repo_cfg=repo_cfg, head_sha=head_after,
+        state, repo_cfg=repo_cfg, head_sha=head_after, preserve_review=preserve,
         tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
     )
 
@@ -161,7 +166,7 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
             )
 
     if not base_included:
-        return rebase_pr(ctx.store, ctx.repo_cfg, state, wt, base, tag)
+        return rebase_pr(ctx.store, ctx.repo_cfg, state, wt, base, tag, base_sha=base_sha)
 
     if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=True)) is not None:
         return err_st
