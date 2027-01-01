@@ -202,10 +202,11 @@ class PaseoRunner:
         env = build_paseo_launch_env(os.environ, None)
         try:
             if context == "send" and (command := progress_command.get()) is not None:
-                return command.run(cmd, timeout, env=env)
+                return command.run(cmd, timeout, env=env, cwd=Path.home())
             return subprocess.run(
                 cmd,
                 env=env,
+                cwd=Path.home(),
                 capture_output=True,
                 text=True,
                 check=False,

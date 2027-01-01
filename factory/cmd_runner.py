@@ -114,7 +114,7 @@ class CancellableCommand:
             _kill_process_group(pgid)
 
     def run(
-        self, cmd: list[str], timeout: float | None, *, env: Mapping[str, str] | None = None
+        self, cmd: list[str], timeout: float | None, *, env: Mapping[str, str] | None = None, cwd: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         with self._lock:
             if self._cancelled:
@@ -122,6 +122,7 @@ class CancellableCommand:
         with subprocess.Popen(
             cmd,
             env=env,
+            cwd=cwd,
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

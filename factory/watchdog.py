@@ -168,14 +168,18 @@ def _is_eligible_for_escalation(
 
 def spawn_detached_supervisor(run_dir: Path, config_path: Path | None = None) -> tuple[int, Path]:
     """Spawn a detached supervisor process; return `(supervisor_pid, worker_log_path)`."""
-    store = RunStore(run_dir)
+    store = RunStore(run_dir.resolve())
     store.ensure_layout()
     supervisor_log, worker_log = store.logs_dir / "supervisor.log", store.logs_dir / "worker.log"
     sup_cmd = [sys.executable, "-m", "factory.cli", "run", "--run", str(store.run_dir), "--supervised"]
     if config_path is not None:
-        sup_cmd.extend(["--config", str(config_path)])
+        sup_cmd.extend(["--config", str(config_path.resolve())])
+    # Keep source checkouts importable by both supervisor and worker outside the caller's cwd.
+    root = Path(__file__).resolve().parents[1]
+    pythonpath = os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH"))))
     boot = subprocess.run(
         [sys.executable, "-c", _DETACH_BOOT, str(supervisor_log), *sup_cmd],
+        cwd=store.run_dir, env={**os.environ, "PYTHONPATH": pythonpath},
         capture_output=True, text=True, check=False, timeout=15,
     )
     pid_str = boot.stdout.strip()
