@@ -19,7 +19,7 @@ from factory.models import IntakeSpec, RunState
 
 EXCLUDE_BEGIN_MARKER = "# BEGIN home_repo factory exclude"
 EXCLUDE_END_MARKER = "# END home_repo factory exclude"
-_MANAGED_EXCLUDE_ENTRIES: tuple[str, ...] = (".factory/",)
+_MANAGED_EXCLUDE_ENTRIES: tuple[str, ...] = (".factory/", ".csr/", ".worktrees/")
 
 
 class StoreCorruptionError(RuntimeError):
@@ -190,7 +190,7 @@ def link_local_skills(repo_root: Path, worktree: Path) -> None:
 
 
 def ensure_factory_excluded(repo_root: Path, *, skill_path: str | None = None) -> bool:
-    """Exclude `.factory/` or one local skill link via `<git-common-dir>/info/exclude`.
+    """Exclude runtime directories or one local skill link via `<git-common-dir>/info/exclude`.
 
     Returns True if `<git-common-dir>/info/exclude` was written/updated, False if skipped or
     already up to date. Safe under repeated and concurrent calls across worktrees.
@@ -216,10 +216,6 @@ def ensure_factory_excluded(repo_root: Path, *, skill_path: str | None = None) -
 
         ignore_source = _check_ignore_source(resolved_root, ".factory/probe")
         if ignore_source is not None and ignore_source != exclude_path.resolve():
-            return False
-
-        has_markers = EXCLUDE_BEGIN_MARKER in existing or EXCLUDE_END_MARKER in existing
-        if ignore_source == exclude_path.resolve() and not has_markers:
             return False
 
         updated = _upsert_managed_exclude_block(existing)

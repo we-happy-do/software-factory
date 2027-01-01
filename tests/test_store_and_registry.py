@@ -298,6 +298,16 @@ class TestStoreAndLocking(unittest.TestCase):
 
             self.assertEqual(probe_lock(store.lock_path), (False, None))
 
+    def test_manual_factory_exclude_does_not_leave_review_artifacts_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            exclude = repo / ".git/info/exclude"
+            exclude.write_text("local-only\n.factory/\n")
+            ensure_factory_excluded(repo)
+            for path in ("local-only", ".csr/report", ".worktrees/file"):
+                subprocess.run(["git", "check-ignore", "-q", path], cwd=repo, check=True)
+
     def test_ensure_factory_excluded_idempotent_across_worktrees(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -337,11 +347,13 @@ class TestStoreAndLocking(unittest.TestCase):
             self.assertEqual(content_after.count(EXCLUDE_BEGIN_MARKER), 1)
             self.assertEqual(content_after.count(EXCLUDE_END_MARKER), 1)
 
-            # Verify .factory/ files do not dirty git status in either main repo or worktree
+            # Runtime artifacts must stay out of both status and staging.
             for repo_path in (main_repo, worktree_dir):
-                probe = repo_path / ".factory" / "runs" / "r1" / "state.json"
-                probe.parent.mkdir(parents=True, exist_ok=True)
-                probe.write_text("{}", encoding="utf-8")
+                for directory in (".factory", ".csr", ".worktrees"):
+                    probe = repo_path / directory / "runs" / "r1" / "state.json"
+                    probe.parent.mkdir(parents=True, exist_ok=True)
+                    probe.write_text("{}", encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=repo_path, check=True)
                 status = subprocess.run(
                     ["git", "status", "--porcelain"],
                     cwd=repo_path,
