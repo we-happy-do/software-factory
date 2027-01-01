@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from factory.models import IntakeSpec, RunState
 from factory.overview_store import iter_managed_runs
 from factory.review_budget import normalize_review_file
-from factory.states import PAUSED_STATES, State
+from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 
 _TOP_DEFECTS = 5
 _TOP_RUNS = 5
@@ -45,11 +46,11 @@ def _parse_ts(raw: str | None) -> datetime | None:
         cleaned = cleaned[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(cleaned)
-    except ValueError:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _run_timestamp(st: RunState, intake: IntakeSpec) -> datetime | None:
@@ -252,6 +253,13 @@ def _collect_interventions(
             )
 
 
+def _elapsed(start: str | None, end: str | None) -> float | None:
+    first, last = _parse_ts(start), _parse_ts(end)
+    if first is None or last is None or last < first:
+        return None
+    return (last - first).total_seconds()
+
+
 def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple[int, dict[str, Any]]:
     """Aggregate read-only retrospective metrics across managed factory runs."""
     days = int(getattr(args, "days", 7))
@@ -271,6 +279,10 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
         return 2, {"ok": False, "error_code": "INVALID_ARGUMENTS", "message": "--days is out of range"}
 
     warnings: Counter[str] = Counter()
+    durations: list[dict[str, Any]] = []
+    stage_runs = 0
+    stage_totals: Counter[str] = Counter()
+    stage_counts: Counter[str] = Counter()
     total_runs = 0
     merged_runs = 0
     aborted_runs = 0
@@ -299,6 +311,28 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
             continue
 
         total_runs += 1
+        if st.state in TERMINAL_STATES:
+            duration = _elapsed(st.created_at, st.updated_at)
+            if duration is not None:
+                durations.append({
+                    "run_id": st.run_id, "repo": st.repo_name,
+                    "state": st.state.value, "duration_sec": duration,
+                })
+
+        sampled = False
+        for previous, current_entry in pairwise(st.history):
+            if not isinstance(previous, dict) or not isinstance(current_entry, dict):
+                continue
+            stage = previous.get("to")
+            seconds = _elapsed(previous.get("at"), current_entry.get("at"))
+            if not isinstance(stage, str) or not stage.strip() or seconds is None:
+                continue
+            stage_totals[stage] += seconds
+            stage_counts[stage] += 1
+            sampled = True
+        if sampled:
+            stage_runs += 1
+
         b = st.budgets
         local_fix_rounds = _effective_local_fix_rounds(st)
         for key in _BUDGET_KEYS:
@@ -332,6 +366,17 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
             )
         _collect_interventions(st, ts.timestamp(), waiting_items, esc_by_code, esc_items, accept_items)
 
+    durations.sort(key=lambda r: (-r["duration_sec"], r["run_id"]))
+    duration_sum = sum(r["duration_sec"] for r in durations)
+    stages = [
+        {
+            "stage": stage,
+            "total_sec": round(total, 6),
+            "avg_sec": round(total / stage_counts[stage], 2),
+            "count": stage_counts[stage],
+        }
+        for stage, total in sorted(stage_totals.items(), key=lambda item: (-item[1], item[0]))
+    ]
     top_defects = [
         {"file": f, "category": c, "count": cnt}
         for (f, c), cnt in sorted(defect_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))[:_TOP_DEFECTS]
@@ -362,6 +407,14 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
             "first_pass_runs": first_pass_runs,
             "first_pass_rate": round(first_pass_runs / merged_runs, 4) if merged_runs > 0 else 0.0,
             "avg_rounds": avg_rounds,
+        },
+        "timing": {
+            "duration_sec": {
+                "sampled_runs": len(durations),
+                "avg_sec": round(duration_sum / len(durations), 2) if durations else 0.0,
+                "top_slow_runs": durations[:_TOP_RUNS],
+            },
+            "stages": {"sampled_runs": stage_runs, "items": stages},
         },
         "rework": {
             "top_defects": top_defects,

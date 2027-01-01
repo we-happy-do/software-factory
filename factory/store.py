@@ -11,6 +11,7 @@ import secrets
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -263,6 +264,16 @@ class RunStore:
 
     def save_state(self, state: RunState) -> None:
         self.ensure_layout()
+        if state.history:
+            try:
+                previous = self.read_json_strict(self.state_path).get("history")
+            except (FileNotFoundError, StoreCorruptionError):
+                previous = None
+            prev_len = len(previous) if isinstance(previous, list) else 0
+            at = state.updated_at or datetime.now(timezone.utc).isoformat()
+            for entry in state.history[prev_len:]:
+                if isinstance(entry, dict):
+                    entry.setdefault("at", at)
         self.write_json_atomic(self.state_path, state.to_dict())
 
     def load_state(self) -> RunState:
