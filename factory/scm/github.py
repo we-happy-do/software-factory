@@ -97,7 +97,8 @@ def _latest_checks(rollup: Any) -> list[Mapping[str, Any]]:
         if not isinstance(entry, Mapping):
             continue
         key = (None, entry["context"]) if "context" in entry else (entry.get("workflowName") or "", entry.get("name"))
-        timestamp = entry.get("completedAt") or entry.get("startedAt") or entry.get("createdAt") or ""
+        times = (entry.get(field) for field in ("completedAt", "startedAt", "createdAt"))
+        timestamp = next((t for t in times if t and t != "0001-01-01T00:00:00Z"), "")
         if key not in latest or timestamp >= latest[key][0]:
             latest[key] = timestamp, entry
     return [entry for _, entry in latest.values()]

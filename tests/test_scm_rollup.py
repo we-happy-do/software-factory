@@ -34,6 +34,14 @@ class TestLatestChecks(unittest.TestCase):
                 ci = self.aggregate(current, self.cancelled)
                 self.assertEqual((ci.state, ci.pending_checks, ci.total_checks), ("PENDING", ["lint"], 1))
 
+    def test_zero_completion_time_does_not_hide_new_running_check(self):
+        current = {"name": "lint", "status": "IN_PROGRESS", "conclusion": "",
+                   "completedAt": "0001-01-01T00:00:00Z", "startedAt": self.new}
+        for previous in (self.cancelled, dict(self.success, completedAt=self.old)):
+            with self.subTest(previous=previous["conclusion"]):
+                ci = self.aggregate(current, previous)
+                self.assertEqual((ci.state, ci.pending_checks, ci.total_checks), ("PENDING", ["lint"], 1))
+
     def test_only_or_latest_failure_remains_visible(self):
         for conclusion in ("CANCELLED", "FAILURE", "TIMED_OUT"):
             latest = dict(self.success, conclusion=conclusion)
