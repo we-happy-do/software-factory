@@ -38,6 +38,7 @@ from factory.engine_cleanup import abort_run, retry_cleanup
 from factory.engine_cleanup import load_run_repo_config as _load_run_repo_config
 from factory.engine_workspace import check_resume_checkout
 from factory.queue_models import QueueValidationError
+from factory.queue_store import QueueStore, resolve_queue_dir
 from factory.runner import AgentRunner, RunnerError, create_runner
 from factory.scm import SCMAdapter, SCMError, create_scm_adapter
 from factory.states import ACTIVE_STATES, InvalidTransitionError, State
@@ -240,12 +241,13 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     if wt_to_exclude is not None:
         _ensure_excluded_or_error(wt_to_exclude)
     _ensure_excluded_or_error(repo_root)
-    init_lock = (
-        queue_relay_helpers.load_queue_context(cfg_path)[2].acquire_scheduler_lock()
-        if wt_to_exclude is not None
-        else contextlib.nullcontext()
-    )
-    with init_lock:
+    queue = None if merged_deps else repo_registry.standalone_queue(repo_root, cfg_path)
+    qstore = QueueStore(resolve_queue_dir(queue, cfg_path)) if queue else None
+    if wt_to_exclude is not None or (queue and cfg_path is None and watchdog.is_stub_mode()):
+        qstore = queue_relay_helpers.load_queue_context(cfg_path)[2]
+    with qstore.acquire_scheduler_lock() if qstore else contextlib.nullcontext():
+        if queue and (existing := qstore.load_registry().get(run_id)) and existing.run_dir != str(run_dir):
+            raise _CliError("AMBIGUOUS_RUN_ID", f"Duplicate cross-repo run_id: {run_id}")
         if wt_to_exclude is not None:
             queue_relay_helpers.assert_external_worktree_available(
                 wt_to_exclude, repo_root, config_path=cfg_path, self_run_dir=run_dir, acquire_lock=False
@@ -257,6 +259,8 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
             _copy_if_distinct(src_design, design_dest)
         store.save_intake(intake)
         store.save_state(state)
+        if queue:
+            queue_relay_helpers.upsert_registry_preserving_dispatch(qstore, run_id=run_id, repo_name=repo_name, run_dir=run_dir)
     if merged_deps:
         queue_relay.register_and_validate_dependencies(run_id, repo_name, run_dir, raw_deps, after_refs, config_path=cfg_path, register_entry=True)
     out: dict[str, Any] = {"ok": True, "run_id": run_id, "run_dir": str(run_dir), "repo": repo_name, "state": state.state.value, "design_path": str(design_dest), "source_type": intake.source.type, "origin_agent_id": state.origin_agent_id, "caller_agent_id": state.caller_agent_id}

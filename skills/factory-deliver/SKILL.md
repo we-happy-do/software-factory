@@ -25,6 +25,8 @@ software-factory --help
 
 ## 步骤一：需求对齐与设计落盘（`DESIGNING`）
 
+新需求的方案尚未定型时，若已安装 `using-superpowers`，优先调用它按任务类型自动选择流程技能，例如新功能用 `brainstorming`，排障用 `systematic-debugging`。未安装、仅巡检状态、恢复或中止任务、当前对话已定型方案时，直接跳过。前置技能仅用于对齐需求与方案，禁止抢跑改码或向目标仓 `docs/superpowers/` 写入设计稿。对齐后回到 `factory-deliver`，按下述流程将最终设计统一写入 `<run_dir>/design.md` 并确认冻结。
+
 软件工厂是工作流润滑剂，所有任务走统一极简单主线（简明 `design.md` → 后台 `IMPLEMENTING` 按需规划与更新 Wiki → `VERIFYING` → PR → CSR 审查 → CI → 自动合入）。
 
 1. **对齐要素**：与用户确认 `--repo`、`--title`、`--summary`、是否涉及 UI（`--ui-touched`）及可验证的 `--acceptance`。

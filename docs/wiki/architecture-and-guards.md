@@ -34,9 +34,13 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 
 ### 独立运行
 
-用户配置存在时，只有显式登记的仓库参与查找和自检。同名登记项保留模板的基础配置。清单为空时，`software-factory doctor` 使用合并后的 `defaults` 校验 Paseo 和 CSR。缺少用户配置文件时仍兼容模板仓库。
+用户配置存在时，只有显式登记的仓库参与按名称查找和自检。同名登记项保留模板的基础配置。清单为空时，`software-factory doctor` 使用合并后的 `defaults` 校验 Paseo 和 CSR。缺少用户配置文件时仍兼容模板仓库。
 
 未登记的 Git 仓库可直接用 `--repo <目录>`。工厂在 `init` 和 `run` 时检查合并配置，至少要有一项非空的 `commands.check` 或 `commands.verify`。可在目标仓 `.factory/repo.json` 中按参数数组配置命令。
+
+按路径执行 `init` 时，工厂将任务写入队列注册表，前台和后台 `run` 也会登记。`overview --all`、`retro --all` 和 `watchdog --all` 合并清单与同一队列注册表中的仓库，按根目录去重。即使没有队列记录，`overview` 和 `retro` 也可以通过 `--repo <目录>` 直接读取该目录下的 `.factory/runs`。
+
+新需求尚未定型时，`factory-deliver` 优先用已安装的 `using-superpowers` 选择需求对齐流程。最终设计只写入 `<run_dir>/design.md`。
 
 CSR 优先使用配置的源码目录，目录不存在时调用 PATH 中的 `code-swarm-review`。没有同步脚本时，工厂为自建 worktree 链接主仓中缺少的本地技能，并通过 Git 共享排除文件忽略链接。已有技能保留原样。
 

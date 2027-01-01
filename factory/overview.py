@@ -117,8 +117,12 @@ def run_overview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         config = Path(args.config).expanduser().absolute() if args.config is not None else None
     except (ValueError, RuntimeError):
         return 1, dict(ok=False, error_code="CONFIG_UNAVAILABLE")
-    entries = None
-    for st, intake, cfg, path in iter_managed_runs(config, args.repo):
+    try:
+        entries = queue_entries(config)
+    except Exception:
+        warnings["QUEUE_UNAVAILABLE"] += 1
+        entries = {}
+    for st, intake, cfg, path in iter_managed_runs(config, args.repo, queue=entries):
         if st is None:
             if path in {"CONFIG_UNAVAILABLE", "REPO_NOT_REGISTERED"}:
                 return 1, dict(ok=False, error_code=path)
@@ -126,12 +130,6 @@ def run_overview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             continue
         if scope == "origin" and (st.origin_agent_id or "").strip() != origin:
             continue
-        if entries is None:
-            try:
-                entries = queue_entries(config)
-            except Exception:
-                warnings["QUEUE_UNAVAILABLE"] += 1
-                entries = {}
         try:
             if row := _row(st, intake, cfg, path, args, entries):
                 rows.append(row)

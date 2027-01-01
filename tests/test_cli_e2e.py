@@ -165,6 +165,13 @@ class _HealthRunnerStub:
 
 
 class TestFactoryCLIE2E(unittest.TestCase):
+    def setUp(self):
+        queue = tempfile.TemporaryDirectory(prefix="sf-cli-queue-")
+        self.addCleanup(queue.cleanup)
+        env = mock.patch.dict(os.environ, FACTORY_QUEUE_DIR=queue.name)
+        env.start()
+        self.addCleanup(env.stop)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux zombie detection")
     def test_non_child_exit_before_parent_reaps(self):
         script = """

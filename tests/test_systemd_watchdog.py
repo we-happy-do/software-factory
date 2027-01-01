@@ -24,7 +24,7 @@ TIMER_NAME = "software-factory-watchdog.timer"
 SERVICE_PATH = SYSTEMD_DIR / SERVICE_NAME
 TIMER_PATH = SYSTEMD_DIR / TIMER_NAME
 
-_EXPECTED_EXEC = "/usr/bin/python3 -m factory.cli watchdog --all"
+_EXPECTED_EXEC = "/usr/bin/env software-factory watchdog --all"
 _SHELL_WRAPPERS = {"sh", "bash", "zsh", "dash", "ksh"}
 _SHELL_VAR_RE = re.compile(r"\$[A-Za-z_{]")
 _TILDE_RE = re.compile(r"(?:^|[:=\s])~(?:/|$|:|\s)")
@@ -115,8 +115,8 @@ def _validate_service(
             violations.append(f"Environment={ek} 严禁使用 ~ 或 $VAR shell 展开语法: {ev!r}")
         env_map[ek] = ev
 
-    if env_map.get("PYTHONPATH") != "%h/code/software-factory":
-        violations.append("Environment 必须设置 PYTHONPATH=%h/code/software-factory")
+    if "PYTHONPATH" in env_map:
+        violations.append("Environment 不得设置 PYTHONPATH")
     path_parts = env_map.get("PATH", "").split(":")
     for req_dir in ("%h/.local/bin", "/usr/local/bin", "/usr/bin"):
         if req_dir not in path_parts:
@@ -253,7 +253,7 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
             ("Install in service", base_svc + "\n[Install]\nWantedBy=default.target\n", base_tmr, "[Install]"),
             ("bash -lc wrapper", base_svc.replace(_EXPECTED_EXEC, "/bin/bash -lc 'python3 -m factory.cli watchdog --all'"), base_tmr, "shell"),
             ("$PATH expansion", base_svc.replace("PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin", "PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"), base_tmr, "shell 展开"),
-            ("tilde in PYTHONPATH", base_svc.replace("PYTHONPATH=%h/code/software-factory", "PYTHONPATH=~/code/software-factory"), base_tmr, "shell 展开"),
+            ("tilde in PYTHONPATH", base_svc + "\nEnvironment=PYTHONPATH=~/code/software-factory", base_tmr, "shell 展开"),
             ("Persistent without OnCalendar", base_svc, base_tmr.replace("AccuracySec=1min", "AccuracySec=1min\nPersistent=true"), "Persistent"),
             ("missing StandardOutput=journal", base_svc.replace("StandardOutput=journal\n", ""), base_tmr, "StandardOutput=journal"),
             ("missing StandardError=journal", base_svc.replace("StandardError=journal\n", ""), base_tmr, "StandardError=journal"),
@@ -270,8 +270,8 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
         svc_sections = parse_systemd_unit(SERVICE_PATH.read_text(encoding="utf-8"))
         exec_raw = _values(svc_sections["Service"], "ExecStart")[0]
         tokens = shlex.split(exec_raw)
-        self.assertEqual(tokens[:4], ["/usr/bin/python3", "-m", "factory.cli", "watchdog"])
-        cli_args = tokens[3:]
+        self.assertEqual(tokens[:2], ["/usr/bin/env", "software-factory"])
+        cli_args = tokens[2:]
         parsed = cli.build_parser().parse_args(cli_args)
         self.assertEqual(parsed.command, "watchdog")
         self.assertTrue(parsed.all)
@@ -290,16 +290,20 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
                 json.dumps({"version": 1, "repos": {"demo": {"root": str(repo_dir)}}}),
                 encoding="utf-8",
             )
+            launcher = tmp_path / ".local/bin/software-factory"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                                "from factory.cli import main\nraise SystemExit(main())\n")
+            launcher.chmod(0o755)
             env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": f"{launcher.parent}:/usr/bin:/bin",
                 "HOME": str(tmp_path),
-                "PYTHONPATH": str(REPO_ROOT),
                 "FACTORY_TEST_STUB_MODE": "1",
                 "LC_ALL": "C",
                 "LANG": "C",
             }
             proc = subprocess.run(
-                [sys.executable, "-m", "factory.cli", *cli_args, "--config", str(cfg_path), "--dry-run"],
+                [*tokens, "--config", str(cfg_path), "--dry-run"],
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -317,7 +321,7 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
                 encoding="utf-8",
             )
             proc_missing = subprocess.run(
-                [sys.executable, "-m", "factory.cli", *cli_args, "--config", str(missing_cfg)],
+                [*tokens, "--config", str(missing_cfg)],
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
@@ -335,8 +339,8 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
         self.assertIsNone(_probe_systemd_analyze_missing_flags(required, run_fn=lambda *a, **kw: err_proc))
 
     def test_offline_systemd_analyze_verify_when_available(self) -> None:
-        if shutil.which("systemd-analyze") is None or not os.access("/usr/bin/python3", os.X_OK):
-            self.skipTest("systemd-analyze or /usr/bin/python3 not available")
+        if shutil.which("systemd-analyze") is None or not os.access("/usr/bin/env", os.X_OK):
+            self.skipTest("systemd-analyze or /usr/bin/env not available")
         missing_flags = _probe_systemd_analyze_missing_flags(("--user", "--man", "--generators", "--recursive-errors"))
         if missing_flags is None or missing_flags:
             self.skipTest(f"systemd-analyze does not support required flags: {missing_flags}")
@@ -432,9 +436,9 @@ class TestSystemdWatchdogUnits(unittest.TestCase):
         for topic, pattern in topic_patterns.items():
             self.assertRegex(text, pattern, f"操作手册缺少主题说明: {topic}")
 
-        cli_re = re.compile(r"(?:/usr/bin/)?python3\s+-m\s+factory\.cli\b([^\n`|;&>#)）]*)")
+        cli_re = re.compile(r"(?:python3\s+-m\s+factory\.cli|software-factory)\s+(?=watchdog\s+--)([^\n`|;&>#)）]*)")
         invocations = [shlex.split(m.group(1)) for m in cli_re.finditer(text)]
-        self.assertGreaterEqual(len(invocations), 2, "操作手册应包含至少 2 条 factory.cli 示例命令")
+        self.assertGreaterEqual(len(invocations), 2, "操作手册应包含至少 2 条 watchdog 示例命令")
         parser = cli.build_parser()
         for argv in invocations:
             with self.subTest(cli_argv=argv):

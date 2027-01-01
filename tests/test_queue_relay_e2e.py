@@ -1310,7 +1310,9 @@ class TestQueueRelayE2E(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                rc, out = _invoke_cli(["init", "--intake", str(intake_p), "--config", str(cfg_path)], env)
+                # Simulate runs imported from different queues with overlapping IDs.
+                isolated = {**env, "FACTORY_QUEUE_DIR": str(tmp_path / f"queue-{repo_root.name}")}
+                rc, out = _invoke_cli(["init", "--intake", str(intake_p), "--config", str(cfg_path)], isolated)
                 self.assertEqual(rc, 0, out)
                 rdir = Path(out["run_dir"])
                 st = RunStore(rdir).load_state()
@@ -1335,10 +1337,7 @@ class TestQueueRelayE2E(unittest.TestCase):
                     dispatched_at="2026-12-29T00:01:01Z",
                 )
             )
-            # Ensure dir_c is not yet in registry
-            reg_before = qstore.load_registry()
-            reg_before.pop("clean-unreg-up", None)
-            qstore.save_registry(reg_before)
+            self.assertNotIn("clean-unreg-up", qstore.load_registry())
 
             id_target, dir_target = _init_and_freeze("repo-a", "Target", design, cfg_path, env)
 
@@ -1506,7 +1505,7 @@ class TestQueueRelayE2E(unittest.TestCase):
             up_dir = Path(str(out_up["run_dir"]))
 
             qstore = QueueStore(queue_dir)
-            self.assertNotIn(up_id, qstore.load_registry())
+            self.assertEqual(qstore.load_registry()[up_id].run_dir, str(up_dir.resolve()))
 
             rc_down, out_down = _invoke_cli(
                 [

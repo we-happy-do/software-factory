@@ -342,6 +342,13 @@ def _build_repo_config(
     return cfg
 
 
+def standalone_queue(root: Path, user_config_path: Path | None) -> QueueConfig | None:
+    """Get queue defaults for a path-only repo without loading unrelated overrides."""
+    defaults, repos = _load_merged_layers(user_config_path)
+    _, entry, _ = _resolve_repo_entry(root, repos)
+    return _parse_defaults_queue(defaults) if entry is None else None
+
+
 def load_defaults_config(user_config_path: Path) -> RepoConfig:
     """Validate defaults without reading overrides from the caller's working directory."""
     defaults, _ = _load_merged_layers(user_config_path)
