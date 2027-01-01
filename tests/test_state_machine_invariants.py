@@ -604,6 +604,25 @@ class TestStateMachineInvariants(unittest.TestCase):
         assert esc3.escalation is not None
         self.assertEqual(esc3.escalation.code, "NO_PROGRESS")
 
+    def test_review_rebase_routes_without_compensation(self) -> None:
+        state = RunState(run_id="r1", repo_name="demo", state=State.REVIEWING, head_sha="old", pr_number=1)
+        for conflict, target, counter in (
+            (False, State.REVERIFYING, "rebase_rounds"),
+            (True, State.LOCAL_FIXING, "local_fix_rounds"),
+        ):
+            with self.subTest(conflict=conflict):
+                nxt = on_merge_behind_rebased(state, repo_cfg=_make_repo_cfg(), conflict=conflict, head_sha="new")
+                self.assertEqual(nxt.state, target)
+                self.assertEqual(nxt.reverify_origin, ReverifyOrigin.MERGING_REBASE)
+                self.assertEqual(getattr(nxt.budgets, counter), 1)
+                self.assertEqual(nxt.budgets.review_rounds, 0)
+                self.assertIsNone(nxt.pending_conflict_review_compensation)
+                cfg = _make_repo_cfg(**{"max_" + counter: 0})
+                esc = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=conflict)
+                self.assertEqual(esc.state, State.ESCALATED)
+                self.assertEqual(esc.escalation.code, "BUDGET_EXHAUSTED")
+                self.assertIn(counter, esc.escalation.reason)
+
     def test_behind_auto_rebase_respects_max_rebase_rounds(self) -> None:
         cfg = _make_repo_cfg(max_rebase_rounds=2)
         state = RunState(

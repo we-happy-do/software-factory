@@ -375,8 +375,8 @@ def on_merge_behind_rebased(
     tree_fp: str | None = None, conflict: bool = False,
     failure_summary: str | None = None, evidence_paths: list[str] | None = None,
 ) -> RunState:
-    """Handle BEHIND auto-rebase in MERGING -> REVERIFYING, LOCAL_FIXING, or ESCALATED."""
-    _require_state(state, State.MERGING, "on_merge_behind_rebased")
+    if state.state not in {State.MERGING, State.REVIEWING}:
+        raise states.InvalidTransitionError(state.state, State.LOCAL_FIXING if conflict else State.REVERIFYING, "Rebase requires MERGING or REVIEWING")
     paths = list(evidence_paths or [])
     if conflict:
         armed = rb.arm_conflict_review_compensation(state, source="merging_rebase_conflict")

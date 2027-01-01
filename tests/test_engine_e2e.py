@@ -2148,14 +2148,14 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     force_with_lease=(origin == ReverifyOrigin.MERGING_REBASE),
                 )
 
-    def test_pre_review_pr_conflict_escalates_zero_csr_and_resumes_via_merging_rebase(self) -> None:
+    def test_pre_review_pr_conflict_rebases_before_csr(self) -> None:
         cases = [
-            ("CONFLICTING", "UNKNOWN"),
-            ("UNKNOWN", "DIRTY"),
-            (" conflicting ", " unknown "),
-            (" unknown ", " dirty "),
+            ("CONFLICTING", "UNKNOWN", False, None),
+            ("UNKNOWN", "DIRTY", True, None),
+            (" conflicting ", " unknown ", False, "rebase_rounds"),
+            (" unknown ", " dirty ", True, "local_fix_rounds"),
         ]
-        for idx, (mergeable_val, merge_st_val) in enumerate(cases, start=1):
+        for idx, (mergeable_val, merge_st_val, needs_fix, exhausted) in enumerate(cases, start=1):
             with (
                 self.subTest(mergeable=mergeable_val, merge_state_status=merge_st_val),
                 tempfile.TemporaryDirectory(prefix=f"factory-e2e-prereview-conflict-{idx}-") as td,
@@ -2178,13 +2178,15 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     ws.worktree_path, "main", ws.branch, "feat(demo): feature change", "body"
                 )
 
-                # Advance origin/main with a real conflicting edit on README.md
+                if exhausted:
+                    setattr(repo_cfg.budgets, "max_" + exhausted, 0)
+                upstream_file = "README.md" if needs_fix else "peer.md"
                 upstream = tmp / "upstream-conflict"
                 subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
                 _git(upstream, "config", "user.name", "Upstream")
                 _git(upstream, "config", "user.email", "upstream@example.com")
-                (upstream / "README.md").write_text("# Demo Repo\nupstream conflicting change\n", encoding="utf-8")
-                _git(upstream, "add", "README.md")
+                (upstream / upstream_file).write_text("# Demo Repo\nupstream conflicting change\n", encoding="utf-8")
+                _git(upstream, "add", upstream_file)
                 _git(upstream, "commit", "-m", "docs: conflicting upstream change")
                 _git(upstream, "push", "origin", "main")
 
@@ -2207,6 +2209,11 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 def handle_agent(spec: AgentLaunchSpec, result_path: Path, agent_id: str) -> dict[str, Any]:
                     del agent_id
                     stage = spec.labels["factory_stage"]
+                    if stage == "local_fixing":
+                        readme = Path(spec.cwd) / "README.md"
+                        self.assertIn("<<<<<<<", readme.read_text(encoding="utf-8"))
+                        readme.write_text("# Demo Repo\nresolved upstream + feature\n", encoding="utf-8")
+                        return {"status": "completed", "modified_working_tree": True}
                     if stage == "reviewing":
                         head = current_head_sha(Path(spec.cwd))
                         csr_dir = result_path.parent / "csr-r1"
@@ -2217,65 +2224,31 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 runner = StubRunner(handle_agent)
                 engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
-                esc = engine.run_until_pause()
-                self.assertEqual(esc.state, State.ESCALATED)
-                self.assertIsNotNone(esc.escalation)
-                assert esc.escalation is not None
-                self.assertEqual(esc.escalation.code, "MERGE_CONFLICT")
-                self.assertEqual(esc.escalation.paused_from_state, State.REVIEWING)
-                self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
-                self.assertEqual(esc.budgets.review_rounds, 0)
+                with mock.patch("factory.git_ops.push_branch", wraps=git_ops.push_branch) as push:
+                    final = engine.run_until_pause()
+                self.assertEqual(final.conflict_review_compensations, 0)
+                self.assertIsNone(final.pending_conflict_review_compensation)
+                if exhausted:
+                    self.assertEqual(final.state, State.ESCALATED)
+                    self.assertEqual(final.escalation.code, "BUDGET_EXHAUSTED")
+                    self.assertIn(exhausted, final.escalation.reason)
+                    self.assertEqual(current_head_sha(ws.worktree_path), pr.head_sha)
+                    self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+                    if needs_fix:
+                        log = Path(final.escalation.evidence_paths[0])
+                        self.assertIn("README.md", log.read_text(encoding="utf-8"))
+                    push.assert_not_called()
+                    continue
 
-                # Human resolves conflict in worktree
-                _git(ws.worktree_path, "fetch", "origin", "main")
-                rebase_proc = subprocess.run(
-                    ["git", "-C", str(ws.worktree_path), "rebase", "origin/main"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(rebase_proc.returncode, 0)
-                (ws.worktree_path / "README.md").write_text(
-                    "# Demo Repo\nresolved upstream + feature\n", encoding="utf-8"
-                )
-                _git(ws.worktree_path, "add", "README.md")
-                subprocess.run(
-                    ["git", "-C", str(ws.worktree_path), "rebase", "--continue"],
-                    env={**os.environ, "GIT_EDITOR": "true"},
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-
-                resumed = apply_resume(esc, repo_cfg, reverify=True)
-                self.assertEqual(resumed.state, State.REVERIFYING)
-                self.assertEqual(resumed.reverify_origin, ReverifyOrigin.MERGING_REBASE)
-                store.save_state(resumed)
-
-                real_push_branch = git_ops.push_branch
-                push_force_flags: list[bool] = []
-
-                def _spy_push_branch(
-                    wt_path: Path,
-                    branch: str,
-                    *,
-                    force_with_lease: bool = False,
-                    _flags: list[bool] = push_force_flags,
-                    _real: Callable[..., None] = real_push_branch,
-                ) -> None:
-                    _flags.append(force_with_lease)
-                    _real(wt_path, branch, force_with_lease=force_with_lease)
-
-                with (
-                    mock.patch("factory.engine_stages.git_ops.push_branch", side_effect=_spy_push_branch),
-                    mock.patch("factory.git_ops.rebase_onto_base") as mock_rebase,
-                ):
-                    final_state = engine.run_until_pause()
-
-                self.assertEqual(push_force_flags, [True])
-                mock_rebase.assert_not_called()
+                self.assertEqual(final.state, State.MERGED, final.escalation)
+                expected = ["LOCAL_FIXING"] if needs_fix else []
+                expected += ["REVERIFYING", "REVIEWING"]
+                self.assertEqual([e["to"] for e in final.history[:len(expected)]], expected)
+                self.assertEqual(final.budgets.rebase_rounds, int(not needs_fix))
+                self.assertEqual(final.budgets.local_fix_rounds, int(needs_fix))
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 1)
-                self.assertEqual(final_state.state, State.MERGED)
+                self.assertNotEqual(final.last_review_head_sha, pr.head_sha)
+                push.assert_called_once_with(ws.worktree_path, ws.branch, force_with_lease=True)
 
     def test_pre_review_pr_non_open_and_scm_error_fail_closed_zero_csr(self) -> None:
         for pr_state in ("CLOSED", "MERGED", " closed "):
@@ -2531,12 +2504,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 runner = StubRunner(lambda spec, res_p, aid: (_ for _ in ()).throw(AssertionError("CSR should not run")))
                 engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
-                esc = engine._handle_reviewing(intake, state)
+                nxt = engine._handle_reviewing(intake, state)
                 self.assertEqual(scm.pr_status_calls, 1)
-                self.assertEqual(esc.state, State.ESCALATED)
-                self.assertIsNotNone(esc.escalation)
-                assert esc.escalation is not None
-                self.assertEqual(esc.escalation.code, "MERGE_CONFLICT")
+                self.assertEqual(nxt.state, State.REVERIFYING)
+                self.assertIsNone(nxt.active_agent)
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
 
         # Subtest C: state.pr_number is None -> check_pr_before_review returns None without calling SCM
@@ -3543,21 +3514,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             scm_b.pr_status_hook = _prereview_hook
             engine_b = FactoryEngine(store, repo_cfg, StubRunner(_handle_prereview), scm_b, sleep_fn=lambda _: None)
-            paused_b = engine_b.run_until_pause()
-            self.assertEqual(paused_b.state, State.ESCALATED)
-            assert paused_b.escalation is not None
-            self.assertEqual(paused_b.escalation.code, "MERGE_CONFLICT")
-            self.assertEqual(paused_b.escalation.paused_from_state, State.REVIEWING)
-            self.assertEqual(paused_b.conflict_review_compensations, 0)
-            self.assertIsNone(paused_b.pending_conflict_review_compensation)
-
-            wt_b = Path(paused_b.worktree_path or "")
-            (wt_b / "README.md").write_text("# Demo Repo\nprereview-v2\n", encoding="utf-8")
-            _git(wt_b, "add", "README.md")
-            _git(wt_b, "commit", "-m", "fix(demo): resolve pre-review conflict")
-            store.save_state(apply_resume(paused_b, repo_cfg, reverify=True))
             final_b = engine_b.run_until_pause()
             self.assertEqual(final_b.state, State.MERGED)
+            self.assertEqual(final_b.budgets.rebase_rounds, 1)
             self.assertEqual(final_b.conflict_review_compensations, 0)
             self.assertIsNone(final_b.pending_conflict_review_compensation)
 

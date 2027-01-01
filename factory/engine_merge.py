@@ -13,14 +13,16 @@ from factory.engine_helpers import (
     StageContext,
     base_branch_for,
     git_stdout,
+    pr_has_conflicts,
     stage_attempt_num,
     wt_path,
 )
 from factory.engine_helpers import run_gates_and_redlines as _run_gates_and_redlines
-from factory.models import RunState
+from factory.models import RepoConfig, RunState
 from factory.repo_identity import fetch_and_check_base_included, resolve_repo_identity
 from factory.scm.base import SCMError
 from factory.states import State
+from factory.store import RunStore
 
 
 def _validate_pr_merge_snapshot(
@@ -37,18 +39,55 @@ def _validate_pr_merge_snapshot(
             state, "MERGE_GATE_BASE_MISMATCH",
             f"PR #{pr.number} base branch {pr.base_branch!r} != verified base {expected_base!r}", [],
         )
-    if check_conflict:
-        mergeable, merge_st = pr.mergeable.strip().upper(), pr.merge_state_status.strip().upper()
-        if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-            return machine.escalate(
-                state,
-                "MERGE_CONFLICT",
-                f"PR #{pr.number} has merge conflicts",
-                [],
-                conflict_source="merging_pr_conflict",
-                conflict_head_sha=local_head,
-            )
+    if check_conflict and pr_has_conflicts(pr):
+        return machine.escalate(
+            state,
+            "MERGE_CONFLICT",
+            f"PR #{pr.number} has merge conflicts",
+            [],
+            conflict_source="merging_pr_conflict",
+            conflict_head_sha=local_head,
+        )
     return None
+
+
+def rebase_pr(store: RunStore, repo_cfg: RepoConfig, state: RunState, wt: Path, base: str, tag: str) -> RunState:
+    max_rebases = repo_cfg.budgets.max_rebase_rounds + state.extra_budgets.rebase_rounds
+    if state.budgets.rebase_rounds >= max_rebases:
+        return machine.on_merge_behind_rebased(state, repo_cfg=repo_cfg, conflict=False)
+    try:
+        rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
+    except git_ops.GitError as exc:
+        log_p = store.write_log(f"{tag}-rebase-failed.log", str(exc))
+        return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
+    if not rebased_ok:
+        if state.budgets.local_fix_rounds < rb.effective_budget_limit(state, repo_cfg, "local_fix_rounds", "max_local_fix_rounds"):
+            try:
+                target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
+            except git_ops.GitError as exc:
+                log_p = store.write_log(f"{tag}-rebase-failed.log", str(exc))
+                return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
+            if not conflicted:
+                if not git_ops.changed_files_from_base(wt, base):
+                    msg = f"Rebase onto {base!r} left no net changes relative to base branch"
+                    log_p = store.write_log(f"{tag}-rebase-conflict.log", msg)
+                    return machine.escalate(state, "PRE_VERIFY_REBASE_NO_CHANGES", msg, [str(log_p)])
+                return machine.on_merge_behind_rebased(
+                    state, repo_cfg=repo_cfg, head_sha=target_sha,
+                    tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
+                )
+            files_desc = ", ".join(conflicted)
+            detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
+        log_p = store.write_log(f"{tag}-rebase-conflict.log", detail)
+        return machine.on_merge_behind_rebased(
+            state, repo_cfg=repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),
+            conflict=True, failure_summary=detail, evidence_paths=[str(log_p)],
+        )
+    head_after = git_ops.current_head_sha(wt)
+    return machine.on_merge_behind_rebased(
+        state, repo_cfg=repo_cfg, head_sha=head_after,
+        tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
+    )
 
 
 def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: RunState) -> RunState:
@@ -122,42 +161,7 @@ def _execute_merging_under_lock(ctx: StageContext, wt: Path, base: str, state: R
             )
 
     if not base_included:
-        max_rebases = ctx.repo_cfg.budgets.max_rebase_rounds + state.extra_budgets.rebase_rounds
-        if state.budgets.rebase_rounds >= max_rebases:
-            return machine.on_merge_behind_rebased(state, repo_cfg=ctx.repo_cfg, conflict=False)
-        try:
-            rebased_ok, detail = git_ops.rebase_onto_base(wt, base)
-        except git_ops.GitError as exc:
-            log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
-            return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
-        if not rebased_ok:
-            if state.budgets.local_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "local_fix_rounds", "max_local_fix_rounds"):
-                try:
-                    target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
-                except git_ops.GitError as exc:
-                    log_p = ctx.store.write_log(f"{tag}-rebase-failed.log", str(exc))
-                    return machine.escalate(state, "MERGE_REBASE_FAILED", str(exc), [str(log_p)])
-                if not conflicted:
-                    if not git_ops.changed_files_from_base(wt, base):
-                        msg = f"Rebase onto {base!r} left no net changes relative to base branch"
-                        log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", msg)
-                        return machine.escalate(state, "PRE_VERIFY_REBASE_NO_CHANGES", msg, [str(log_p)])
-                    return machine.on_merge_behind_rebased(
-                        state, repo_cfg=ctx.repo_cfg, head_sha=target_sha,
-                        tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
-                    )
-                files_desc = ", ".join(conflicted)
-                detail = f"{detail}\nPrepared worktree on target base {base} ({target_sha[:12]}); resolve conflict markers in {files_desc} without running git commit/rebase."
-            log_p = ctx.store.write_log(f"{tag}-rebase-conflict.log", detail)
-            return machine.on_merge_behind_rebased(
-                state, repo_cfg=ctx.repo_cfg, tree_fp=git_ops.working_tree_fingerprint(wt),
-                conflict=True, failure_summary=detail, evidence_paths=[str(log_p)],
-            )
-        head_after = git_ops.current_head_sha(wt)
-        return machine.on_merge_behind_rebased(
-            state, repo_cfg=ctx.repo_cfg, head_sha=head_after,
-            tree_fp=git_ops.working_tree_fingerprint(wt), conflict=False,
-        )
+        return rebase_pr(ctx.store, ctx.repo_cfg, state, wt, base, tag)
 
     if (err_st := _validate_pr_merge_snapshot(pr, local_head=local_head, expected_base=expected_base, state=state, check_conflict=True)) is not None:
         return err_st

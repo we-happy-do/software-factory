@@ -31,7 +31,9 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 - `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；
 - `MERGING_REBASE` 触发的复检失败 → 直接熔断 `ESCALATED (POST_REBASE_VERIFY_FAILED)`。
 
-**`REVIEWING` 派发前只读 PR 状态/冲突守卫**：在 `REVIEWING` 拉起全新 CSR 审查 Agent 之前（崩溃恢复重连匹配 `active_agent` 时跳过），内核调用只读 `scm.get_pr_status`（`check_pr_before_review`）：若 PR 非 `OPEN` 熔断 `REVIEW_GATE_PR_NOT_OPEN`；若 `SCMError` 则按 `exc.code` fail-closed 熔断；若 `state.head_sha` 非空且与 `pr.head_sha` 不一致，短暂重试有限次以等待远端刷新，耗尽仍不一致则 fail-closed 熔断 `REVIEW_GATE_SHA_MISMATCH`；在确认提交一致后若 PR 为 `CONFLICTING`/`DIRTY`，零派发 CSR、不扣减 `review_rounds` 并立即熔断 `ESCALATED (MERGE_CONFLICT)`；`CLEAN`/`BEHIND`/`UNKNOWN` 直接放行进入审查，不强制 rebase。
+**审查前冲突处理**。派发新 CSR 前，`check_pr_before_review` 检查 PR 是否为 `OPEN`，并对暂时不一致的 HEAD 做有限重试。非开放 PR、持续不匹配的 HEAD 和 SCM 错误分别按 `REVIEW_GATE_PR_NOT_OPEN`、`REVIEW_GATE_SHA_MISMATCH` 和原始错误码升级。重连已有审查或恢复待派发请求时跳过探测。
+
+若 `mergeable=CONFLICTING` 或 `merge_state_status=DIRTY`，内核先复用合入阶段的自动变基，不派发 CSR，也不扣减或补偿审查轮次。变基成功后进入 `REVERIFYING(MERGING_REBASE)`。若有冲突，内核中止变基，在目标基线上准备冲突标记，交给 `LOCAL_FIXING` 修复后再复验。复验通过后以 `--force-with-lease` 更新 PR，重新进入 `REVIEWING`。变基或本地修复额度耗尽时按 `BUDGET_EXHAUSTED` 升级。仅有 `BEHIND` 或 `UNKNOWN` 信号时照常审查。
 
 ## 3. 五路正交预算与精确 `NO_PROGRESS` 熔断
 
@@ -41,9 +43,9 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 | :--- | :---: | :--- |
 | `dev_fix_rounds` | `2` | 仅在 `VERIFYING` 失败回退 `IMPLEMENTING` 时扣减 |
 | `review_rounds` | `2` | **仅在 `REVIEWING` 判定 `merge_allowed == False` 时扣减**；`CI_FIXING` 或自动 rebase 后的复审通过直接放行，不会误熔断 |
-| `local_fix_rounds` | `2` | `REVERIFYING(origin=RESOLVING)` 本地失败转 `LOCAL_FIXING` 时扣减；每次进入新一轮 `RESOLVING` 自动归零 |
+| `local_fix_rounds` | `2` | 变基冲突或复验失败转 `LOCAL_FIXING` 时扣减；每次进入新一轮 `RESOLVING` 自动归零 |
 | `ci_fix_rounds` | `2` | `CI_WAITING` 失败或 `REVERIFYING(origin=CI_FIXING)` 失败转 `CI_FIXING` 时扣减 |
-| `rebase_rounds` | `2` | `MERGING` 遇无冲突 `BEHIND` 自动 `rebase` 进入 `REVERIFYING(MERGING_REBASE)` 时扣减 |
+| `rebase_rounds` | `2` | `REVIEWING` 或 `MERGING` 自动变基成功并直接进入 `REVERIFYING(MERGING_REBASE)` 时扣减 |
 
 两条确定性 `NO_PROGRESS` 熔断规则：
 
@@ -67,7 +69,7 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 4. **文档门禁全绿**：`wiki_index_check` 与 `pr_docs_check` 全部返回 0。
 5. **红线与棘轮扫描通过**：`base_branch..HEAD`（含重命名追踪）未触碰 `forbidden_path_globs`，且未在无当前单次指纹豁免下修改 `ratchet_paths`。
 6. **远端 PR、基线新鲜度与 CI 就绪（同仓串行 `MERGING` 锁内）**：在持有该规范仓库唯一跨进程 `fcntl.flock` 合入锁（`WAITING_MERGE_LOCK`；无法解析规范仓库标识时 fail-closed 熔断 `MERGE_LOCK_IDENTITY_UNRESOLVED`）期间执行终检。除校验 PR 状态为 `OPEN`、非 draft、无合并冲突及全部 required status checks 为 `SUCCESS` 外，内核还执行**新鲜基线祖先检查**（`git fetch origin <base_branch>` + `git merge-base --is-ancestor`，失败则熔断 `MERGE_GATE_BASE_CHECK_FAILED`）：
-   - **捕捉最新同行合入**：即使远端 PR `merge_state_status` 仍暂时上报 `CLEAN`，只要本地检测到 `base_included == False`（同行刚合入新提交），即按 `rebase_rounds` 预算触发 `git rebase` 并**先释放同仓合入锁**再进入 `REVERIFYING(MERGING_REBASE)`；rebase 冲突时立即 `git rebase --abort` 并熔断 `MERGE_CONFLICT`，非冲突 `GitError` 熔断 `MERGE_REBASE_FAILED`。
+   - **捕捉最新同行合入**：即使远端 PR `merge_state_status` 仍暂时上报 `CLEAN`，只要本地检测到 `base_included == False`（同行刚合入新提交），即按 `rebase_rounds` 预算触发 `git rebase` 并**先释放同仓合入锁**再进入 `REVERIFYING(MERGING_REBASE)`；变基冲突时按第 2 节的流程转入本地修复，非冲突 `GitError` 熔断 `MERGE_REBASE_FAILED`。
    - **过时 `BEHIND` 复核（fail-closed）**：若 `base_included == True` 但 PR 状态仍上报 `BEHIND`，内核执行只读 PR 状态刷新复核；若刷新后仍未转绿，直接 fail-closed 熔断 `MERGE_GATE_STALE_BEHIND`，**不执行空操作 rebase，也不扣减 `rebase_rounds`**。
 
 ## 5. `resume` 语义与并发安全
