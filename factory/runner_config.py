@@ -13,6 +13,28 @@ from factory.model_base import (
     _require_positive_int,
 )
 
+RUNNER_MODEL_ROLES: tuple[str, ...] = ("flash", "pro", "cross_validation")
+_VALID_MODEL_ROLES: frozenset[str] = frozenset(RUNNER_MODEL_ROLES)
+_MODEL_ROLE_FIELDS: frozenset[str] = frozenset({"provider", "model", "thinking"})
+
+STAGE_MODEL_ROLES: dict[str, str] = {
+    "local_fixing": "flash",
+    "ci_fixing": "flash",
+    "implementing": "pro",
+    "resolving": "pro",
+    "verifying_visual": "cross_validation",
+    "reviewing": "cross_validation",
+}
+
+
+@dataclass(frozen=True)
+class ResolvedStageRunner:
+    provider: str
+    model: str | None
+    thinking: str | None
+    mode: str | None
+    timeout_sec: int
+
 
 @dataclass
 class RunnerConfig(SerializableModel):
@@ -21,6 +43,7 @@ class RunnerConfig(SerializableModel):
     default_model: str | None = None
     default_thinking: str | None = None
     provider_modes: dict[str, str] = field(default_factory=dict)
+    models: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_timeout_sec: int = 1800
     archive_agent_on_done: bool = False
@@ -40,6 +63,20 @@ class RunnerConfig(SerializableModel):
         for provider, mode in self.provider_modes.items():
             _require_non_empty_str(provider, "RunnerConfig.provider_modes key")
             _require_mode_id(mode, f"RunnerConfig.provider_modes[{provider!r}]")
+        if not isinstance(self.models, dict):
+            raise ValueError("RunnerConfig.models must be a mapping")
+        for role_name, role_cfg in self.models.items():
+            _require_non_empty_str(role_name, "RunnerConfig.models key")
+            if role_name not in _VALID_MODEL_ROLES:
+                allowed = ", ".join(RUNNER_MODEL_ROLES)
+                raise ValueError(f"RunnerConfig.models[{role_name!r}] is not a supported role (expected one of: {allowed})")
+            if not isinstance(role_cfg, dict):
+                raise ValueError(f"RunnerConfig.models[{role_name!r}] must be a mapping, got {type(role_cfg).__name__}")
+            for key, value in role_cfg.items():
+                if key not in _MODEL_ROLE_FIELDS:
+                    raise ValueError(f"RunnerConfig.models[{role_name!r}] contains unsupported key {key!r}")
+                if value is not None:
+                    _require_non_empty_str(value, f"RunnerConfig.models[{role_name!r}].{key}")
         if not isinstance(self.stage_overrides, dict):
             raise ValueError("RunnerConfig.stage_overrides must be a mapping")
         for stage_name, override in self.stage_overrides.items():
@@ -53,6 +90,48 @@ class RunnerConfig(SerializableModel):
                 _require_mode_id(override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode")
             if "timeout_sec" in override and override["timeout_sec"] is not None:
                 _require_positive_int(override["timeout_sec"], f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec")
+
+    def resolve_stage(
+        self,
+        stage_key: str,
+        *,
+        provider_override: str | None = None,
+    ) -> ResolvedStageRunner:
+        """Resolve effective per-stage runner parameters: stage_overrides > models[role] > default_*."""
+        override = self.stage_overrides.get(stage_key)
+        ov = override if isinstance(override, dict) else {}
+        role_name = STAGE_MODEL_ROLES.get(stage_key)
+        role_raw = self.models.get(role_name) if role_name else None
+        role = role_raw if isinstance(role_raw, dict) else {}
+        run_provider = provider_override.strip() if isinstance(provider_override, str) and provider_override.strip() else None
+
+        provider = str(run_provider or ov.get("provider") or role.get("provider") or self.default_provider)
+        model = ov.get("model") or role.get("model") or self.default_model
+        thinking = ov.get("thinking") or role.get("thinking") or self.default_thinking
+        mode = ov.get("mode") or self.provider_modes.get(provider)
+        timeout_sec = int(ov.get("timeout_sec") or self.stage_timeout_sec)
+        return ResolvedStageRunner(
+            provider=provider,
+            model=model,
+            thinking=thinking,
+            mode=mode,
+            timeout_sec=timeout_sec,
+        )
+
+    def configured_stages(self) -> tuple[str, ...]:
+        """Return stage keys affected by non-empty model roles or explicit stage overrides."""
+        stages: list[str] = []
+        seen: set[str] = set()
+        for stage, role_name in STAGE_MODEL_ROLES.items():
+            role_cfg = self.models.get(role_name)
+            if isinstance(role_cfg, dict) and any(v is not None for v in role_cfg.values()):
+                stages.append(stage)
+                seen.add(stage)
+        for stage in self.stage_overrides:
+            if stage not in seen:
+                stages.append(stage)
+                seen.add(stage)
+        return tuple(stages)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunnerConfig:

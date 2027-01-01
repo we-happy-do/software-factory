@@ -213,20 +213,18 @@ class StageDispatcher:
     def _resolve_runner_params(
         self, intake: IntakeSpec, stage_key: str, *, state: RunState | None = None
     ) -> tuple[str, str | None, str | None, str | None, int]:
-        rcfg = self.repo_cfg.runner
-        override = rcfg.stage_overrides.get(stage_key, {})
-        provider = str(intake.overrides.provider or override.get("provider") or rcfg.default_provider)
-        model = override.get("model") or rcfg.default_model
-        thinking = override.get("thinking") or rcfg.default_thinking
+        resolved = self.repo_cfg.runner.resolve_stage(
+            stage_key,
+            provider_override=intake.overrides.provider,
+        )
+        thinking = resolved.thinking
         if state is not None and stage_key in _FINAL_BUDGET_STAGE_COUNTERS:
             counter, max_attr = _FINAL_BUDGET_STAGE_COUNTERS[stage_key]
             used = int(getattr(state.budgets, counter))
             limit = effective_budget_limit(state, self.repo_cfg, counter, max_attr)
             if used > 0 and used >= limit and (thinking or "").strip().lower() != "high":
                 thinking = "high"
-        mode = override.get("mode") or rcfg.provider_modes.get(provider)
-        timeout_sec = int(override.get("timeout_sec") or rcfg.stage_timeout_sec)
-        return provider, model, thinking, mode, timeout_sec
+        return resolved.provider, resolved.model, thinking, resolved.mode, resolved.timeout_sec
 
     def _start(
         self, state: RunState, stage: State, substep: VerifySubstep | None,
