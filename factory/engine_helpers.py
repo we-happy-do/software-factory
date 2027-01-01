@@ -22,7 +22,7 @@ from factory.cmd_runner import (
     load_safe_env_template,
     run_logged_command,
 )
-from factory.models import IntakeSpec, RepoConfig, RunState
+from factory.models import IntakeSpec, PRSnapshot, RepoConfig, RunState
 from factory.phase_locks import PhaseLockManager
 from factory.repo_registry import ConfigError
 from factory.runner.base import AgentRunner
@@ -388,8 +388,8 @@ def check_pr_before_review(
     sleep_fn: Callable[[float], None] = time.sleep,
     max_attempts: int = _PR_SHA_SYNC_MAX_ATTEMPTS,
     retry_delay_sec: float = _PR_SHA_SYNC_RETRY_DELAY_SEC,
-) -> RunState | None:
-    """Read-only PR state/SHA/conflict guard before launching a fresh CSR review agent."""
+) -> PRSnapshot | RunState | None:
+    """Return the open, SHA-synced PR snapshot or an escalation before review."""
     if state.pr_number is None:
         return None
     expected_sha = (state.head_sha or "").strip()
@@ -421,18 +421,8 @@ def check_pr_before_review(
             f"after {attempts} attempts",
             [],
         )
-    assert pr is not None
-    mergeable = pr.mergeable.strip().upper()
-    merge_st = pr.merge_state_status.strip().upper()
-    if mergeable == "CONFLICTING" or merge_st == "DIRTY":
-        return machine.escalate(
-            state,
-            "MERGE_CONFLICT",
-            f"PR #{pr.number} has merge conflicts before REVIEWING "
-            f"(mergeable={pr.mergeable!r}, merge_state_status={pr.merge_state_status!r})",
-            [],
-            suggested_actions=[
-                f"Resolve conflicts against {state.base_branch} in worktree {wt}."
-            ],
-        )
-    return None
+    return pr
+
+
+def pr_has_conflicts(pr: PRSnapshot) -> bool:
+    return pr.mergeable.strip().upper() == "CONFLICTING" or pr.merge_state_status.strip().upper() == "DIRTY"

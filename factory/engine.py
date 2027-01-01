@@ -16,7 +16,8 @@ from factory.csr_bridge import (
 )
 from factory.engine_cleanup import abort_locked
 from factory.engine_dispatch import StageDispatcher, _utc_now_iso
-from factory.engine_helpers import check_pr_before_review
+from factory.engine_helpers import base_branch_for, check_pr_before_review, pr_has_conflicts
+from factory.engine_merge import rebase_pr
 from factory.engine_stages import (
     StageContext,
     handle_ci_waiting,
@@ -114,9 +115,20 @@ class FactoryEngine(StageDispatcher):
             and active.round_num == round_num
         )
         if not reusing_active and not state.pending_dispatch and state.pr_number is not None:
-            guard_esc = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
-            if guard_esc is not None:
-                return guard_esc
+            pr = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
+            if isinstance(pr, RunState):
+                return pr
+            if pr is not None and pr_has_conflicts(pr):
+                local_head = current_head_sha(wt)
+                if local_head != pr.head_sha:
+                    return escalate(state, "REVIEW_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
+                base = base_branch_for(state, self.repo_cfg)
+                if pr.base_branch.strip().removeprefix("origin/") != base.strip().removeprefix("origin/"):
+                    return escalate(
+                        state, "REVIEW_GATE_BASE_MISMATCH",
+                        f"PR #{pr.number} base branch {pr.base_branch!r} != expected base {base!r}", [],
+                    )
+                return rebase_pr(self.store, self.repo_cfg, state, wt, base, f"review-gate-r{round_num}")
 
         def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path | None, str | None]:
             if isinstance(raw.get("status"), str) and raw["status"].strip().lower() == "needs_human":
