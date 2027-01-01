@@ -8,6 +8,14 @@ from factory.cli_parser import register_commands
 
 
 class ManagementDocsTests(unittest.TestCase):
+    def test_step_one_keeps_alignment_in_the_foreground(self):
+        text = (Path(__file__).resolve().parents[1] / "skills/factory-deliver/SKILL.md").read_text()
+        step = text.split("## 步骤一", 1)[1].split("## 步骤二", 1)[0]
+        self.assertNotIn("using-superpowers", step)
+        self.assertRegex(step, r"提问前.*只读.*代码")
+        for anchor in ("[factory-notify]", "当前对话", "已定型", "模糊需求", "清晰需求", "决策树", "收敛"):
+            self.assertIn(anchor, step)
+
     def test_docs_cover_scope_and_fallback(self):
         text = (Path(__file__).resolve().parents[1] / "skills/factory-deliver/SKILL.md").read_text()
         parser = argparse.ArgumentParser()
