@@ -216,7 +216,7 @@ def _validate_registry_envelope(data: Mapping[str, Any], source: Path) -> None:
 def _resolve_repo_entry(
     repo_name_or_root: str | Path,
     merged_repos: dict[str, dict[str, Any]],
-) -> tuple[str, dict[str, Any], Path]:
+) -> tuple[str, dict[str, Any] | None, Path]:
     if isinstance(repo_name_or_root, str) and repo_name_or_root in merged_repos:
         entry = merged_repos[repo_name_or_root]
         raw_root = entry.get("root")
@@ -233,7 +233,7 @@ def _resolve_repo_entry(
                 return name, entry, candidate_root
 
     if candidate_root.is_dir():
-        return candidate_root.name, {"root": str(candidate_root)}, candidate_root
+        return candidate_root.name, None, candidate_root
 
     raise ConfigError(f"Unknown repository or non-existent directory: {repo_name_or_root!r}")
 
@@ -243,19 +243,8 @@ def list_registered_repo_names(
     example_config_path: Path | None = None,
     *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> list[str]:
-    """Return sorted repository names from user config, falling back to example config."""
-    example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
-    user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
-    example_raw = reader(example_path, required=True)
-    _validate_registry_envelope(example_raw, example_path)
-    user_raw = reader(user_path, required=False)
-    _validate_registry_envelope(user_raw, user_path)
-
-    user_repos = user_raw.get("repos")
-    if user_repos is not None and (user_config_path is not None or bool(user_repos)):
-        return sorted(user_repos.keys())
-
-    return sorted((example_raw.get("repos") or {}).keys())
+    """Return only names available for lookup in the active registry."""
+    return sorted(_load_merged_layers(user_config_path, example_config_path, reader=reader)[1])
 
 
 def _load_merged_layers(
@@ -279,10 +268,14 @@ def _load_merged_layers(
             merged_defaults, _normalize_repo_layer(user_raw["defaults"])
         )
 
+    active = user_raw if user_raw or user_path.is_file() else example_raw
+    registered = active.get("repos") or {}
     merged_repos: dict[str, dict[str, Any]] = {}
     for layer_raw in (example_raw, user_raw):
         repos_map = layer_raw.get("repos") or {}
         for repo_name, repo_val in repos_map.items():
+            if repo_name not in registered:
+                continue
             if not isinstance(repo_val, Mapping):
                 raise ConfigError(f"Repository entry {repo_name!r} must be a JSON object")
             normalized_entry = _normalize_repo_layer(repo_val)
@@ -296,18 +289,17 @@ def _load_merged_layers(
 def _build_repo_config(
     repo_name: str,
     repo_entry: dict[str, Any],
-    repo_root: Path,
+    repo_root: Path | None,
     merged_defaults: dict[str, Any],
     defaults_queue: QueueConfig,
     *, reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> RepoConfig:
     merged = _deep_merge(merged_defaults, repo_entry)
 
-    repo_override_path = repo_root / ".factory" / "repo.json"
-    if repo_override_raw := reader(repo_override_path, required=False):
+    if repo_root and (repo_override_raw := reader(repo_root / ".factory" / "repo.json", required=False)):
         merged = _deep_merge(merged, _normalize_repo_layer(repo_override_raw))
     merged["name"] = str(merged.get("name") or repo_name)
-    merged["root"] = str(Path(str(merged.get("root") or repo_root)).expanduser().resolve())
+    merged["root"] = str(Path(str(merged.get("root") or repo_root or ".")).expanduser().resolve())
     if isinstance(merged.get("csr_home"), str) and merged["csr_home"].strip():
         merged["csr_home"] = str(Path(merged["csr_home"]).expanduser())
     if "queue" in merged:
@@ -350,11 +342,17 @@ def _build_repo_config(
     return cfg
 
 
+def load_defaults_config(user_config_path: Path) -> RepoConfig:
+    """Validate defaults without reading overrides from the caller's working directory."""
+    defaults, _ = _load_merged_layers(user_config_path)
+    return _build_repo_config("defaults", {}, None, defaults, _parse_defaults_queue(defaults))
+
+
 def load_repo_config(
     repo_name_or_root: str | Path,
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
-    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
+    *, reader: Callable[..., dict[str, Any]] = _read_json_config, require_commands: bool = False,
 ) -> RepoConfig:
     """Load and validate a RepoConfig via 3-layer deep merge.
 
@@ -369,7 +367,16 @@ def load_repo_config(
     )
     defaults_queue = _parse_defaults_queue(merged_defaults)
     repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
-    return _build_repo_config(repo_name, repo_entry, repo_root, merged_defaults, defaults_queue, reader=reader)
+    cfg = _build_repo_config(repo_name, repo_entry or {"root": str(repo_root)}, repo_root, merged_defaults, defaults_queue, reader=reader)
+    if repo_entry is None and not cfg.commands.get("verify"):
+        if check := cfg.commands.get("check"):
+            cfg.commands["verify"] = check.copy()
+        elif require_commands:
+            raise ConfigError(
+                f"未登记仓库缺少 commands.check 或 commands.verify，请在 {repo_root}/.factory/repo.json "
+                '配置项目校验命令，例如 {"commands":{"check":["make","check"],"verify":["make","verify"]}}'
+            )
+    return cfg
 
 
 def load_all_repo_configs(
@@ -384,12 +391,9 @@ def load_all_repo_configs(
     defaults_queue = _parse_defaults_queue(merged_defaults)
 
     repo_configs: dict[str, RepoConfig] = {}
-    for repo_name in list_registered_repo_names(
-        user_config_path=user_config_path,
-        example_config_path=example_config_path,
-    ):
-        resolved_name, repo_entry, repo_root = _resolve_repo_entry(repo_name, merged_repos)
+    for repo_name in sorted(merged_repos):
+        resolved_name, _, repo_root = _resolve_repo_entry(repo_name, merged_repos)
         repo_configs[resolved_name] = _build_repo_config(
-            resolved_name, repo_entry, repo_root, merged_defaults, defaults_queue
+            resolved_name, merged_repos[repo_name], repo_root, merged_defaults, defaults_queue
         )
     return defaults_queue, repo_configs

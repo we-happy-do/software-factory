@@ -96,6 +96,7 @@ def _write_multi_repo_config(
     payload = {
         "version": 1,
         "defaults": {
+            "commands": {"check": ["true"]},
             "queue": {
                 "max_concurrent_runs": max_concurrent_runs,
                 **({"group_policies": group_policies} if group_policies is not None else {}),

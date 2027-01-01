@@ -55,7 +55,7 @@ def _run_git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _init_git_repo(repo_dir: Path) -> Path:
+def _init_git_repo(repo_dir: Path, *, configure: bool = True) -> Path:
     repo_dir.mkdir(parents=True, exist_ok=True)
     _run_git(repo_dir, "init", "-b", "main")
     _run_git(repo_dir, "config", "user.name", "Test User")
@@ -66,6 +66,9 @@ def _init_git_repo(repo_dir: Path) -> Path:
     ratchet.write_text('{"defaultMaxSourceLines": 500}\n', encoding="utf-8")
     _run_git(repo_dir, "add", "-A")
     _run_git(repo_dir, "commit", "-m", "chore: init demo repo")
+    if configure:
+        (repo_dir / ".factory").mkdir()
+        (repo_dir / ".factory/repo.json").write_text('{"commands":{"check":["true"]}}')
     return repo_dir
 
 
@@ -631,7 +634,7 @@ child.wait()
             register_scm_adapter("github", lambda **_: scm_fail)
             register_runner("paseo", lambda **_: runner_fail)
             try:
-                with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
+                with mock.patch("factory.cli.subprocess.run", return_value=fake_git), mock.patch("factory.doctor.shutil.which", return_value=None):
                     rc_fail, out_fail, _ = _invoke_cli(["doctor", "--config", str(bad_cfg_path)])
             finally:
                 unregister_scm_adapter("github")
@@ -746,7 +749,9 @@ child.wait()
     def test_cli_init_intake_rejects_traversal_and_blank_run_id_without_creating_dirs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-cli-init-sec-") as tmp:
             tmp_path = Path(tmp)
-            repo_dir = _init_git_repo(tmp_path / "sec-repo")
+            repo_dir = _init_git_repo(tmp_path / "sec-repo", configure=False)
+            config = tmp_path / "repos.json"
+            config.write_text('{"defaults":{"commands":{"check":["true"]}},"repos":{}}')
             for label, bad_id in (("traversal", "../../outside"), ("blank", "   ")):
                 intake_file = tmp_path / f"intake-{label}.json"
                 intake_file.write_text(
@@ -759,7 +764,7 @@ child.wait()
                     ),
                     encoding="utf-8",
                 )
-                rc, out, _ = _invoke_cli(["init", "--intake", str(intake_file)])
+                rc, out, _ = _invoke_cli(["init", "--intake", str(intake_file), "--config", str(config)])
                 self.assertNotEqual(rc, 0, out)
                 self.assertFalse(out["ok"])
                 self.assertEqual(out["error_code"], "INVALID_RUN_ID")
@@ -779,7 +784,7 @@ child.wait()
                 ),
                 encoding="utf-8",
             )
-            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_source_intake)])
+            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_source_intake), "--config", str(config)])
             self.assertNotEqual(rc_t, 0)
             self.assertFalse(out_t["ok"])
             self.assertFalse((repo_dir / ".factory" / "runs" / "bad-source-run").exists())
@@ -793,6 +798,7 @@ child.wait()
                     "Missing wt",
                     "--use-existing-worktree",
                     str(tmp_path / "no-such-wt"),
+                    "--config", str(config),
                 ]
             )
             self.assertNotEqual(rc_wt, 0)
@@ -1273,7 +1279,7 @@ child.wait()
             self.assertEqual(out_leg.get("caller_agent_id"), "agt-explicit")
 
             # 5. init with blank --notify-agent "   " -> rc=2 INVALID_ARGUMENTS, no run dir created
-            blank_repo = _init_git_repo(tmp_path / "blank-arg-repo")
+            blank_repo = _init_git_repo(tmp_path / "blank-arg-repo", configure=False)
             with mock.patch.dict(os.environ, clean_env, clear=True):
                 rc_blk, out_blk, _ = _invoke_cli(
                     ["init", "--repo", str(blank_repo), "--title", "Blank agent", "--notify-agent", "   "]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -51,28 +51,16 @@ def run_doctor(
     require_gist, csr_homes, runner_type, repo_configs = False, [], "paseo", []
     try:
         user_cfg = _resolve_user_config(raw_config)
-        ex_raw = json.loads(repo_registry.DEFAULT_EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
-        user_raw = json.loads(user_cfg.read_text(encoding="utf-8")) if user_cfg.is_file() else {}
-        if (
-            not isinstance(ex_raw, dict)
-            or not isinstance(user_raw, dict)
-            or not isinstance(ex_raw.get("repos") or {}, dict)
-            or not isinstance(user_raw.get("repos") or {}, dict)
-        ):
-            raise repo_registry.ConfigError("Config files and 'repos' sections must be JSON objects")
-        repo_names = sorted(set(ex_raw.get("repos") or {}) | set(user_raw.get("repos") or {}))
-        if not repo_names:
-            raise repo_registry.ConfigError("No repositories configured in config")
-        for name in repo_names:
-            rcfg = repo_registry.load_repo_config(name, user_config_path=user_cfg)
-            repo_configs.append(rcfg)
+        _, registered = repo_registry.load_all_repo_configs(user_cfg)
+        repo_configs = list(registered.values()) or [repo_registry.load_defaults_config(user_cfg)]
+        for rcfg in repo_configs:
             require_gist = require_gist or ui_publishable(rcfg)
             runner_type = rcfg.runner.type or runner_type
-            ch = Path(rcfg.csr_home).expanduser().resolve()
+            ch = Path(rcfg.csr_home).expanduser().resolve() if rcfg.csr_home.strip() else None
             if ch not in csr_homes:
                 csr_homes.append(ch)
-        checks.append({"name": "config", "ok": True, "detail": f"Validated {len(repo_names)} repo configs"})
-    except (repo_registry.ConfigError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        checks.append({"name": "config", "ok": True, "detail": f"Validated {len(registered)} repo configs"})
+    except (repo_registry.ConfigError, OSError, UnicodeDecodeError) as exc:
         checks.append({"name": "config", "ok": False, "detail": str(exc)})
 
     config_ok, runner = bool(checks[-1]["ok"]), None
@@ -98,22 +86,16 @@ def run_doctor(
             ok, detail = False, str(exc)
         checks.append({"name": name, "ok": ok, "detail": detail})
 
-    missing = [str(p) for p in csr_homes if not p.is_dir()]
-    csr_ok = bool(csr_homes) and not missing
-    checks.append(
-        {
-            "name": "csr_home",
-            "ok": csr_ok,
-            "detail": (
-                "No CSR home configured (config invalid)"
-                if not csr_homes
-                else (
-                    f"CSR home ready: {', '.join(str(p) for p in csr_homes)}"
-                    if csr_ok
-                    else f"Missing CSR home: {', '.join(missing)}"
-                )
-            ),
-        }
-    )
+    missing = [str(p or "(unset)") for p in csr_homes if not p or not p.is_dir()]
+    cli = shutil.which("code-swarm-review") if missing else None
+    if not csr_homes:
+        detail = "No CSR home configured (config invalid)"
+    elif cli:
+        detail = f"Using CSR CLI: {cli}"
+    elif missing:
+        detail = f"Missing CSR home: {', '.join(missing)} and code-swarm-review not on PATH"
+    else:
+        detail = f"CSR home ready: {', '.join(map(str, csr_homes))}"
+    checks.append({"name": "csr_home", "ok": bool(csr_homes) and (not missing or bool(cli)), "detail": detail})
     all_ok = all(bool(c["ok"]) for c in checks)
     return (0 if all_ok else 1), {"ok": all_ok, "checks": checks}

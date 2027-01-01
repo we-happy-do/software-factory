@@ -1484,7 +1484,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 ["gamma", "zeta"],
             )
 
-            # 4. User config omitting "repos" falls back to example_config_path
+            # 4. User config omitting "repos" registers no repositories
             user_cfg_path.write_text(
                 json.dumps({"version": 1, "defaults": {}}),
                 encoding="utf-8",
@@ -1494,7 +1494,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                     user_config_path=user_cfg_path,
                     example_config_path=example_cfg_path,
                 ),
-                ["gamma", "zeta"],
+                [],
             )
 
             # 5. Invalid non-dict "repos" raises ConfigError

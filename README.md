@@ -21,6 +21,10 @@
 - `git`、`gh` CLI（GitHub 适配与 Gist 证据推送）、`paseo` CLI（顶层 Agent 运行器）
 - 可选：`ruff`（本地与 CI 静态 lint）
 
+### 使用全局命令交付单仓任务
+
+已安装全局 CLI 时，可直接运行 `software-factory doctor`。用户配置可只写 `{"version":1,"repos":{}}`。在目标仓的 `.factory/repo.json` 中填写实际校验命令，例如 `{"commands":{"check":["make","check"],"verify":["make","verify"]}}`，再运行 `software-factory init --repo . --title "任务标题"`。详见[独立运行](docs/wiki/architecture-and-guards.md#独立运行)。
+
 ### 初始化配置与本地 Hooks
 
 ```bash

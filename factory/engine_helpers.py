@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -352,21 +353,27 @@ def run_csr_resolve_comments(
     resolutions = payload.get("resolutions") or payload.get("resolutions_path")
     if not (isinstance(comments, str) and isinstance(decisions, str) and isinstance(resolutions, str)):
         return False, f"Invalid csr_post_push_resolve payload keys: {sorted(payload)}", None
+    home = Path(ctx.repo_cfg.csr_home).expanduser().resolve()
+    env = {}
+    if ctx.repo_cfg.csr_home.strip() and home.is_dir():
+        command = [sys.executable, "-m", "core.cli"]
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(home), os.environ.get("PYTHONPATH"))))
+    elif cli := shutil.which("code-swarm-review"):
+        command = [cli]
+    else:
+        return False, f"Missing CSR home {home} and code-swarm-review on PATH", None
     cmd = [
-        sys.executable, "-m", "core.cli", "resolve-comments", "--comments", comments,
+        *command, "resolve-comments", "--comments", comments,
         "--decisions", decisions, "--resolutions", resolutions, "--repo-root", str(wt),
     ]
     for flag, key in (("--provider", "provider"), ("--out", "out")):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             cmd.extend([flag, val.strip()])
-    csr_home = str(Path(ctx.repo_cfg.csr_home).expanduser().resolve())
-    prev_py = os.environ.get("PYTHONPATH", "")
-    py_path = f"{csr_home}{os.pathsep}{prev_py}" if prev_py else csr_home
     del state
     res = run_logged_command(
         cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
-        env_overrides={"PYTHONPATH": py_path}, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
+        env_overrides=env, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
     return (True, "", str(res.log_path)) if res.returncode == 0 else (
         False, f"CSR resolve-comments failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)

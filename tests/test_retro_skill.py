@@ -24,7 +24,7 @@ class FactoryRetroSkillTests(unittest.TestCase):
     def test_skill_enforces_inverted_trust_pyramid_top3_and_readonly_handoff(self) -> None:
         text = RETRO_SKILL.read_text(encoding="utf-8")
         for token in (
-            "factory.cli retro",
+            "software-factory retro",
             "Top 3",
             "倒置信任金字塔",
             "只读",

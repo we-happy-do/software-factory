@@ -18,7 +18,7 @@ from factory import repo_identity
 from factory.cmd_runner import clean_subprocess_env, run_logged_command
 from factory.repo_identity import GitError, repo_git_admin_lock, run_git_network_with_retry
 from factory.repo_identity import check_git_credential_for_host as check_git_credential_for_host
-from factory.store import ensure_factory_excluded
+from factory.store import ensure_factory_excluded, link_local_skills
 
 _SAFE_ENV_SUFFIXES: tuple[str, ...] = (".example", ".sample")
 _WILDCARDS: frozenset[str] = frozenset({"*", "?", "["})
@@ -185,12 +185,12 @@ def prepare_worktree(
     if on_worktree is not None:
         on_worktree(workspace)
     ensure_factory_excluded(wt)
-    if sync_skills_script is not None:
-        script = Path(sync_skills_script).expanduser().resolve()
-        if not script.is_file():
-            raise GitError(f"sync_skills_script not found: {script}")
+    script = Path(sync_skills_script).expanduser().resolve() if sync_skills_script else None
+    if script and script.is_file():
         sync_cmd = [str(script), "--repo", str(wt)] if os.access(script, os.X_OK) else ["bash", str(script), "--repo", str(wt)]
         _run_setup_command(sync_cmd, wt, log_dir, "sync-skills.log")
+    elif created_by_factory:
+        link_local_skills(resolved_root, wt)
     for idx, raw_cmd in enumerate(workspace_setup, start=1):
         _run_setup_command(list(raw_cmd), wt, log_dir, f"workspace-setup-{idx}.log")
     return workspace

@@ -111,7 +111,7 @@ def _stage_specific_contract(
     if stage == State.REVIEWING:
         intent_file_arg = shlex.quote(intake.design.spec_path.strip())
         return [
-            f"- 针对 PR #{state.pr_number}（head_sha={state.head_sha or 'unknown'}）完整执行 CSR 图增强两阶段审查（CSR 路径：`{repo_cfg.csr_home}`）；调用 `code-swarm-review preflight` 时必须传入 `--intent-file {intent_file_arg}`，将冻结设计稿作为业务诉求注入 CSR。",
+            f"- 针对 PR #{state.pr_number}（head_sha={state.head_sha or 'unknown'}）完整执行 CSR 图增强两阶段审查（优先使用 CSR 目录 `{repo_cfg.csr_home}`，目录不存在时使用 PATH 中的 `code-swarm-review`）；调用 `code-swarm-review preflight` 时必须传入 `--intent-file {intent_file_arg}`，将冻结设计稿作为业务诉求注入 CSR。",
             "- 完成后将 `csr_run_dir`、`final_json_path`、`publish_json_path` 写入 `result_path` 退出；若确需人工决策（如发布权限受限），写 `status: \"needs_human\"` 与 `needs_human_reason` 退出；严禁直接合并或改写分支提交。",
         ]
     if stage == State.RESOLVING:
@@ -122,7 +122,7 @@ def _stage_specific_contract(
         )
         skill_line = (
             f"- 严格遵循所配 CSR 评论处理技能与 `receiving-code-review` / `test-driven-development` 纪律"
-            f"（CSR 路径：`{repo_cfg.csr_home}`）；按上游技能用 `fetch-comments --pr <ref> --repo-root <root>` 拉取评论，"
+            f"（优先使用 CSR 目录 `{repo_cfg.csr_home}`，目录不存在时使用 PATH 中的 `code-swarm-review`）；按上游技能用 `fetch-comments --pr <ref> --repo-root <root>` 拉取评论，"
             "依据本轮审查结果筛选阻塞项并保持原 `item_id` 与后续分诊文件一致。"
         )
         if auto_resolve:

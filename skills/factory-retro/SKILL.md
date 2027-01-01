@@ -8,7 +8,7 @@ description: Use when 需要基于 software-factory 近期真实返工、人工�
 ## 定位与红线
 
 - **默认简体中文沟通**（命令、路径、JSON 字段与代码标识符保持原格式）。
-- **严格只读**：本 Skill 仅聚合证据并输出护栏升级提案；**严禁**在复盘阶段擅自改码、修改 `.csr/rules.md`、`AGENTS.md` 或任何仓库文件；**严禁**直接执行 `factory.cli resume`、`abort` 或写入任何缓存文件。
+- **严格只读**：本 Skill 仅聚合证据并输出护栏升级提案；**严禁**在复盘阶段擅自改码、修改 `.csr/rules.md`、`AGENTS.md` 或任何仓库文件；**严禁**直接执行 `software-factory resume`、`abort` 或写入任何缓存文件。
 - **人工拍板后经 `factory-deliver` 落地**：所有护栏升级提案必须等待用户明确拍板，获批项再通过 `factory-deliver` 投递独立小 run 落地。
 
 ## 标准复盘流程
@@ -17,10 +17,12 @@ description: Use when 需要基于 software-factory 近期真实返工、人工�
 
 执行只读聚合命令获取时间窗内的基线、返工热点与人工介入账本（默认近 7 天、覆盖全部已登记仓）：
 
+优先使用全局命令 `software-factory`。仓内开发时可将命令前缀替换为 `PYTHONPATH=~/code/software-factory python3 -m factory.cli`。
+
 ```bash
-PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --all --days 7
+software-factory retro --all --days 7
 # 或聚焦单仓：
-PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --days 7
+software-factory retro --repo <repo> --days 7
 ```
 
 若返回 `partial: true`，如实向用户提示 `warnings`（损坏或缺失时间戳的 run 已宽容跳过，不臆测数据）。
