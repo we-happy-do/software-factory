@@ -347,8 +347,13 @@ class TestStoreAndLocking(unittest.TestCase):
             self.assertEqual(content_after.count(EXCLUDE_BEGIN_MARKER), 1)
             self.assertEqual(content_after.count(EXCLUDE_END_MARKER), 1)
 
+            partial = tmp_path / "partial"
+            _init_git_repo(partial)
+            (partial / ".gitignore").write_text(".factory/\n", encoding="utf-8")
+            ensure_factory_excluded(partial)
+
             # Runtime artifacts must stay out of both status and staging.
-            for repo_path in (main_repo, worktree_dir):
+            for repo_path in (main_repo, worktree_dir, partial):
                 for directory in (".factory", ".csr", ".worktrees"):
                     probe = repo_path / directory / "runs" / "r1" / "state.json"
                     probe.parent.mkdir(parents=True, exist_ok=True)
@@ -361,12 +366,12 @@ class TestStoreAndLocking(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(status.stdout.strip(), "")
+                self.assertEqual(status.stdout.strip(), "A  .gitignore" if repo_path == partial else "")
 
-            # Second repo where .gitignore already ignores .factory/ must skip info/exclude
+            # Full external coverage needs no managed block.
             ignored_repo = tmp_path / "ignored-repo"
             _init_git_repo(ignored_repo)
-            (ignored_repo / ".gitignore").write_text(".factory/\n", encoding="utf-8")
+            (ignored_repo / ".gitignore").write_text(".factory/\n.csr/\n.worktrees/\n", encoding="utf-8")
             self.assertFalse(ensure_factory_excluded(ignored_repo))
 
             ignored_exclude = ignored_repo / ".git" / "info" / "exclude"

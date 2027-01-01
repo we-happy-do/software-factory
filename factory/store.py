@@ -214,8 +214,11 @@ def ensure_factory_excluded(repo_root: Path, *, skill_path: str | None = None) -
             _write_text_atomic(exclude_path, f"{existing}\n{pattern}\n")
             return True
 
-        ignore_source = _check_ignore_source(resolved_root, ".factory/probe")
-        if ignore_source is not None and ignore_source != exclude_path.resolve():
+        for directory in _MANAGED_EXCLUDE_ENTRIES:
+            source = _check_ignore_source(resolved_root, directory)
+            if source is None or source == exclude_path.resolve():
+                break
+        else:
             return False
 
         updated = _upsert_managed_exclude_block(existing)
