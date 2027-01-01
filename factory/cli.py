@@ -29,6 +29,7 @@ from factory import (
     queue_relay,
     queue_relay_helpers,
     repo_registry,
+    retro,
     watchdog,
 )
 from factory.cli_stubs import StubRunner, StubSCM
@@ -468,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code and emitting compact JSON stdout."""
     try:
         args = build_parser().parse_args(argv)
-        direct = {"overview": overview.run_overview, "doctor": _cmd_doctor}
+        direct = {"overview": overview.run_overview, "doctor": _cmd_doctor, "retro": retro.run_retro}
         if args.command in direct:
             rc, payload = direct[args.command](args)
             _emit_json(payload)

@@ -120,12 +120,14 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli resume --run <run_dir>
 - **`abort`**：协同停止监督进程、worker 与归属确证的活跃 Agent，归档专属工作区、清理工厂自建 worktree、**保留外部 worktree**，并接力拉起无依赖就绪任务。
 - **`retry-cleanup`**：仅用于 `MERGED`/`ABORTED` 收尾未完成时。执行前须先检查并备份工厂自建 worktree 中的未提交改动与未跟踪文件（会强制删除自建 worktree，外部 worktree 始终保留），核查 `logs/paseo-cleanup.log` 与 `archive_status` 后执行；只重试清理，不重派或合入。
 - **`watchdog`**：宿主机重启或监督进程失活时幂等巡检失联活跃任务。定期巡检推荐使用仓内受管 systemd 用户级单元 `scripts/systemd/software-factory-watchdog.service` 与 `scripts/systemd/software-factory-watchdog.timer`（安装与限制见 [scripts/systemd/README.md](../../scripts/systemd/README.md)），非 systemd 环境可选 `cron`（二者勿同时启用，详见 [验证与 CI Wiki](../../docs/wiki/verification-and-ci.md#4-宿主机定期死进程巡检可选-watchdog-集成)）。
+- **`retro`**：只读聚合近 N 天跨仓/单仓返工基线、高频缺陷与人工介入/豁免账本，完整复盘与护栏升级流程见 [factory-retro](../factory-retro/SKILL.md)。
 
 ```bash
 PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> --reason "<abort reason>"
 PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --repo <repo_name_or_path> --dry-run
+PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --all --days 7
 ```
 
 ### 4. `[factory-notify]` 异步回调与原样双表汇报纪律

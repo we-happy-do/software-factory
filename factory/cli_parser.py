@@ -50,6 +50,12 @@ def register_commands(parser: argparse.ArgumentParser) -> None:
     wd_grp.add_argument("--all", action="store_true")
     p_wd.add_argument("--config", default=None)
     p_wd.add_argument("--dry-run", action="store_true")
+    p_retro = sub.add_parser("retro", help="只读聚合近期返工与人工介入复盘数据", allow_abbrev=False)
+    retro_scope = p_retro.add_mutually_exclusive_group(required=False)
+    retro_scope.add_argument("--repo", metavar="NAME_OR_ROOT", default=None)
+    retro_scope.add_argument("--all", action="store_true")
+    p_retro.add_argument("--days", type=int, default=7)
+    p_retro.add_argument("--config", default=None)
     qsub = sub.add_parser("queue", help="Inspect, enqueue, or dispatch cross-repo DAG queue").add_subparsers(dest="queue_command", required=True)
     for qname, qhelp, qargs in (
         ("status", "Show global or per-repo queue status", (("--repo", {"default": None}), ("--config", {"default": None}))),

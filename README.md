@@ -44,7 +44,7 @@ python3 scripts/install_hooks.py
 
 ### 标准调用入口
 
-所有 CLI 子命令均输出紧凑 JSON（`<= 30` 行），详细命令日志统一落盘在 `<run_dir>/logs/`；前台交互规程详见 [skills/factory-deliver/SKILL.md](./skills/factory-deliver/SKILL.md)，冻结或开发前的轻量反过度设计减法审查可按需使用 [skills/factory-simplify/SKILL.md](./skills/factory-simplify/SKILL.md)。
+所有 CLI 子命令均输出紧凑 JSON（`<= 30` 行），详细命令日志统一落盘在 `<run_dir>/logs/`；前台交互规程详见 [skills/factory-deliver/SKILL.md](./skills/factory-deliver/SKILL.md)，冻结或开发前的轻量反过度设计减法审查可按需使用 [skills/factory-simplify/SKILL.md](./skills/factory-simplify/SKILL.md)，周期性只读复盘与护栏升级可按需使用 [skills/factory-retro/SKILL.md](./skills/factory-retro/SKILL.md)。
 
 ```bash
 # 查看命令帮助与环境健康诊断
@@ -70,6 +70,10 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli abort --run <run_dir> 
 PYTHONPATH=~/code/software-factory python3 -m factory.cli retry-cleanup --run <run_dir>
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all
 PYTHONPATH=~/code/software-factory python3 -m factory.cli watchdog --all --dry-run
+
+# 周期性只读复盘聚合（返工基线、高频缺陷与人工介入/豁免账本）
+PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --all --days 7
+PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --days 7
 ```
 
 - 可选宿主机定时巡检（用户级 systemd 定时器）：参见 [scripts/systemd/software-factory-watchdog.service](./scripts/systemd/software-factory-watchdog.service)、[scripts/systemd/software-factory-watchdog.timer](./scripts/systemd/software-factory-watchdog.timer) 与安装排障手册 [scripts/systemd/README.md](./scripts/systemd/README.md)。
