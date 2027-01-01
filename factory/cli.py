@@ -139,7 +139,7 @@ def _validate_raw_intake(raw: dict[str, Any]) -> None:
     for key in ("target_repo", "design", "source", "overrides"):
         if key in raw and (key == "overrides" or raw[key] is not None) and not isinstance(raw[key], dict):
             raise _CliError("INVALID_INTAKE", f"Intake field '{key}' must be a JSON object")
-    for key in ("summary", "risk_tier", "created_at"):
+    for key in ("summary", "created_at"):
         if key in raw and raw[key] is not None and not isinstance(raw[key], str):
             raise _CliError("INVALID_INTAKE", f"Intake field '{key}' must be a string")
     if "ui_touched" in raw and raw["ui_touched"] is not None and not isinstance(raw["ui_touched"], bool):
@@ -211,7 +211,6 @@ def _cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         source=models.IntakeSource.from_dict(raw["source"]) if isinstance(raw.get("source"), dict) else models.IntakeSource(),
         target_repo=models.TargetRepoRef(name=repo_name, root=str(repo_root), base_branch=base_branch),
         summary=args.summary if args.summary is not None else str(raw.get("summary") or ""),
-        risk_tier=args.risk_tier if args.risk_tier is not None else str(raw.get("risk_tier") or "tier_a"),
         ui_touched=True if args.ui_touched else bool(raw.get("ui_touched", False)),
         acceptance_criteria=list(args.acceptance) if args.acceptance else list(raw.get("acceptance_criteria") or []),
         depends_on=list(merged_deps),

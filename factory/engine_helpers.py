@@ -332,7 +332,7 @@ def render_pr_body(intake: IntakeSpec, state: RunState, section: str) -> str:
         "## Summary", intake.summary or intake.title, "",
         "## Acceptance Criteria", criteria, "",
         "## Factory Metadata",
-        f"- Run ID: `{intake.run_id}`", f"- Risk Tier: `{intake.risk_tier}`", f"- Branch: `{state.branch or ''}`",
+        f"- Run ID: `{intake.run_id}`", f"- Branch: `{state.branch or ''}`",
     ]
     if section:
         lines.extend(["", section])

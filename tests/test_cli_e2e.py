@@ -198,8 +198,6 @@ child.wait()
                     "Add feature X",
                     "--summary",
                     "Summary for feature X",
-                    "--risk-tier",
-                    "tier_b",
                     "--ui-touched",
                     "--acceptance",
                     "Criterion 1",
@@ -219,7 +217,6 @@ child.wait()
             self.assertEqual(_run_git(repo_dir, "status", "--porcelain"), "")
 
             intake = RunStore(run_dir).load_intake()
-            self.assertEqual(intake.risk_tier, "tier_b")
             self.assertTrue(intake.ui_touched)
             self.assertEqual(intake.acceptance_criteria, ["Criterion 1", "Criterion 2"])
 
@@ -264,7 +261,6 @@ child.wait()
                         },
                         "title": "Fix issue #42",
                         "summary": "Triggered from GitHub issue",
-                        "risk_tier": "tier_a",
                         "ui_touched": False,
                         "acceptance_criteria": ["Issue #42 resolved"],
                         "design": {
@@ -770,23 +766,23 @@ child.wait()
                 self.assertFalse((repo_dir / ".factory").exists())
                 self.assertFalse((tmp_path / "outside").exists())
 
-            # Invalid risk_tier or missing --use-existing-worktree fails before creating run dir
-            bad_tier_intake = tmp_path / "intake-bad-tier.json"
-            bad_tier_intake.write_text(
+            # Invalid source.type or missing --use-existing-worktree fails before creating run dir
+            bad_source_intake = tmp_path / "intake-bad-source.json"
+            bad_source_intake.write_text(
                 json.dumps(
                     {
-                        "run_id": "bad-tier-run",
+                        "run_id": "bad-source-run",
+                        "source": {"type": "unknown_bot"},
                         "target_repo": {"name": "sec-repo", "root": str(repo_dir), "base_branch": "main"},
-                        "title": "Bad tier",
-                        "risk_tier": "tier_z",
+                        "title": "Bad source",
                     }
                 ),
                 encoding="utf-8",
             )
-            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_tier_intake)])
+            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_source_intake)])
             self.assertNotEqual(rc_t, 0)
             self.assertFalse(out_t["ok"])
-            self.assertFalse((repo_dir / ".factory" / "runs" / "bad-tier-run").exists())
+            self.assertFalse((repo_dir / ".factory" / "runs" / "bad-source-run").exists())
 
             rc_wt, out_wt, _ = _invoke_cli(
                 [
@@ -802,6 +798,36 @@ child.wait()
             self.assertNotEqual(rc_wt, 0)
             self.assertEqual(out_wt["error_code"], "WORKTREE_NOT_FOUND")
             self.assertFalse((repo_dir / ".factory" / "runs").exists())
+
+    def test_cli_init_ignores_legacy_risk_tier_and_rejects_removed_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-cli-legacy-tier-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "legacy-tier-repo")
+
+            rc_flag, _out_flag, _ = _invoke_cli(
+                ["init", "--repo", str(repo_dir), "--title", "Removed flag", "--risk-tier", "tier_a"]
+            )
+            self.assertNotEqual(rc_flag, 0)
+
+            legacy_tier_intake = tmp_path / "intake-legacy-tier.json"
+            legacy_tier_intake.write_text(
+                json.dumps(
+                    {
+                        "run_id": "legacy-tier-run",
+                        "target_repo": {"name": "legacy-tier-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "title": "Legacy tier intake",
+                        "risk_tier": "tier_b",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(legacy_tier_intake)])
+            self.assertEqual(rc_t, 0, out_t)
+            self.assertTrue(out_t["ok"])
+            legacy_run_dir = repo_dir / ".factory" / "runs" / "legacy-tier-run"
+            self.assertTrue((legacy_run_dir / "intake.json").is_file())
+            stored_intake = json.loads((legacy_run_dir / "intake.json").read_text(encoding="utf-8"))
+            self.assertNotIn("risk_tier", stored_intake)
 
     def test_cli_run_passes_sync_skills_script_in_non_stub_mode(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-cli-sync-script-") as tmp:
@@ -1084,7 +1110,7 @@ child.wait()
 
             # 1. freeze rejects empty / comment-only design
             rc_init, out_init, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Incomplete design test", "--risk-tier", "tier_b"]
+                ["init", "--repo", str(repo_dir), "--title", "Incomplete design test"]
             )
             self.assertEqual(rc_init, 0, out_init)
             run_dir = Path(str(out_init["run_dir"]))
@@ -1106,7 +1132,6 @@ child.wait()
                         "run_id": "prefrozen-empty",
                         "target_repo": {"name": "guard-repo", "root": str(repo_dir), "base_branch": "main"},
                         "title": "Pre-frozen empty",
-                        "risk_tier": "tier_b",
                         "design": {
                             "spec_path": str(comment_only),
                             "frozen": True,
@@ -1136,8 +1161,6 @@ child.wait()
                     str(repo_dir),
                     "--title",
                     "Preserve design on failed freeze",
-                    "--risk-tier",
-                    "tier_b",
                     "--design-file",
                     str(valid_design),
                 ]

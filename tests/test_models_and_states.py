@@ -267,7 +267,6 @@ class TestModelsAndProtocols(unittest.TestCase):
             ),
             title="Add filter preset",
             summary="Allow users to save and switch filter presets.",
-            risk_tier="tier_a",
             ui_touched=True,
             acceptance_criteria=["1280x800 toolbar fits cleanly", "Persists across refresh"],
             design=DesignRef(
@@ -296,10 +295,19 @@ class TestModelsAndProtocols(unittest.TestCase):
         with self.assertRaises(ValueError):
             IntakeSpec.from_dict(bad_source)
 
-        bad_tier = spec.to_dict()
-        bad_tier["risk_tier"] = "tier_z"
-        with self.assertRaises(ValueError):
-            IntakeSpec.from_dict(bad_tier)
+    def test_intake_spec_drops_risk_tier_and_ignores_legacy_field(self) -> None:
+        from factory import models
+
+        self.assertFalse(hasattr(models, "VALID_RISK_TIERS"))
+        spec = self._sample_intake()
+        self.assertFalse(hasattr(spec, "risk_tier"))
+        self.assertNotIn("risk_tier", spec.to_dict())
+
+        legacy = spec.to_dict()
+        legacy["risk_tier"] = "tier_b"
+        restored = IntakeSpec.from_dict(legacy)
+        self.assertEqual(restored, spec)
+        self.assertFalse(hasattr(restored, "risk_tier"))
 
     def test_intake_spec_depends_on_validation(self) -> None:
         spec = self._sample_intake()

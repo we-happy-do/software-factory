@@ -20,7 +20,6 @@ _VERIFY_SUBSTEP_VALUES: frozenset[str] = frozenset(s.value for s in VerifySubste
 
 VALID_INTAKE_SOURCE_TYPES: frozenset[str] = frozenset({"conversation", "github_issue", "scheduled_audit", "custom"})
 MANAGEMENT_MODES = ("conversation", "project")
-VALID_RISK_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"squash", "merge", "rebase"})
 DEFAULT_PASEO_NOTIFY_EVENTS = ("WAITING_HUMAN", "ESCALATED", "MERGED", "PROGRESS")
 VALID_PASEO_NOTIFY_EVENTS: frozenset[str] = frozenset((*DEFAULT_PASEO_NOTIFY_EVENTS, "PR_OPENED", "HEARTBEAT"))
@@ -71,7 +70,6 @@ class IntakeSpec(SerializableModel):
     summary: str
     design: DesignRef
     schema_version: int = 1
-    risk_tier: str = "tier_a"
     ui_touched: bool = False
     acceptance_criteria: list[str] = field(default_factory=list)
     depends_on: list[str] = field(default_factory=list)
@@ -88,8 +86,6 @@ class IntakeSpec(SerializableModel):
             raise ValueError("IntakeSpec.target_repo.name and root must be non-empty")
         if not self.title.strip():
             raise ValueError("IntakeSpec.title must be non-empty")
-        if self.risk_tier not in VALID_RISK_TIERS:
-            raise ValueError(f"Unsupported IntakeSpec.risk_tier: {self.risk_tier!r}")
         if not self.design.spec_path.strip():
             raise ValueError("IntakeSpec.design.spec_path must be non-empty")
         if self.overrides.merge_method is not None and self.overrides.merge_method not in VALID_MERGE_METHODS:

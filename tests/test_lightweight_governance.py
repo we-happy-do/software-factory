@@ -33,7 +33,7 @@ from tests.test_engine_e2e import StubRunner, StubSCM
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_intake(risk_tier: str = "tier_a") -> IntakeSpec:
+def _make_intake() -> IntakeSpec:
     return IntakeSpec(
         run_id="20261231-000001-lightweight-0001",
         created_at="2026-12-31T00:00:01Z",
@@ -42,7 +42,6 @@ def _make_intake(risk_tier: str = "tier_a") -> IntakeSpec:
         title="精简测试任务",
         summary="验证轻量化治理契约",
         design=DesignRef(spec_path="/tmp/demo/.factory/runs/r1/design.md", frozen=True, frozen_by="human"),
-        risk_tier=risk_tier,
         acceptance_criteria=["单测全绿"],
     )
 
@@ -60,7 +59,7 @@ def _make_cfg(stage_timeout_sec: int = 1800) -> RepoConfig:
 class LightweightGovernanceTests(unittest.TestCase):
     def test_implementing_default_drops_sdd_and_adds_anti_overengineering_constraints(self) -> None:
         cfg = _make_cfg()
-        intake = _make_intake("tier_a")
+        intake = _make_intake()
         state = RunState(run_id=intake.run_id, repo_name="demo", state=State.IMPLEMENTING)
 
         impl_brief = render_stage_brief(
@@ -146,7 +145,7 @@ class LightweightGovernanceTests(unittest.TestCase):
             head_sha = current_head_sha(repo)
             run_dir = repo / ".factory/runs/r-rev-human"
             store = RunStore(run_dir)
-            intake = _make_intake("tier_a")
+            intake = _make_intake()
             intake.run_id = "r-rev-human"
             intake.target_repo.root = str(repo)
             store.save_intake(intake)
@@ -235,4 +234,26 @@ class LightweightGovernanceTests(unittest.TestCase):
         self.assertIn("防粗心", agents_text)
         self.assertIn("防内鬼", agents_text)
         self.assertIn("防内鬼", skill_text)
-        self.assertIn("默认 `tier_a`", skill_text)
+        self.assertNotIn("--risk-tier", skill_text)
+        self.assertNotIn("tier_a", skill_text)
+        self.assertNotIn("tier_b", skill_text)
+
+    def test_brief_and_pr_body_omit_risk_tier(self) -> None:
+        from factory.engine_helpers import render_pr_body
+
+        cfg = _make_cfg()
+        intake = _make_intake()
+        state = RunState(run_id=intake.run_id, repo_name="demo", state=State.IMPLEMENTING, branch="factory/r1")
+        brief = render_stage_brief(
+            stage=State.IMPLEMENTING,
+            substep=None,
+            intake=intake,
+            state=state,
+            repo_cfg=cfg,
+            result_path="/tmp/run/results/implementing-r1.json",
+        )
+        self.assertNotIn("Risk Tier", brief)
+        self.assertIn("- **UI Touched**: `False`", brief)
+
+        pr_body = render_pr_body(intake, state, "")
+        self.assertNotIn("Risk Tier", pr_body)

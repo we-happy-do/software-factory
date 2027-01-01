@@ -25,7 +25,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
 
 软件工厂是工作流润滑剂，所有任务走统一极简单主线（简明 `design.md` → 后台 `IMPLEMENTING` 按需规划与更新 Wiki → `VERIFYING` → PR → CSR 审查 → CI → 自动合入）。
 
-1. **对齐要素**：与用户确认 `--repo`、`--title`、`--summary`、`--risk-tier`（**默认 `tier_a`**，仅涉及核心数据损坏、安全凭据边界或核心状态机破坏时升 `tier_b` 并说明理由）、是否涉及 UI（`--ui-touched`）及可验证的 `--acceptance`。
+1. **对齐要素**：与用户确认 `--repo`、`--title`、`--summary`、是否涉及 UI（`--ui-touched`）及可验证的 `--acceptance`。
    - **治理红线与小步快跑**：本机工具按“防粗心/防回归”设计，不引入零信任防内鬼/防自批重型协议或跨仓臆测框架；大需求拆分为 2–4 个正交、可独立验收的小 PR，避免无谓串行。
 2. **简明设计落盘与 `init` 前确认**：核对代码后起草设计方案（要解决的问题、最小改动面、不做项与验收标准，非空正文即放行，不强卡固定标题模板）。在执行 `init` 之前，**主动向用户确认一次是否需要先调用 `factory-simplify` 做只读减法审查**（完全可选，用户跳过时直接继续 `init` / `freeze`；先瘦身定型再 `init` 可避免 `intake.json` 固化的标题/验收标准与瘦身后的 `design.md` 冲突）。确认定型后，必要时先执行 `doctor` 自检，再 `init` 将设计落盘至 `<run_dir>/design.md`：
 
@@ -35,7 +35,6 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli init \
   --repo <repo_name_or_path> \
   --title "<concise title>" \
   --summary "<concise summary>" \
-  --risk-tier tier_a \
   --acceptance "<acceptance criterion>" \
   --design-file <path/to/design.md>
 ```
