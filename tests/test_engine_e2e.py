@@ -2521,8 +2521,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
                 nxt = engine._handle_reviewing(intake, state)
-                self.assertEqual(scm.pr_status_calls, 1)
-                self.assertEqual(nxt.state, State.REVERIFYING)
+                self.assertEqual(nxt.state, State.ESCALATED)
+                self.assertEqual(nxt.escalation.code, "REVIEW_GATE_CONFLICT")
+                self.assertEqual(scm.pr_status_calls, 2)
                 self.assertIsNone(nxt.active_agent)
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
 
@@ -3532,7 +3533,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             engine_b = FactoryEngine(store, repo_cfg, StubRunner(_handle_prereview), scm_b, sleep_fn=lambda _: None)
             final_b = engine_b.run_until_pause()
             self.assertEqual(final_b.state, State.MERGED)
-            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_b.history), 1)
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_b.history), 0)
             self.assertEqual(final_b.conflict_review_compensations, 0)
             self.assertIsNone(final_b.pending_conflict_review_compensation)
 
