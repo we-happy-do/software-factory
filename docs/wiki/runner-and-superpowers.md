@@ -100,7 +100,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
   - **Git 远端网络瞬态重试**：`repo_identity.fetch_and_check_base_included`、`git_ops` 的远端 `fetch`/非删除 `push`、验证前与清理时的 `ls-remote --heads` 探测及 `queue_store.fast_forward_main_repo` 统一经 `run_git_network_with_retry` 在瞬态 TLS/EOF/连接错误或超时时做最多 2 次短退避重试（默认 `1s`/`2s`），非网络错误（如鉴权失败、`non-fast-forward`）立即失败不重试。
 ### 会话总览与项目视图
 
-`overview` 只读枚举已登记主仓。默认按发起会话精确过滤，缺少身份时提示指定 `--repo` 或 `--all`，不猜测项目。指定项目或全局查询需用户明确要求。`--pending` 查看待处理任务，`--history` 包括历史，`--budgets` 列出五项额度。发起会话保持不变，改绑和关闭只影响收件人。同名任务以项目和运行目录区分。
+`overview` 只读枚举已登记主仓。默认按发起会话精确过滤，缺少身份时提示指定 `--repo` 或 `--all`，不猜测项目。指定项目或全局查询需用户明确要求。`--pending` 查看待处理任务，`--history` 包括历史，`--budgets` 列出四项额度。发起会话保持不变，改绑和关闭只影响收件人。同名任务以项目和运行目录区分。
 
 配置 `notifications.management_mode` 支持 `conversation` 和 `project`。前者是新任务默认值，消息先列主体，后者先列项目工作区定位。旧状态没有该字段时按项目展示。顶层 `management_mode` 在同一层配置中优先。阶段归档独立配置 `runner.archive_agent_on_done`，默认为 `false`。初始化可用 `--management-mode`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖，旧任务未保存归档选项时使用恢复时生效的仓库配置。恢复前请核对归档开关，升级后启用归档也会影响旧任务的后续阶段。切换视图不迁移任务。
 
@@ -133,7 +133,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 - `origin_agent_id`（不可变发起归属）与 `caller_agent_id`（可选回调目标）的捕获、保留与覆写规则见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#5-resume-语义与并发安全)。
 
-前台以简体中文只读汇报，按 `status --run` 的 `progress.summary`、`progress.tables` 与 `progress.limits_source` 同口径原样展示两张表：进度表 `| 环节 | 当前进展 |` 与五项额度表 `| 轮次额度 | 已用 / 有效上限 |`（固定列全 `开发返工`、`审查返工`、`本地修复`、`CI 修复`、`变基`，含零消耗项与人工追加/已结算冲突补偿，受 1500 字符限制）。关键步骤通知覆盖持久化状态转换，`WAITING_HUMAN`/`ESCALATED` 须先只读核查证据再等人工决策，`PROGRESS`/`PR_OPENED`/`MERGED` 汇报后无需拍板；故障不改交付结果，日志见 `<run_dir>/logs/notify.log`。完整开 PR 前/后双表样例、认领去重与轮次计算细节见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#6-交付熔断报告与-paseo-异步回调通知)。
+前台以简体中文只读汇报，按 `status --run` 的 `progress.summary`、`progress.tables` 与 `progress.limits_source` 同口径原样展示两张表：进度表 `| 环节 | 当前进展 |` 与四项额度表 `| 轮次额度 | 已用 / 有效上限 |`（固定列全 `开发返工`、`审查返工`、`本地修复`、`CI 修复`，含零消耗项与人工追加/已结算冲突补偿，受 1500 字符限制）。关键步骤通知覆盖持久化状态转换，`WAITING_HUMAN`/`ESCALATED` 须先只读核查证据再等人工决策，`PROGRESS`/`PR_OPENED`/`MERGED` 汇报后无需拍板；故障不改交付结果，日志见 `<run_dir>/logs/notify.log`。完整开 PR 前/后双表样例、认领去重与轮次计算细节见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#6-交付熔断报告与-paseo-异步回调通知)。变基只记入进度表。沿用审查时，变基后复验通过即进入远端 CI。
 
 ### 工作区引导与环境诊断
 

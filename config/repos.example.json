@@ -49,7 +49,6 @@
       "max_conflict_review_compensations": 3,
       "max_local_fix_rounds": 2,
       "max_ci_fix_rounds": 2,
-      "max_rebase_rounds": 2,
       "ci_poll_interval_sec": 20,
       "ci_timeout_sec": 1800,
       "brief_max_bytes": 12000

@@ -122,7 +122,7 @@ class ProgressTests(unittest.TestCase):
             name="test", root="/tmp/test",
             budgets=BudgetsConfig(
                 max_dev_fix_rounds=2, max_review_rounds=3, max_local_fix_rounds=4,
-                max_ci_fix_rounds=5, max_rebase_rounds=6,
+                max_ci_fix_rounds=5,
             ),
         )
         state = machine.escalate(
@@ -134,7 +134,7 @@ class ProgressTests(unittest.TestCase):
         state.conflict_review_compensations = 1
         state.pending_conflict_review_compensation = PendingConflictReviewCompensation(1, "old", "merge")
         before = state.to_dict()
-        self.assertEqual([q[2] for q in build_progress(state, cfg).quotas], [3, 5, 5, 6, 7])
+        self.assertEqual([q[2] for q in build_progress(state, cfg).quotas], [3, 5, 5, 6])
         self.assertEqual(state.to_dict(), before)
 
     def test_review_budget_stop_preserves_blocked_round_after_resume(self):
@@ -219,6 +219,54 @@ class ProgressTests(unittest.TestCase):
         self.assertIn(("最终合入", "⏳ 待完成"), rows)
         self.assertNotIn("重新审查", dict(rows))
 
+    def test_pre_review_rebase_is_visible_without_skipping_review(self):
+        pending = machine.on_merge_behind_rebased(self.start_review(), repo_cfg=self.cfg, head_sha="new")
+        done = machine.on_reverify_done(pending, passed=True, repo_cfg=self.cfg, head_sha="new")
+        rows = build_progress(done, self.cfg).rows
+        self.assertIn(("变基", "✅ 已完成"), rows)
+        self.assertIn(("变基后复验", "✅ 通过"), rows)
+        self.assertEqual(done.state, State.REVIEWING)
+
+    def test_review_carryover_and_fallback(self):
+        state = machine.on_ci_result(self.review(self.start_review()), ci_status=CIStatus("old", "SUCCESS"), repo_cfg=self.cfg)
+        pending = machine.on_merge_behind_rebased(state, repo_cfg=self.cfg, head_sha="new", preserve_review=True)
+        self.assertFalse(pending.last_review_merge_allowed)
+        rows = build_progress(pending, self.cfg).rows
+        self.assertIn(("第一轮审查", "✅ 通过"), rows)
+        self.assertNotIn("重新审查", dict(rows))
+        self.assertTrue(any(label == "远端 CI" and "失效" in text for label, text in rows))
+        ci = machine.on_reverify_done(RunState.from_dict(pending.to_dict()), passed=True, repo_cfg=self.cfg, head_sha="new")
+        self.assertEqual(ci.state, State.CI_WAITING)
+        self.assertIsNone(ci.review_carryover_head_sha)
+        self.assertEqual(select_event(ci, self.cfg), "PROGRESS")
+        self.assertIn(("变基后复验", "✅ 通过（沿用已通过审查）"), build_progress(ci, self.cfg).rows)
+        failed = machine.on_reverify_done(pending, passed=False, repo_cfg=self.cfg)
+        self.assertIn("失效", dict(build_progress(failed, self.cfg).rows)["第一轮审查"])
+        ci_failed = machine.on_ci_result(ci, ci_status=CIStatus("new", "FAILURE"), repo_cfg=self.cfg)
+        paused = machine.escalate(pending, "WORKER_CRASHED", "pause", [])
+        for retry in (machine.on_local_fix_done(failed, tree_fp="fixed"),
+                      machine.on_ci_fix_done(ci_failed, tree_fp="fixed"), machine.apply_resume(paused, self.cfg)):
+            self.assertIsNone(retry.review_carryover_head_sha)
+            self.assertEqual(machine.on_reverify_done(retry, passed=True, repo_cfg=self.cfg, head_sha="fixed").state, State.REVIEWING)
+        drift = machine.on_reverify_done(pending, passed=True, repo_cfg=self.cfg, head_sha="other")
+        self.assertEqual(drift.state, State.REVIEWING)
+        self.assertIn("失效", dict(build_progress(drift, self.cfg).rows)["第一轮审查"])
+        for changed in (replace(state, last_review_head_sha="stale"), replace(state, last_review_merge_allowed=False),
+                        replace(state, last_review_blocking_fps=["fp"]), replace(state, state=State.REVIEWING),
+                        replace(state, history=[{"accept_review": True, "head_sha": "old"}])):
+            retry = machine.on_merge_behind_rebased(changed, repo_cfg=self.cfg, head_sha="new", preserve_review=True)
+            self.assertIsNone(retry.review_carryover_head_sha)
+
+    def test_legacy_budget_resume(self):
+        cfg = RepoConfig.from_dict(dict(self.cfg.to_dict(), budgets={"max_rebase_rounds": 0}))
+        paused = machine.escalate(RunState("r", "test", State.MERGING), "BUDGET_EXHAUSTED", "rebase_rounds limit reached", [])
+        old = RunState.from_dict(dict(paused.to_dict(), budgets={"rebase_rounds": 3}, extra_budgets={"rebase_rounds": 1}))
+        resumed = machine.apply_resume(old, cfg)
+        self.assertEqual(resumed.state, State.MERGING)
+        self.assertNotIn("max_rebase_rounds", cfg.budgets.to_dict())
+        self.assertNotIn("rebase_rounds", resumed.budgets.to_dict())
+        self.assertEqual([q[0] for q in build_progress(resumed, cfg).quotas], ["开发返工", "审查返工", "本地修复", "CI 修复"])
+
     def test_rollback_and_resume(self):
         state = self.review(self.start_review(), score=96)
         state = machine.on_ci_result(state, ci_status=CIStatus("old", "FAILURE"), repo_cfg=self.cfg)
@@ -239,14 +287,6 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("变基后复验", rows)
         self.assertNotIn("已合入", str(rows))
 
-        no_rebases = replace(self.cfg, budgets=replace(self.cfg.budgets, max_rebase_rounds=0))
-        exhausted = machine.on_merge_behind_rebased(state, repo_cfg=no_rebases)
-        exhausted_rows = build_progress(exhausted, no_rebases).rows
-        self.assertIn("失效", dict(exhausted_rows)["第二轮审查"])
-        self.assertIn("失效", next(text for label, text in exhausted_rows if label == "远端 CI" and text.startswith("✅ 通过")))
-        for label in ("变基后复验", "重新审查", "远端 CI", "最终合入"):
-            self.assertIn((label, "⏳ 待完成"), exhausted_rows)
-
         stale = machine.escalate(state, "MERGE_GATE_STALE_BEHIND", "remote still reports BEHIND", [])
         stale_rows = dict(build_progress(stale, self.cfg).rows)
         self.assertEqual(stale_rows["第二轮审查"], "✅ 通过")
@@ -266,7 +306,7 @@ class ProgressTests(unittest.TestCase):
         limits_before = [q[2] for q in before.quotas]
         self.assertEqual(
             [q[2] - limit for q, limit in zip(build_progress(state, self.cfg).quotas, limits_before, strict=True)],
-            [0, 1, 0, 0, 0],
+            [0, 1, 0, 0],
         )
 
     def test_ci_timeout_resume_keeps_merge_label_and_resets_retry_label(self):

@@ -24,15 +24,30 @@ BUDGET_KEYS: tuple[str, ...] = (
     "review_rounds",
     "local_fix_rounds",
     "ci_fix_rounds",
-    "rebase_rounds",
 )
 
 _ESCALATION_STATE_BUDGET_MAP: dict[State, str] = {
     State.VERIFYING: "dev_fix_rounds",
     State.REVIEWING: "review_rounds",
     State.CI_WAITING: "ci_fix_rounds",
-    State.MERGING: "rebase_rounds",
 }
+
+
+def _normal_review(state: RunState) -> bool:
+    sha = state.last_review_head_sha
+    return bool(sha and sha.strip() and not state.last_review_blocking_fps
+                and not state.pending_conflict_review_compensation
+                and not any(e["head_sha"] == sha for e in extract_accept_review_events(state.history)))
+
+
+def can_preserve_review(state: RunState) -> bool:
+    return (state.state == State.MERGING and state.last_review_merge_allowed is True
+            and state.last_review_head_sha == state.head_sha and _normal_review(state))
+
+
+def can_carry_review(state: RunState, head_sha: str | None) -> bool:
+    return (state.reverify_origin == ReverifyOrigin.MERGING_REBASE and bool(head_sha and head_sha.strip())
+            and head_sha == state.review_carryover_head_sha == state.head_sha and _normal_review(state))
 
 
 def effective_budget_limit(state: RunState, repo_cfg: RepoConfig, counter: str, max_attr: str) -> int:

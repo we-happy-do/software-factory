@@ -11,7 +11,7 @@ summary: L0–L4 五层单向 DAG、外部工具收口边界、零第三方依�
 `software-factory` 采用 **前台对话冻结设计 + 零外部依赖 Python 3.10+ 后台确定性状态机（`factory/`）+ 可插拔顶层 `AgentRunner` / `SCMAdapter`** 架构：
 
 - **上下文彻底隔离**：每个需要 LLM 的后台阶段由编排器按需拉起全新顶层会话（默认经本机 `Paseo`），阶段结束即销毁上下文，绕开 depth-1 子代理嵌套限制，原生支持 Superpowers 与 `code-swarm-review`（CSR）并行子代理。
-- **确定性内核守住所有工程不变量**：状态转移、五路正交预算、`NO_PROGRESS` 熔断、确定性追加提交、`verify-pass-tree` 印章、Gist 二进制截图上传与 6 项 fail-closed 合入终检均由零依赖 Python 标准库确定性执行。
+- **确定性内核守住所有工程不变量**：状态转移、四路正交预算、`NO_PROGRESS` 熔断、确定性追加提交、`verify-pass-tree` 印章、Gist 二进制截图上传与 6 项 fail-closed 合入终检均由零依赖 Python 标准库确定性执行。
 - **不新增重型基础设施**：无独立 Web Server、无数据库、无第三方 Python 依赖；持久化基于原子 JSON 文件与 `fcntl.flock` 文件锁。
 
 ## 2. L0–L4 五层单向 DAG

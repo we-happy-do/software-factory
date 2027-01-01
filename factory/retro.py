@@ -11,7 +11,7 @@ from typing import Any
 
 from factory.models import IntakeSpec, RunState
 from factory.overview_store import iter_managed_runs
-from factory.review_budget import normalize_review_file
+from factory.review_budget import BUDGET_KEYS, normalize_review_file
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 
 _TOP_DEFECTS = 5
@@ -19,13 +19,6 @@ _TOP_RUNS = 5
 _TOP_INTERVENTIONS = 10
 _LOCAL_FIX_EVENTS: frozenset[str] = frozenset(
     {"reverify_failed_to_local_fix", "merge_conflict_to_local_fix"}
-)
-_BUDGET_KEYS: tuple[str, ...] = (
-    "dev_fix_rounds",
-    "review_rounds",
-    "local_fix_rounds",
-    "ci_fix_rounds",
-    "rebase_rounds",
 )
 
 
@@ -288,7 +281,7 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
     aborted_runs = 0
     paused_runs = 0
     first_pass_runs = 0
-    budget_totals: dict[str, int] = {k: 0 for k in _BUDGET_KEYS}
+    budget_totals: dict[str, int] = {k: 0 for k in BUDGET_KEYS}
     defect_counts: Counter[tuple[str, str]] = Counter()
     rework_runs: list[dict[str, Any]] = []
     waiting_items: list[dict[str, Any]] = []
@@ -335,7 +328,7 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
 
         b = st.budgets
         local_fix_rounds = _effective_local_fix_rounds(st)
-        for key in _BUDGET_KEYS:
+        for key in BUDGET_KEYS:
             val = local_fix_rounds if key == "local_fix_rounds" else int(getattr(b, key, 0))
             budget_totals[key] += val
 
@@ -393,7 +386,7 @@ def run_retro(args: argparse.Namespace, *, now: datetime | None = None) -> tuple
 
     avg_rounds = {
         k: (round(budget_totals[k] / total_runs, 2) if total_runs > 0 else 0.0)
-        for k in _BUDGET_KEYS
+        for k in BUDGET_KEYS
     }
     payload: dict[str, Any] = {
         "ok": True,

@@ -22,6 +22,7 @@ __all__ = [
     "fetch_and_check_base_included",
     "is_transient_git_network_error",
     "main_checkout",
+    "rebase_review_diff",
     "repo_git_admin_lock",
     "repo_identity_lock_key",
     "resolve_repo_identity",
@@ -189,6 +190,33 @@ def repo_git_admin_lock(repo_root: Path | str) -> Iterator[None]:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def rebase_review_diff(wt: Path, base_sha: str, head: str, *, before: bool) -> bytes | None:
+    """Compare full blob IDs, modes and raw path bytes against a pinned upstream."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", *args], cwd=wt, env=clean_subprocess_env(cwd=wt),
+            capture_output=True, check=True, timeout=30,
+        ).stdout
+
+    def diff(kind: str, start: str, end: str) -> bytes:
+        return git("diff", kind, "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+                   "--no-ext-diff", "-z", start, end, "--")
+
+    try:
+        anchor = base_sha
+        if before:
+            anchor = git("merge-base", head, base_sha).strip().decode("ascii")
+            upstream = set(diff("--name-only", anchor, base_sha).split(b"\0")[:-1])
+            paths = diff("--name-only", anchor, head).split(b"\0")[:-1]
+            if not paths or not upstream.isdisjoint(paths):
+                return None
+        else:
+            git("merge-base", "--is-ancestor", base_sha, head)
+        return diff("--raw", anchor, head) or None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
 
 
 def fetch_and_check_base_included(

@@ -182,7 +182,7 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(msg.split("| --- | --- |")[1].strip().splitlines()[0:-2], rows)
                 self.assertEqual(msg.split("| --- | --- |")[2].strip().split("\n\n")[0].splitlines(), [
                     "| 开发返工 | 0 / 2 |", "| 审查返工 | 0 / 2 |", "| 本地修复 | 0 / 2 |",
-                    "| CI 修复 | 0 / 2 |", "| 变基 | 0 / 2 |",
+                    "| CI 修复 | 0 / 2 |",
                 ])
 
     def test_queued_reattach_is_silent_until_next_transition(self):

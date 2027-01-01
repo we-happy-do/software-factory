@@ -38,6 +38,7 @@ from factory.models import (
     UploadedAsset,
 )
 from factory.queue_scheduler import park_resumed_in_queue
+from factory.reporting import render_delivery_report
 from factory.runner.base import RunnerError
 from factory.scm.base import SCMError
 from factory.scm.github import EvidenceUploadError
@@ -637,8 +638,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
 
             self.assertEqual(final_state.state, State.MERGED)
             self.assertEqual(final_state.budgets.review_rounds, 1)
-            self.assertEqual(final_state.budgets.rebase_rounds, 1)
-            self.assertEqual(review_calls, 3)  # fail -> pass -> post-rebase pass
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_state.history), 1)
+            self.assertEqual(review_calls, 2)  # fail -> pass -> carry over
             self.assertGreaterEqual(len(sleeps), 1)
             self.assertIsNotNone(final_state.pr_number)
             pr = scm.prs[final_state.pr_number]
@@ -783,9 +784,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 status = "⏸" if i == 4 else "✅ 已合入" if i == 16 else "🔄"
                 self.assertIn(f"| {label} | {status}", msg)
                 self.assertIn(label if i < 16 else "已合入", msg.splitlines()[0])
-                used = [0, int(i >= 3), int(i >= 7), int(i >= 11), 0]
-                for name, count, limit in zip(("开发返工", "审查返工", "本地修复", "CI 修复", "变基"),
-                                              used, (2, 2, 2, 2, 2), strict=True):
+                used = [0, int(i >= 3), int(i >= 7), int(i >= 11)]
+                for name, count, limit in zip(("开发返工", "审查返工", "本地修复", "CI 修复"),
+                                              used, (2, 2, 2, 2), strict=True):
                     self.assertIn(f"| {name} | {count} / {limit} |", msg)
 
     def test_e2e_crash_recovery_reuses_active_agent_without_relaunch(self) -> None:
@@ -1088,13 +1089,12 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(esc.escalation.code, "CSR_VERIFICATION_FAILED")
             self.assertFalse(esc.last_review_merge_allowed)
 
-    def test_merging_behind_budget_exhausted_preserves_head_for_resume(self) -> None:
+    def test_three_unrelated_rebases_carry_review_through_merge_gates(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-rebase-bgt-") as td:
             tmp = Path(td)
             origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
             repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
-            repo_cfg.budgets.max_rebase_rounds = 0
-            store, _, state = _seed_frozen_run(target_repo, run_id="20261228-100900-rb", ui_touched=False)
+            store, intake, state = _seed_frozen_run(target_repo, run_id="20261228-100900-rb", ui_touched=False)
 
             _git(target_repo, "checkout", "-b", "factory/rb-branch")
             (target_repo / "README.md").write_text("# Demo Repo\nrb change\n", encoding="utf-8")
@@ -1113,24 +1113,19 @@ class TestFactoryEngineE2E(unittest.TestCase):
             subprocess.run(["git", "clone", str(origin_bare), str(upstream)], check=True, capture_output=True)
             _git(upstream, "config", "user.name", "Upstream")
             _git(upstream, "config", "user.email", "upstream@example.com")
-            (upstream / "UPSTREAM_RB.md").write_text("main moved\n", encoding="utf-8")
-            _git(upstream, "add", "UPSTREAM_RB.md")
-            _git(upstream, "commit", "-m", "docs: move main")
-            _git(upstream, "push", "origin", "main")
+            scm = StubSCM(origin_bare)
+            advances = []
 
-            class ScriptedBehindSCM(StubSCM):
-                def __init__(self, bare: Path) -> None:
-                    super().__init__(bare)
-                    self.behind_remaining = 2
+            def advance():
+                advances.append(current_head_sha(target_repo))
+                (upstream / "UPSTREAM_RB.md").write_text(str(len(advances)), encoding="utf-8")
+                _git(upstream, "add", "UPSTREAM_RB.md")
+                _git(upstream, "commit", "-m", "docs: move main")
+                _git(upstream, "push", "origin", "main")
+                if len(advances) < 3:
+                    scm.behind_once_hook = advance
 
-                def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
-                    snap = super().get_pr_status(repo_root, pr_number)
-                    if self.behind_remaining > 0:
-                        self.behind_remaining -= 1
-                        snap.merge_state_status = "BEHIND"
-                    return snap
-
-            scm = ScriptedBehindSCM(origin_bare)
+            scm.behind_once_hook = advance
             scm.prs[92] = PRSnapshot(
                 number=92,
                 url="https://github.com/example/demo/pull/92",
@@ -1165,21 +1160,23 @@ class TestFactoryEngineE2E(unittest.TestCase):
             state.last_review_merge_allowed = True
             store.save_state(state)
 
-            eng = FactoryEngine(store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None)
-            esc = eng.run_until_pause()
-            self.assertEqual(esc.state, State.ESCALATED)
-            self.assertEqual(esc.escalation.code, "BUDGET_EXHAUSTED")
-            self.assertEqual(esc.escalation.paused_from_state, State.MERGING)
-            # Local HEAD must NOT have been mutated before checking budget
-            self.assertEqual(current_head_sha(target_repo), orig_head)
+            runner = StubRunner(handle_agent)
+            merged = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None).run_until_pause()
+            self.assertEqual(merged.state, State.MERGED, merged.escalation)
+            self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+            self.assertEqual(len(set(advances)), 3)
+            self.assertEqual(merged.last_review_head_sha, merged.head_sha)
+            self.assertEqual(merged.last_verified_head_sha, merged.head_sha)
+            self.assertEqual([e["event"] for e in merged.history if e["event"] != "merged"],
+                             ["merge_behind_rebased", "reverify_passed", "ci_passed"] * 3)
+            carried = [e for e in merged.history if e.get("review_carried_over")]
+            self.assertEqual([e["review_source_head_sha"] for e in carried], advances)
+            self.assertEqual([e["head_sha"] for e in carried], [*advances[1:], merged.head_sha])
 
-            # Resume with extra_rounds=1 cleanly re-enters MERGING, rebases, reverifies, and merges
-            resumed = apply_resume(esc, repo_cfg, extra_rounds=1)
-            store.save_state(resumed)
-            merged = eng.run_until_pause()
-            self.assertEqual(merged.state, State.MERGED)
-            self.assertEqual(merged.budgets.rebase_rounds, 1)
-            self.assertNotEqual(merged.head_sha, orig_head)
+            report = render_delivery_report(intake, merged)
+            self.assertEqual(report.count("review_carried_over=true"), 3)
+            self.assertIn(f"{orig_head} -> {advances[1]}", report)
+            self.assertNotIn("rebase_rounds", report)
 
     def test_schema_invalid_resolving_and_verifying_capture_logs_without_archiving(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-schema-inv-") as td:
@@ -1746,7 +1743,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 final_state = engine.run_until_pause()
 
             self.assertEqual(final_state.state, State.MERGED)
-            self.assertEqual(final_state.budgets.rebase_rounds, 0)
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_state.history), 0)
             self.assertEqual(final_state.budgets.dev_fix_rounds, 0)
             self.assertEqual(review_calls, 1)
             self.assertEqual(push_force_flags, [False])
@@ -1874,7 +1871,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 self.assertEqual(esc.escalation.paused_from_state, State.VERIFYING)
                 self.assertEqual(esc.verify_substep, VerifySubstep.COMMIT_AND_VERIFY)
                 self.assertEqual(esc.budgets.dev_fix_rounds, 0)
-                self.assertEqual(esc.budgets.rebase_rounds, 0)
+                self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in esc.history), 0)
                 self.assertEqual(scm.pr_create_calls, 0)
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
 
@@ -2152,7 +2149,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
         cases = [
             ("CONFLICTING", "UNKNOWN", False, None),
             ("UNKNOWN", "DIRTY", True, None),
-            (" conflicting ", " unknown ", False, "rebase_rounds"),
+            (" conflicting ", " unknown ", False, None),
             (" unknown ", " dirty ", True, "local_fix_rounds"),
             ("CONFLICTING", "UNKNOWN", False, "SHA_MISMATCH"),
             ("UNKNOWN", "DIRTY", False, "BASE_MISMATCH"),
@@ -2243,7 +2240,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     self.assertEqual(final.state, State.ESCALATED)
                     self.assertEqual(final.escalation.code, f"REVIEW_GATE_{scenario}")
                     self.assertEqual(current_head_sha(ws.worktree_path), local_head)
-                    self.assertEqual(final.budgets.rebase_rounds, 0)
+                    self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final.history), 0)
                     self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
                     push.assert_not_called()
                     continue
@@ -2263,7 +2260,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 expected = ["LOCAL_FIXING"] if needs_fix else []
                 expected += ["REVERIFYING", "REVIEWING"]
                 self.assertEqual([e["to"] for e in final.history[:len(expected)]], expected)
-                self.assertEqual(final.budgets.rebase_rounds, int(not needs_fix))
+                self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final.history), int(not needs_fix))
                 self.assertEqual(final.budgets.local_fix_rounds, int(needs_fix))
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 1)
                 self.assertNotEqual(final.last_review_head_sha, pr.head_sha)
@@ -2524,8 +2521,9 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
                 nxt = engine._handle_reviewing(intake, state)
-                self.assertEqual(scm.pr_status_calls, 1)
-                self.assertEqual(nxt.state, State.REVERIFYING)
+                self.assertEqual(nxt.state, State.ESCALATED)
+                self.assertEqual(nxt.escalation.code, "REVIEW_GATE_CONFLICT")
+                self.assertEqual(scm.pr_status_calls, 2)
                 self.assertIsNone(nxt.active_agent)
                 self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
 
@@ -2628,7 +2626,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIn("Skipped pre-verify rebase", skip_log)
             self.assertEqual(final_state.state, State.MERGED)
             self.assertEqual(scm.pr_create_calls, 1)
-            self.assertEqual(final_state.budgets.rebase_rounds, 1)
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_state.history), 1)
 
     def test_pre_review_pr_head_sha_retry_recovers_and_persistent_mismatch_escalates(self) -> None:
         # Subtest A: transient stale head_sha with stale CONFLICTING/DIRTY recovers on retry
@@ -3535,7 +3533,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             engine_b = FactoryEngine(store, repo_cfg, StubRunner(_handle_prereview), scm_b, sleep_fn=lambda _: None)
             final_b = engine_b.run_until_pause()
             self.assertEqual(final_b.state, State.MERGED)
-            self.assertEqual(final_b.budgets.rebase_rounds, 1)
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_b.history), 0)
             self.assertEqual(final_b.conflict_review_compensations, 0)
             self.assertIsNone(final_b.pending_conflict_review_compensation)
 
@@ -3582,7 +3580,7 @@ class TestFactoryEngineE2E(unittest.TestCase):
             engine_c = FactoryEngine(store, repo_cfg, StubRunner(_handle_clean), scm_c, sleep_fn=lambda _: None)
             final_c = engine_c.run_until_pause()
             self.assertEqual(final_c.state, State.MERGED)
-            self.assertEqual(final_c.budgets.rebase_rounds, 1)
+            self.assertEqual(sum(e["event"] == "merge_behind_rebased" for e in final_c.history), 1)
             self.assertEqual(final_c.conflict_review_compensations, 0)
             self.assertIsNone(final_c.pending_conflict_review_compensation)
 

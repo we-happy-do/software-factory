@@ -1,7 +1,7 @@
 ---
 title: 状态机、预算熔断与合入终检
 category: 状态机与编排
-summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 三子步、五路正交预算、执行主体、关键步骤通知与轮次、阶段归档、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
+summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 三子步、四路正交预算、执行主体、关键步骤通知与轮次、阶段归档、NO_PROGRESS 判定、6 项 fail-closed 合入终检、三层崩溃守护与 resume 语义
 ---
 
 # 状态机、预算熔断与合入终检
@@ -21,23 +21,23 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 
 为同时满足确定性追加提交、热态 `verify-pass-tree` 印章与零污点 UI 截图，`VERIFYING` 按 `VerifySubstep` 严格顺序执行（是否先规划、如何拆解、是否同步更新 `docs/wiki/` 交由 `IMPLEMENTING` 会话按需承接）：
 
-1. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds` 与 `rebase_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
+1. **`COMMIT_AND_VERIFY`**（确定性内核）：先扫描红线，再由 `factory/git_ops.py` 的 `commit_changes` 暂存变动并执行追加提交（相对基线零净变更时 fail-closed 报错；工作区干净时跳过空提交）；随后按 `origin` 的实际推送地址逐个探测同名分支。每次调用 `git ls-remote` 前检查目标地址，遇到内嵌凭据的 HTTP(S) 地址（含多层 Git helper 前缀）即停止，提示改用 Git 凭据助手。探测异常时熔断为 `PRE_VERIFY_REBASE_FAILED`。任一目标已发布该分支时跳过预变基，以便后续正常追加推送。分支未发布时执行 `git_ops.rebase_onto_base(wt, base)`（纯本地 rebase，不使用 `--force-with-lease`）：若发生冲突则自动 `git rebase --abort`、落盘日志至 `<run_dir>/logs/` 并直接熔断 `ESCALATED (MERGE_CONFLICT)`（不扣减 `dev_fix_rounds`）；若触发 `GitError` 熔断 `PRE_VERIFY_REBASE_FAILED`；若 rebase 后相对基线净变更为空则熔断 `PRE_VERIFY_REBASE_NO_CHANGES`。最后运行目标仓全量 `verify` 并为最终 `HEAD^{tree}` 写入 `verify-pass-tree` 印章。
 2. **`CAPTURE_AND_CHECK_UI`** 在显式要求（`ui_touched=true`）或变更命中 `ui_evidence.path_globs` 时执行。内核直接派发 `verifying_visual` Agent 遵循目标仓 `AGENTS.md` 与验证规范按影响面取证、逐张查看并将本次相关 PNG 交付至运行目录（严禁污染业务仓 Git，遗留 `commands.ui_evidence` 不再执行）。内核轻校验 PNG 存在非空且工作区干净，视觉缺陷回退 `IMPLEMENTING` / `LOCAL_FIXING`，人工判断进入 `WAITING_HUMAN`。详见[轻量化 UI 验收](./ui-evidence.md)。
 3. **`GATES`**（确定性内核）：依次执行 `wiki_index_check`、`pr_docs_check` 与红线复扫，全部通过进入 `PR_OPENING`。
 
-进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按当前 HEAD 重算触发并共用初验的采集、补拍与逐图审查 → 门禁与红线 → 按批准清单按需复用 Gist 上传 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 按需更新或清理原 PR 的证据段 → 可选 `core.cli resolve-comments` → `REVIEWING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
+进入 PR 生命周期后的每次代码修改都经 `REVERIFYING`（追加提交 → 全量 `verify` 印章 → 按当前 HEAD 重算触发并共用初验的采集、补拍与逐图审查 → 门禁与红线 → 按批准清单按需复用 Gist 上传 → 常规 `git push`（仅 `MERGING_REBASE` 使用 `--force-with-lease`）→ 按需更新或清理原 PR 的证据段 → 可选 `core.cli resolve-comments` → 通常回到 `REVIEWING`，符合第 4 节沿用条件时直达 `CI_WAITING`）。`REVERIFYING` **绝不执行**验证前 rebase，以保护追加提交历史与 PR 检视评论锚点（`--force-with-lease` 仅限 `MERGING_REBASE` 路径）。其失败路径由 `ReverifyOrigin` 精确分流：
 
 - `RESOLVING` 触发的本地验证失败 → 转入 `LOCAL_FIXING`（携带失败日志尾部，走 `systematic-debugging` 本地修完再回 `REVERIFYING`，避免重入 CSR 分诊）；
 - `CI_FIXING` 触发的本地验证失败 → 回退 `CI_FIXING`；
-- `MERGING_REBASE` 触发的复检失败 → 直接熔断 `ESCALATED (POST_REBASE_VERIFY_FAILED)`。
+- `MERGING_REBASE` 触发的复检失败 → 转入 `LOCAL_FIXING`，修复后复验并重新审查。
 
 **审查前冲突处理**。派发新 CSR 前，`check_pr_before_review` 检查 PR 是否为 `OPEN`，并对暂时不一致的 HEAD 做有限重试。非开放 PR、持续不匹配的 HEAD 和 SCM 错误分别按 `REVIEW_GATE_PR_NOT_OPEN`、`REVIEW_GATE_SHA_MISMATCH` 和原始错误码升级。重连已有审查或恢复待派发请求时跳过探测。
 
-若 `mergeable=CONFLICTING` 或 `merge_state_status=DIRTY`，内核先复用合入阶段的自动变基，不派发 CSR，也不扣减或补偿审查轮次。变基成功后进入 `REVERIFYING(MERGING_REBASE)`。若有冲突，内核中止变基，在目标基线上准备冲突标记，交给 `LOCAL_FIXING` 修复后再复验。复验通过后以 `--force-with-lease` 更新 PR，重新进入 `REVIEWING`。变基或本地修复额度耗尽时按 `BUDGET_EXHAUSTED` 升级。仅有 `BEHIND` 或 `UNKNOWN` 信号时照常审查。
+若 `mergeable=CONFLICTING` 或 `merge_state_status=DIRTY`，内核先复用合入阶段的自动变基，不派发 CSR，也不扣减或补偿审查轮次。变基成功后进入 `REVERIFYING(MERGING_REBASE)`。若有冲突，内核中止变基，在目标基线上准备冲突标记，交给 `LOCAL_FIXING` 修复后再复验。复验通过后以 `--force-with-lease` 更新 PR，重新进入 `REVIEWING`。本地修复额度耗尽时按 `BUDGET_EXHAUSTED` 升级。仅有 `BEHIND` 或 `UNKNOWN` 信号时照常审查。
 
-## 3. 五路正交预算与精确 `NO_PROGRESS` 熔断
+## 3. 四路正交预算与精确 `NO_PROGRESS` 熔断
 
-`factory/machine.py`（L2 纯函数引擎）维护 5 个互不干扰的预算计数器，杜绝跨阶段误扣与死循环：
+`factory/machine.py`（L2 纯函数引擎）维护 4 个互不干扰的预算计数器，杜绝跨阶段误扣与死循环：
 
 | 预算计数器 | 默认上限 | 扣减与重置规则 |
 | :--- | :---: | :--- |
@@ -45,7 +45,8 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 | `review_rounds` | `2` | **仅在 `REVIEWING` 判定 `merge_allowed == False` 时扣减**；`CI_FIXING` 或自动 rebase 后的复审通过直接放行，不会误熔断 |
 | `local_fix_rounds` | `2` | 变基冲突或复验失败转 `LOCAL_FIXING` 时扣减；每次进入新一轮 `RESOLVING` 自动归零 |
 | `ci_fix_rounds` | `2` | `CI_WAITING` 失败或 `REVERIFYING(origin=CI_FIXING)` 失败转 `CI_FIXING` 时扣减 |
-| `rebase_rounds` | `2` | `REVIEWING` 或 `MERGING` 自动变基成功并直接进入 `REVERIFYING(MERGING_REBASE)` 时扣减 |
+
+自动变基不设次数上限。加载旧配置和历史状态时忽略 `max_rebase_rounds`、`rebase_rounds`。旧任务因变基额度耗尽而暂停时，可用 `resume` 返回合入终检，无需追加额度。
 
 两条确定性 `NO_PROGRESS` 熔断规则：
 
@@ -69,8 +70,9 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 4. **文档门禁全绿**：`wiki_index_check` 与 `pr_docs_check` 全部返回 0。
 5. **红线与棘轮扫描通过**：`base_branch..HEAD`（含重命名追踪）未触碰 `forbidden_path_globs`，且未在无当前单次指纹豁免下修改 `ratchet_paths`。
 6. **远端 PR、基线新鲜度与 CI 就绪（同仓串行 `MERGING` 锁内）**：在持有该规范仓库唯一跨进程 `fcntl.flock` 合入锁（`WAITING_MERGE_LOCK`；无法解析规范仓库标识时 fail-closed 熔断 `MERGE_LOCK_IDENTITY_UNRESOLVED`）期间执行终检。除校验 PR 状态为 `OPEN`、非 draft、无合并冲突及全部 required status checks 为 `SUCCESS` 外，内核还执行**新鲜基线祖先检查**（`git fetch origin <base_branch>` + `git merge-base --is-ancestor`，失败则熔断 `MERGE_GATE_BASE_CHECK_FAILED`）：
-   - **捕捉最新同行合入**：即使远端 PR `merge_state_status` 仍暂时上报 `CLEAN`，只要本地检测到 `base_included == False`（同行刚合入新提交），即按 `rebase_rounds` 预算触发 `git rebase` 并**先释放同仓合入锁**再进入 `REVERIFYING(MERGING_REBASE)`；变基冲突时按第 2 节的流程转入本地修复，非冲突 `GitError` 熔断 `MERGE_REBASE_FAILED`。
-   - **过时 `BEHIND` 复核（fail-closed）**：若 `base_included == True` 但 PR 状态仍上报 `BEHIND`，内核执行只读 PR 状态刷新复核；若刷新后仍未转绿，直接 fail-closed 熔断 `MERGE_GATE_STALE_BEHIND`，**不执行空操作 rebase，也不扣减 `rebase_rounds`**。
+   - **捕捉最新同行合入**：即使远端 PR `merge_state_status` 仍暂时上报 `CLEAN`，只要本地检测到 `base_included == False`（同行刚合入新提交），即触发 `git rebase` 并**先释放同仓合入锁**再进入 `REVERIFYING(MERGING_REBASE)`；变基冲突时按第 2 节的流程转入本地修复，非冲突 `GitError` 熔断 `MERGE_REBASE_FAILED`。
+   - **沿用正常审查**：仅在合入终检时，当前 HEAD 已获 CSR 批准且无阻塞项，基线与 PR 自共同祖先起变动的文件没有交集（重命名同时检查新旧路径），自动变基无冲突，且变基前后 PR 的路径、模式与完整对象 ID 逐字节一致时，保留审查行并作废旧 CI。全量复验及推送完成后 HEAD 仍与变基结果一致，才把批准绑定到新 HEAD，直接进入远端 CI。每次沿用均在交付报告中记录来源和目标 SHA，可连续沿用。人工放行、证据不全、复验中断、HEAD 偏离或修复改码均须重审。
+   - **过时 `BEHIND` 复核（fail-closed）**：若 `base_included == True` 但 PR 状态仍上报 `BEHIND`，内核执行只读 PR 状态刷新复核；若刷新后仍未转绿，直接 fail-closed 熔断 `MERGE_GATE_STALE_BEHIND`，**不执行空操作 rebase**。
 
 ## 5. `resume` 语义与并发安全
 
@@ -95,11 +97,11 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 排查漏报时，先查 `<run_dir>/logs/notify.log` 和 `status --run`。引擎在渲染前排他创建 `logs/notify-<历史条数>-<状态>.claimed`，同一转换只尝试一次。标记仅说明已认领，无法证明会话收到消息。渲染失败、发送失败或认领后进程中断时，重连不会补发。
 
-关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。 进度视图根据持久化历史与当前状态生成。真实回退、新一轮和从暂停恢复后的实际推进可以再次通知。变基或改码后的过期审查、CI 与合入资格在表中标明失效，合入后移除待办。
+关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。 进度视图根据持久化历史与当前状态生成。真实回退、新一轮和从暂停恢复后的实际推进可以再次通知。沿用审查的变基只标记旧 CI 失效，其他变基或改码同时标记旧审查与 CI 失效，合入后移除待办。
 
 `notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
 
-用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、五项额度、必要告警和只读要求。五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前两轮均进入整改，第三轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第四轮审查，审查返工为 2 / 3。第四轮通过时仍为 2 / 3。
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、四项额度、必要告警和只读要求。四项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前两轮均进入整改，第三轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第四轮审查，审查返工为 2 / 3。第四轮通过时仍为 2 / 3。
 
 变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
 
@@ -123,7 +125,6 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
-| 变基 | 0 / 2 |
 
 审查返工：人工追加 +0 · 冲突补偿 +0
 
@@ -160,7 +161,6 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 审查返工 | 1 / 2 |
 | 本地修复 | 1 / 2 |
 | CI 修复 | 1 / 2 |
-| 变基 | 0 / 2 |
 
 `WAITING_HUMAN` 和 `ESCALATED` 先只读核查报告及证据，再等待用户明确决策。`PROGRESS`、`PR_OPENED` 和 `MERGED` 汇报后无需拍板。未经用户确认，禁止执行 `factory.cli resume`、`factory.cli abort` 或改码。 进度仅发给 `caller_agent_id`，无绑定时不发。`origin_agent_id` 记录任务归属。进度渲染、发送和通知日志故障不改变交付结果，普通进度发送与阶段等待独立执行。可查 `<run_dir>/logs/notify.log`；日志追加失败时静默容错。已启用的宿主机 watchdog 每 5 分钟巡检继续运行。
 

@@ -86,7 +86,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --
 
 ## 在 Paseo 中找任务
 
-从 home_repo 或其他发起会话运行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli overview`。默认按 `PASEO_AGENT_ID` 匹配最初发起者，跨配置清单和队列注册表中的项目展示在途、暂停或熔断的任务。缺身份返回 `SCOPE_REQUIRED`，由用户明确选择 `--repo <repo>` 或 `--all`，两者都可看到其他会话的任务。加 `--pending` 筛查暂停、熔断、排队受阻和终态待清理，`--budgets` 查五项已用、上限与余额，`--history` 纳入历史。结果标记 `partial` 时检查 `warnings`，勿据此断言没有任务。
+从 home_repo 或其他发起会话运行 `PYTHONPATH=~/code/software-factory python3 -m factory.cli overview`。默认按 `PASEO_AGENT_ID` 匹配最初发起者，跨配置清单和队列注册表中的项目展示在途、暂停或熔断的任务。缺身份返回 `SCOPE_REQUIRED`，由用户明确选择 `--repo <repo>` 或 `--all`，两者都可看到其他会话的任务。加 `--pending` 筛查暂停、熔断、排队受阻和终态待清理，`--budgets` 查四项已用、上限与余额，`--history` 纳入历史。结果标记 `partial` 时检查 `warnings`，勿据此断言没有任务。
 
 依照[配置模板](./config/repos.example.json)设置 `notifications.management_mode`，新任务默认 `conversation`，回调先列主体再列定位。选 `project` 则先列定位，可继续用 `status --repo`。视图不改变任务归属、执行目录或查询权限。默认关闭 `runner.archive_agent_on_done`，启用后阶段正常完成时按 best-effort 归档阶段代理（自动跳过发起与回调会话，失败仅记录日志、不阻断流程）。`init` 可传 `--management-mode project`、`--archive-agent-on-done` 或 `--no-archive-agent-on-done` 覆盖配置，选择随任务保存。
 
@@ -106,7 +106,7 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --
 
 关键步骤以保存成功的状态转换为准，覆盖开发、初验、建 PR 与首轮审查、整改、复审、本地修复、远端 CI 等待与修复、全量复验、变基后复验和合入。内部验证子步及准备动作会合并。长阶段等待、CI 轮询、资源等待刷新、同状态重复保存和重连同一 Agent 保持静默。已订阅的 `PR_OPENED` 与首轮审查合为一条，`WAITING_HUMAN`、`ESCALATED` 和 `MERGED` 保留各自的事件及可用报告、证据，同一转换最多发一条。
 
-用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 五项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 四项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。
 
 **开 PR 前**（节选，已确认开发代理）
 
@@ -128,7 +128,6 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --
 | 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
-| 变基 | 0 / 2 |
 
 审查返工：人工追加 +0 · 冲突补偿 +0
 
@@ -165,7 +164,6 @@ PYTHONPATH=~/code/software-factory python3 -m factory.cli retro --repo <repo> --
 | 审查返工 | 1 / 2 |
 | 本地修复 | 1 / 2 |
 | CI 修复 | 1 / 2 |
-| 变基 | 0 / 2 |
 
 `notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
 

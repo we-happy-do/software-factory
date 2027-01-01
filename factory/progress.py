@@ -19,7 +19,7 @@ class ProgressView:
     quotas: tuple[tuple[str, int, int], ...]
 
 
-_BUDGET_LABELS = ("开发返工", "审查返工", "本地修复", "CI 修复", "变基")
+_BUDGET_LABELS = ("开发返工", "审查返工", "本地修复", "CI 修复")
 STAGE_LABELS = {
     State.INTAKE: "需求受理",
     State.DESIGNING: "设计",
@@ -50,6 +50,7 @@ _COMPLETED_EDGES = {
     ("local_fix_done", State.LOCAL_FIXING, State.REVERIFYING): ("本地修复", "✅ 已完成"),
     ("ci_fix_done", State.CI_FIXING, State.REVERIFYING): ("CI 修复", "✅ 已完成"),
     ("merge_behind_rebased", State.MERGING, State.REVERIFYING): ("变基", "✅ 已完成"),
+    ("merge_behind_rebased", State.REVIEWING, State.REVERIFYING): ("变基", "✅ 已完成"),
 }
 _FAILURE_EDGES = {
     ("verifying_failed", State.VERIFYING, State.IMPLEMENTING): "初验失败",
@@ -77,6 +78,7 @@ _PROGRESS_EDGES = {
     ("resolve_dismissed_only", State.RESOLVING, State.REVIEWING),
     ("local_fix_done", State.LOCAL_FIXING, State.REVERIFYING),
     ("reverify_passed", State.REVERIFYING, State.REVIEWING),
+    ("reverify_passed", State.REVERIFYING, State.CI_WAITING),
     ("reverify_failed_to_local_fix", State.REVERIFYING, State.LOCAL_FIXING),
     ("reverify_failed_to_ci_fix", State.REVERIFYING, State.CI_FIXING),
     ("ci_passed", State.CI_WAITING, State.MERGING),
@@ -158,6 +160,8 @@ class _Timeline:
         if dst in {State.WAITING_HUMAN, State.ESCALATED} and event in {"waiting_human", "escalate"}:
             self.paused_from_merge = src == State.MERGING
             self.paused_for_conflict = entry.get("code") == "MERGE_CONFLICT"
+        if src == State.REVERIFYING and dst in {State.LOCAL_FIXING, State.REVIEWING, State.ESCALATED, State.WAITING_HUMAN}:
+            self.invalidate_approvals("复验后需重新审查")
         if edge in _COMPLETED_EDGES:
             self.rows.append(_COMPLETED_EDGES[edge])
         if edge in _FAILURE_EDGES:
@@ -197,14 +201,17 @@ class _Timeline:
         elif edge == ("ci_passed", State.CI_WAITING, State.MERGING):
             self.ci_approval = len(self.rows)
             self.rows.append(("远端 CI", "✅ 通过"))
+        elif edge == ("reverify_passed", State.REVERIFYING, State.CI_WAITING):
+            self.rows.append((self.reverify_label, "✅ 通过（沿用已通过审查）"))
+            self.reverify_label = "全量复验"
         elif edge == ("reverify_passed", State.REVERIFYING, State.REVIEWING):
             self.rows.append((self.reverify_label, "✅ 通过"))
             self.reverify_label = "全量复验"
             self.review_opened = True
-        elif edge == ("merge_behind_rebased", State.MERGING, State.REVERIFYING):
+        elif event == "merge_behind_rebased" and edge in _COMPLETED_EDGES:
             self.reverify_label = "变基后复验"
-            self.invalidate_approvals("基线已变更，原合入资格不再有效")
-        elif edge == ("merge_conflict_to_local_fix", State.MERGING, State.LOCAL_FIXING):
+            self.invalidate_approvals("基线已变更，原合入资格不再有效", ci_only=entry.get("review_preserved") is True)
+        elif event == "merge_conflict_to_local_fix" and src in {State.MERGING, State.REVIEWING} and dst == State.LOCAL_FIXING:
             self.rows.append(("变基", "❌ 存在冲突，进入本地修复"))
             self.invalidate_approvals("变基冲突，原合入资格不再有效")
         elif edge == ("merge_ci_pending", State.MERGING, State.CI_WAITING):
@@ -319,7 +326,10 @@ def build_progress(st: RunState, cfg: RepoConfig, *, confidence: str = "confirme
         and st.escalation and st.escalation.code == "MERGE_GATE_CI_NOT_GREEN"
     ):
         timeline.rows.append(("远端 CI", "⏳ 待重新确认"))
-    timeline.rows.extend((step, "⏳ 待完成") for step in _remaining(stage, pr_exists=st.pr_number is not None))
+    remaining = _remaining(stage, pr_exists=st.pr_number is not None)
+    if stage == State.REVERIFYING and st.review_carryover_head_sha:
+        remaining = ("远端 CI", "最终合入")
+    timeline.rows.extend((step, "⏳ 待完成") for step in remaining)
     quotas = tuple(
         (label, getattr(st.budgets, key), effective_budget_limit(st, cfg, key, "max_" + key))
         for label, key in zip(_BUDGET_LABELS, BUDGET_KEYS, strict=True)

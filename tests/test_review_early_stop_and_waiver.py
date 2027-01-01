@@ -588,6 +588,12 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         self.assertIn("sha-2", report)
         self.assertIn("fp-1", report)
 
+        clean = machine.on_merge_behind_rebased(merging, repo_cfg=cfg, head_sha="new", preserve_review=True)
+        self.assertIsNone(clean.review_carryover_head_sha)
+        done = machine.on_reverify_done(clean, passed=True, repo_cfg=cfg, head_sha="new")
+        self.assertEqual(done.state, State.REVIEWING)
+        self.assertFalse(done.last_review_merge_allowed)
+
         # Conflict compensation behavior preserved after accepted review
         conflict_esc = machine.escalate(merging, "MERGE_CONFLICT", "conflict", [], conflict_head_sha="sha-2")
         self.assertIsNotNone(conflict_esc.pending_conflict_review_compensation)

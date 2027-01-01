@@ -115,10 +115,14 @@ class FactoryEngine(StageDispatcher):
             and active.round_num == round_num
         )
         if not reusing_active and not state.pending_dispatch and state.pr_number is not None:
-            pr = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
-            if isinstance(pr, RunState):
-                return pr
-            if pr is not None and pr_has_conflicts(pr):
+            for refresh in (False, True):
+                if refresh:
+                    self.sleep_fn(2.0)
+                pr = check_pr_before_review(self.scm, wt, state, sleep_fn=self.sleep_fn)
+                if isinstance(pr, RunState):
+                    return pr
+                if pr is None or (not refresh and not pr_has_conflicts(pr)):
+                    break
                 local_head = current_head_sha(wt)
                 if local_head != pr.head_sha:
                     return escalate(state, "REVIEW_GATE_SHA_MISMATCH", f"HEAD mismatch: local={local_head}, pr={pr.head_sha}", [])
@@ -128,7 +132,14 @@ class FactoryEngine(StageDispatcher):
                         state, "REVIEW_GATE_BASE_MISMATCH",
                         f"PR #{pr.number} base branch {pr.base_branch!r} != expected base {base!r}", [],
                     )
-                return rebase_pr(self.store, self.repo_cfg, state, wt, base, f"review-gate-r{round_num}")
+                if not pr_has_conflicts(pr):
+                    break
+                if refresh:
+                    return escalate(state, "REVIEW_GATE_CONFLICT",
+                                    f"PR #{pr.number} still reports conflicts after rebase left HEAD unchanged", [])
+                rebased = rebase_pr(self.store, self.repo_cfg, state, wt, base, f"review-gate-r{round_num}")
+                if rebased.state != State.REVERIFYING or rebased.head_sha != local_head:
+                    return rebased
 
         def _validate_review(raw: dict[str, Any], res_path: Path) -> tuple[Any, Path | None, str | None]:
             if isinstance(raw.get("status"), str) and raw["status"].strip().lower() == "needs_human":

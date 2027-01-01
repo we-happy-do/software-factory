@@ -61,7 +61,6 @@ class RetroCliTests(unittest.TestCase):
         ci_fix_rounds: int = 0,
         local_fix_rounds: int = 0,
         dev_fix_rounds: int = 0,
-        rebase_rounds: int = 0,
         blocking_details: list[dict] | None = None,
         escalation: EscalationInfo | None = None,
         history: list[dict] | None = None,
@@ -97,7 +96,6 @@ class RetroCliTests(unittest.TestCase):
         st.budgets.ci_fix_rounds = ci_fix_rounds
         st.budgets.local_fix_rounds = local_fix_rounds
         st.budgets.dev_fix_rounds = dev_fix_rounds
-        st.budgets.rebase_rounds = rebase_rounds
         # Preserve legacy fixtures without synthesizing transition timestamps.
         store.write_json_atomic(store.state_path, st.to_dict())
         return store.run_dir

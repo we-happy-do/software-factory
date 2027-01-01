@@ -117,7 +117,6 @@ class BudgetsConfig(SerializableModel):
     max_conflict_review_compensations: int = 3
     max_local_fix_rounds: int = 2
     max_ci_fix_rounds: int = 2
-    max_rebase_rounds: int = 2
     ci_poll_interval_sec: int = 20
     ci_timeout_sec: int = 1800
     brief_max_bytes: int = 12000
@@ -206,7 +205,6 @@ class BudgetLedger(SerializableModel):
     review_rounds: int = 0
     local_fix_rounds: int = 0
     ci_fix_rounds: int = 0
-    rebase_rounds: int = 0
 
 
 @dataclass
@@ -316,6 +314,7 @@ class RunState(SerializableModel):
     last_review_blocking_fps: list[str] = field(default_factory=list)
     last_review_blocking_details: list[dict[str, Any]] = field(default_factory=list)
     last_review_merge_allowed: bool = False
+    review_carryover_head_sha: str | None = None
     allowed_ratchet_fingerprint: str | None = None
     pending_human_decision: str | None = None
     csr_post_push_resolve: dict[str, Any] | None = None

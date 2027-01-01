@@ -39,6 +39,7 @@ def _transition(state: RunState, dst: State, event: str, *, expected: State | No
         _require_state(state, expected, event)
     assert_transition(state.state, dst)
     nxt = copy.deepcopy(state)
+    nxt.review_carryover_head_sha = None
     nxt.state = dst
     code = str(extra.get("code", ""))
     uncertain = state.pending_dispatch or code.startswith("PASEO_") or code in {"WORKER_CRASHED", "WORKER_DEAD", "RUNTIME_ERROR", "RUNNER_UNAVAILABLE"}
@@ -316,7 +317,7 @@ def on_reverify_done(
     tree_sha: str | None = None, tree_fp: str | None = None, failure_summary: str | None = None,
     evidence_paths: list[str] | None = None, escalation_code: str | None = None, needs_human_reason: str | None = None,
 ) -> RunState:
-    """Advance REVERIFYING -> REVIEWING on pass, or route by reverify_origin on failure."""
+    """Re-enter review unless an unchanged rebase can carry approval into CI."""
     _require_state(state, State.REVERIFYING, "on_reverify_done")
     if state.reverify_origin is None:
         raise ValueError("REVERIFYING state is missing reverify_origin")
@@ -324,17 +325,20 @@ def on_reverify_done(
     if needs_human_reason is not None:
         return _pause_for_human(state, needs_human_reason, paths, _RESUME_NOTE_HINT)
     if passed:
-        assert_transition(state.state, State.REVIEWING)
-        nxt = copy.deepcopy(state)
-        nxt.state, nxt.active_agent = State.REVIEWING, None
+        carry = rb.can_carry_review(state, head_sha)
+        nxt = _transition(state, State.CI_WAITING if carry else State.REVIEWING, "reverify_passed", keep_pending_compensation=True)
         if nxt.ui_checkpoint:
             nxt.ui_checkpoint["closed"] = True
         _, comp_extra = rb.settle_conflict_review_compensation(nxt, repo_cfg=repo_cfg, new_head_sha=head_sha)
-        if state.reverify_origin == ReverifyOrigin.MERGING_REBASE or (head_sha and head_sha.strip() != (nxt.last_review_head_sha or "").strip()):
+        nxt.history[-1].update(comp_extra)
+        if carry:
+            nxt.history[-1].update(review_carried_over=True, review_source_head_sha=state.last_review_head_sha, head_sha=head_sha)
+            nxt.last_review_head_sha, nxt.last_review_merge_allowed = head_sha, True
+        elif state.reverify_origin == ReverifyOrigin.MERGING_REBASE or (head_sha and head_sha.strip() != (nxt.last_review_head_sha or "").strip()):
             nxt.last_review_merge_allowed = False
         nxt.reverify_origin = nxt.csr_post_push_resolve = nxt.last_error_summary = None
         _apply_refs(nxt, head_sha=head_sha, tree_sha=tree_sha, tree_fp=tree_fp)
-        return _record(nxt, state.state, State.REVIEWING, "reverify_passed", **comp_extra)
+        return nxt
     if escalation_code:
         return escalate(state, escalation_code, failure_summary or f"REVERIFYING {escalation_code}", paths)
     if state.reverify_origin in {ReverifyOrigin.MERGING_REBASE, ReverifyOrigin.RESOLVING}:
@@ -372,7 +376,7 @@ def on_ci_fix_done(state: RunState, *, tree_fp: str, status: str = "completed", 
 
 def on_merge_behind_rebased(
     state: RunState, *, repo_cfg: RepoConfig, head_sha: str | None = None,
-    tree_fp: str | None = None, conflict: bool = False,
+    tree_fp: str | None = None, conflict: bool = False, preserve_review: bool = False,
     failure_summary: str | None = None, evidence_paths: list[str] | None = None,
 ) -> RunState:
     if state.state not in {State.MERGING, State.REVIEWING}:
@@ -386,30 +390,27 @@ def on_merge_behind_rebased(
         if nxt.state == State.LOCAL_FIXING:
             nxt.reverify_origin, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, False, None
         return nxt
-    nxt = _route_retry(state, repo_cfg, counter="rebase_rounds", max_attr="max_rebase_rounds", target=State.REVERIFYING, event="merge_behind_rebased", failure_summary="rebase_rounds limit reached", tree_fp=tree_fp, evidence_paths=paths)
-    if nxt.state == State.REVERIFYING:
-        nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
-        if head_sha is not None:
-            nxt.head_sha = head_sha
+    preserve = preserve_review and bool(head_sha and head_sha.strip()) and rb.can_preserve_review(state)
+    nxt = _transition(state, State.REVERIFYING, "merge_behind_rebased", review_preserved=preserve or None)
+    nxt.reverify_origin, nxt.last_error_summary, nxt.last_review_merge_allowed, nxt.csr_post_push_resolve = ReverifyOrigin.MERGING_REBASE, None, False, None
+    nxt.head_sha, nxt.last_stage_tree_fp = head_sha or state.head_sha, tree_fp or state.last_stage_tree_fp
+    nxt.review_carryover_head_sha = head_sha if preserve else None
     return nxt
 
 
 def on_merge_ci_pending(state: RunState, *, summary: str | None = None) -> RunState:
-    """Return MERGING -> CI_WAITING when merge-gate CI check is still PENDING."""
     nxt = _transition(state, State.CI_WAITING, "merge_ci_pending", expected=State.MERGING)
     nxt.last_error_summary = summary or None
     return nxt
 
 
 def on_merged(state: RunState, *, merge_commit_sha: str | None = None) -> RunState:
-    """Transition MERGING -> MERGED (terminal)."""
     nxt = _transition(state, State.MERGED, "merged", merge_commit_sha=merge_commit_sha)
     nxt.escalation = None
     return nxt
 
 
 def on_aborted(state: RunState, *, reason: str = "Aborted by user") -> RunState:
-    """Transition any non-terminal state -> ABORTED (terminal)."""
     return _transition(state, State.ABORTED, "aborted", reason=reason)
 
 

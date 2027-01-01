@@ -607,24 +607,26 @@ class TestStateMachineInvariants(unittest.TestCase):
     def test_review_rebase_routes_without_compensation(self) -> None:
         state = RunState(run_id="r1", repo_name="demo", state=State.REVIEWING, head_sha="old", pr_number=1)
         for conflict, target, counter in (
-            (False, State.REVERIFYING, "rebase_rounds"),
+            (False, State.REVERIFYING, None),
             (True, State.LOCAL_FIXING, "local_fix_rounds"),
         ):
             with self.subTest(conflict=conflict):
                 nxt = on_merge_behind_rebased(state, repo_cfg=_make_repo_cfg(), conflict=conflict, head_sha="new")
                 self.assertEqual(nxt.state, target)
                 self.assertEqual(nxt.reverify_origin, ReverifyOrigin.MERGING_REBASE)
-                self.assertEqual(getattr(nxt.budgets, counter), 1)
+                self.assertEqual(nxt.budgets.local_fix_rounds, int(conflict))
                 self.assertEqual(nxt.budgets.review_rounds, 0)
                 self.assertIsNone(nxt.pending_conflict_review_compensation)
+                if not counter:
+                    continue
                 cfg = _make_repo_cfg(**{"max_" + counter: 0})
                 esc = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=conflict)
                 self.assertEqual(esc.state, State.ESCALATED)
                 self.assertEqual(esc.escalation.code, "BUDGET_EXHAUSTED")
                 self.assertIn(counter, esc.escalation.reason)
 
-    def test_behind_auto_rebase_respects_max_rebase_rounds(self) -> None:
-        cfg = _make_repo_cfg(max_rebase_rounds=2)
+    def test_behind_auto_rebase_has_no_round_limit(self) -> None:
+        cfg = _make_repo_cfg()
         state = RunState(
             run_id="r1",
             repo_name="traceboard",
@@ -643,7 +645,6 @@ class TestStateMachineInvariants(unittest.TestCase):
         rv1 = on_merge_behind_rebased(state, repo_cfg=cfg, head_sha="sha2", tree_fp="tree2")
         self.assertEqual(rv1.state, State.REVERIFYING)
         self.assertEqual(rv1.reverify_origin, ReverifyOrigin.MERGING_REBASE)
-        self.assertEqual(rv1.budgets.rebase_rounds, 1)
 
         # Post-rebase verify failure routes to LOCAL_FIXING within local_fix_rounds budget
         post_fail = on_reverify_done(
@@ -656,7 +657,7 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(post_fail.reverify_origin, ReverifyOrigin.MERGING_REBASE)
         self.assertEqual(post_fail.budgets.local_fix_rounds, 1)
 
-        # Complete round 1 -> back to MERGING -> Rebase round 2 -> back to MERGING -> Round 3 exhausts budget
+        # Complete round 1 -> back to MERGING -> Rebase round 2 -> back to MERGING -> Round 3 still allowed
         s = on_reverify_done(rv1, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="t2")
         s = on_review_done(
             s, CSRReviewOutcome(head_sha="sha2", merge_allowed=True, score=5), cfg
@@ -665,17 +666,15 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(s.state, State.MERGING)
 
         rv2 = on_merge_behind_rebased(s, repo_cfg=cfg, head_sha="sha3", tree_fp="tree3")
-        self.assertEqual(rv2.budgets.rebase_rounds, 2)
         s2 = on_reverify_done(rv2, passed=True, repo_cfg=cfg, head_sha="sha3", tree_sha="t3")
         s2 = on_review_done(
             s2, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg
         )
         s2 = on_ci_result(s2, ci_status=CIStatus(head_sha="sha3", state="SUCCESS"), repo_cfg=cfg)
 
-        exhausted = on_merge_behind_rebased(s2, repo_cfg=cfg, head_sha="sha4", tree_fp="tree4")
-        self.assertEqual(exhausted.state, State.ESCALATED)
-        assert exhausted.escalation is not None
-        self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
+        third = on_merge_behind_rebased(s2, repo_cfg=cfg, head_sha="sha4", tree_fp="tree4")
+        self.assertEqual(third.state, State.REVERIFYING)
+        self.assertEqual(third.budgets, state.budgets)
 
         # Merging succeeds -> MERGED terminal state; abort from active -> ABORTED terminal state
         merged = on_merged(s2, merge_commit_sha="merge-sha-99")
@@ -1963,7 +1962,6 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(effective_budget_limit(s_comp, cfg, "dev_fix_rounds", "max_dev_fix_rounds"), cfg.budgets.max_dev_fix_rounds)
         self.assertEqual(effective_budget_limit(s_comp, cfg, "local_fix_rounds", "max_local_fix_rounds"), cfg.budgets.max_local_fix_rounds)
         self.assertEqual(effective_budget_limit(s_comp, cfg, "ci_fix_rounds", "max_ci_fix_rounds"), cfg.budgets.max_ci_fix_rounds)
-        self.assertEqual(effective_budget_limit(s_comp, cfg, "rebase_rounds", "max_rebase_rounds"), cfg.budgets.max_rebase_rounds)
 
     def test_conflict_compensation_retry_queue_park_and_idempotent_dedup(self) -> None:
         from factory.queue_scheduler import activate_queued_resume, park_resumed_in_queue
