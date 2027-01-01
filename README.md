@@ -50,6 +50,8 @@ python3 scripts/install_hooks.py
 
 所有 CLI 子命令均输出紧凑 JSON（`<= 30` 行），详细命令日志统一落盘在 `<run_dir>/logs/`；前台交互规程详见 [skills/factory-deliver/SKILL.md](./skills/factory-deliver/SKILL.md)，冻结或开发前的轻量反过度设计减法审查可按需使用 [skills/factory-simplify/SKILL.md](./skills/factory-simplify/SKILL.md)，周期性只读复盘与护栏升级可按需使用 [skills/factory-retro/SKILL.md](./skills/factory-retro/SKILL.md)。
 
+冻结前的方案对比图、复盘 Top 3 因果图和日常架构流程图共用 [手绘白板图技能](./skills/factory-whiteboard/SKILL.md)。
+
 ```bash
 # 查看命令帮助与环境健康诊断
 PYTHONPATH=~/code/software-factory python3 -m factory.cli --help
