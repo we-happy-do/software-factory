@@ -35,6 +35,20 @@ class FactoryRetroSkillTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, text)
 
+    def test_decision_card_leads_with_conclusion_and_compares_metrics_and_bottlenecks(self) -> None:
+        text = RETRO_SKILL.read_text(encoding="utf-8")
+        _, _, card = text.partition("## 极简人话决策卡")
+        self.assertRegex(card, r"(?s)一句话结论.*核心指标.*文本柱状图.*Top 3.*下一步决策")
+        self.assertRegex(card, r"(?m)^\|.*指标.*\|.*简评.*\|")
+        for metric in ("交付量", "一次通过率", "审查返工", "异常中断", "人工介入"):
+            self.assertRegex(card, rf"(?m)^\|[^|]*{metric}[^|]*\|")
+        self.assertRegex(card, r"(?s)阶段耗时.*样本.*█+.*卡壳原因.*█+")
+        self.assertIn("暂无数据", card)
+
+    def test_retro_hides_internal_details_by_default(self) -> None:
+        text = RETRO_SKILL.read_text(encoding="utf-8")
+        self.assertRegex(text, r"默认隐藏.*run_id.*英文状态码.*代码变量.*文件名.*内部字段名")
+
     def test_readme_references_retro_command_and_skill(self) -> None:
         readme = README_MD.read_text(encoding="utf-8")
         self.assertIn("factory.cli retro", readme)
