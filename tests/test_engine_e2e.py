@@ -2154,10 +2154,12 @@ class TestFactoryEngineE2E(unittest.TestCase):
             ("UNKNOWN", "DIRTY", True, None),
             (" conflicting ", " unknown ", False, "rebase_rounds"),
             (" unknown ", " dirty ", True, "local_fix_rounds"),
+            ("CONFLICTING", "UNKNOWN", False, "SHA_MISMATCH"),
+            ("UNKNOWN", "DIRTY", False, "BASE_MISMATCH"),
         ]
-        for idx, (mergeable_val, merge_st_val, needs_fix, exhausted) in enumerate(cases, start=1):
+        for idx, (mergeable_val, merge_st_val, needs_fix, scenario) in enumerate(cases, start=1):
             with (
-                self.subTest(mergeable=mergeable_val, merge_state_status=merge_st_val),
+                self.subTest(scenario=scenario, mergeable=mergeable_val, merge_state_status=merge_st_val),
                 tempfile.TemporaryDirectory(prefix=f"factory-e2e-prereview-conflict-{idx}-") as td,
             ):
                 tmp = Path(td)
@@ -2171,6 +2173,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 )
                 (ws.worktree_path / "README.md").write_text("# Demo Repo\nfeature change\n", encoding="utf-8")
                 git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): feature change")
+                local_head = current_head_sha(ws.worktree_path)
+                if scenario == "SHA_MISMATCH":
+                    (ws.worktree_path / "later.md").write_text("later change", encoding="utf-8")
+                    git_ops.commit_changes(ws.worktree_path, "main", "feat(demo): later change")
                 git_ops.push_branch(ws.worktree_path, ws.branch, force_with_lease=False)
 
                 scm = StubSCM(origin_bare)
@@ -2178,6 +2184,11 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     ws.worktree_path, "main", ws.branch, "feat(demo): feature change", "body"
                 )
 
+                if scenario == "SHA_MISMATCH":
+                    _git(ws.worktree_path, "reset", "--hard", local_head)
+                if scenario == "BASE_MISMATCH":
+                    scm.prs[pr.number] = replace(pr, base_branch="release")
+                exhausted = scenario if scenario and scenario.endswith("_rounds") else None
                 if exhausted:
                     setattr(repo_cfg.budgets, "max_" + exhausted, 0)
                 upstream_file = "README.md" if needs_fix else "peer.md"
@@ -2228,6 +2239,14 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     final = engine.run_until_pause()
                 self.assertEqual(final.conflict_review_compensations, 0)
                 self.assertIsNone(final.pending_conflict_review_compensation)
+                if scenario in ("SHA_MISMATCH", "BASE_MISMATCH"):
+                    self.assertEqual(final.state, State.ESCALATED)
+                    self.assertEqual(final.escalation.code, f"REVIEW_GATE_{scenario}")
+                    self.assertEqual(current_head_sha(ws.worktree_path), local_head)
+                    self.assertEqual(final.budgets.rebase_rounds, 0)
+                    self.assertEqual(runner.launch_count_for_stage("reviewing"), 0)
+                    push.assert_not_called()
+                    continue
                 if exhausted:
                     self.assertEqual(final.state, State.ESCALATED)
                     self.assertEqual(final.escalation.code, "BUDGET_EXHAUSTED")
