@@ -5,6 +5,7 @@
     "merge_method": "squash",
     "delete_branch_on_merge": true,
     "post_merge_commands": [],
+    "post_merge_prompt": "",
     "whiteboard": {
       "theme": "dark"
     },

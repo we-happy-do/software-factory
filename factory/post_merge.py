@@ -263,7 +263,65 @@ def run_post_merge_wrapup(
         )
         else "incomplete"
     )
-    state.post_merge = {"overall": overall, "steps": steps}
+    post_merge_data: dict[str, Any] = {"overall": overall, "steps": steps}
+    if prompt := repo_cfg.post_merge_prompt.strip():
+        post_merge_data["prompt"] = prompt
+    state.post_merge = post_merge_data
     with contextlib.suppress(OSError):
         store.save_state(state)
     return state
+
+
+def _extract_post_merge_prompt(pm: dict[str, Any]) -> str:
+    raw = pm.get("prompt")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def render_post_merge_lines(state: RunState) -> list[str]:
+    pm = state.post_merge
+    if not isinstance(pm, dict):
+        return []
+    steps = pm.get("steps") if isinstance(pm.get("steps"), list) else []
+    prompt = _extract_post_merge_prompt(pm)
+    if not steps and not prompt:
+        return []
+    lines = ["", "## 合入后收尾", f"- **总体状态**: `{pm.get('overall') or 'unknown'}`"]
+    for item in steps:
+        if not isinstance(item, dict):
+            continue
+        cmd, log_path = item.get("command"), item.get("log_path")
+        label = f"`{item.get('name') or ''}` (`{cmd}`)" if cmd else f"`{item.get('name') or ''}`"
+        suffix = f"（日志：`{log_path}`）" if log_path else ""
+        lines.append(
+            f"- {label}: `{item.get('status') or ''}` — {item.get('detail') or ''}{suffix}"
+        )
+    if prompt:
+        lines.extend(["", "### 收尾提示词（交由前台核对）", prompt])
+    return lines
+
+
+def post_merge_notify_lines(state: RunState, compact: bool) -> list[str]:
+    pm = state.post_merge
+    if not isinstance(pm, dict):
+        return []
+    lines: list[str] = []
+    if isinstance(steps := pm.get("steps"), list) and steps:
+        if pm.get("overall") == "ok":
+            lines.append("收尾：全部完成")
+        else:
+            bad = [
+                f"{s.get('name')}: {s.get('status')}"
+                for s in steps
+                if isinstance(s, dict)
+                and s.get("status") != "ok"
+                and not (
+                    s.get("name") == "pull" and s.get("detail") == "auto_pull_on_merge disabled"
+                )
+            ]
+            summary = ", ".join(bad) or "unknown"
+            if compact and len(summary) > 60:
+                summary = summary[:57] + "..."
+            lines.append(f"收尾：存在未完成项（{summary}），详见报告")
+    if _extract_post_merge_prompt(pm):
+        lines.append("收尾提示：已配置，请对照报告核对")
+    return lines
