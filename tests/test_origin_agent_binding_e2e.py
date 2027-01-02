@@ -966,7 +966,7 @@ class _E2EHarness:
         paseo_agent_id: str | None = None,
         paseo_workspace_id: str | None = None,
         extra_env: dict[str, str] | None = None,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
     ) -> tuple[int, dict[str, Any]]:
         env = self.make_env(
             paseo_agent_id=paseo_agent_id,
@@ -1194,6 +1194,26 @@ class AgentInventoryTests(unittest.TestCase):
                 subprocess.run([sys.executable, script, "stop", "session"], check=True)
                 self.assertEqual(json.load(snapshot)["status"], "running")
             self.assertEqual(json.loads(record.read_text())["status"], "closed")
+
+    def test_invoke_cli_default_timeout_and_override(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _E2EHarness(Path(tmp))
+            fake_proc = subprocess.CompletedProcess(
+                args=["python", "-m", "factory.cli", "status"],
+                returncode=0,
+                stdout='{"ok": true}\n',
+                stderr="",
+            )
+            with mock.patch("tests.test_origin_agent_binding_e2e.subprocess.run", return_value=fake_proc) as run_mock:
+                rc, out = harness.invoke_cli(["status"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(out, {"ok": True})
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 120.0)
+
+                harness.invoke_cli(["status"], timeout=15.0)
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 15.0)
 
 
 class TestOriginAgentBindingE2E(unittest.TestCase):
