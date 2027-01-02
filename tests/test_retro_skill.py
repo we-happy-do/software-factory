@@ -60,10 +60,13 @@ class FactoryRetroSkillTests(unittest.TestCase):
 
     def test_next_steps_offer_issue_local_delivery_or_record_only(self) -> None:
         text = RETRO_SKILL.read_text(encoding="utf-8")
-        decision = text.partition("### 下一步决策")[2]
-        self.assertRegex(decision, r"(?m)^1\. .*提交 GitHub Issue.*已安装.*已登录.*`gh`")
-        self.assertRegex(decision, r"(?m)^2\. .*本地修复.*factory-deliver.*独立小 run")
-        self.assertRegex(decision, r"(?m)^3\. .*本期仅记录")
+        decision = text.partition("### 下一步决策")[2].partition("#### ")[0]
+        self.assertRegex(decision, r"(?m)^A\. \*\*提交 GitHub Issue\*\*.*已安装.*已登录.*`gh`")
+        self.assertRegex(decision, r"(?m)^B\. \*\*本地修复\*\*.*factory-deliver.*独立小 run")
+        self.assertRegex(decision, r"(?m)^C\. \*\*本期仅记录\*\*")
+        self.assertNotRegex(decision, r"(?m)^[123]\.\s")
+        self.assertRegex(decision, r"#1 A.*#1 #2 B.*C")
+        self.assertRegex(decision, r"仅回复.*字母.*只补问.*不重复.*推进方式")
 
     def test_issue_requires_successful_deduplication_in_factory_repo(self) -> None:
         text = RETRO_SKILL.read_text(encoding="utf-8")
