@@ -1932,5 +1932,122 @@ class TestPaseoRenameWorkspace(unittest.TestCase):
         self.assertEqual(ctx_timeout.exception.code, "RUNNER_UNAVAILABLE")
 
 
+class TestPaseoWaitRetryAndQuotaDetection(unittest.TestCase):
+    def test_is_retryable_wait_failure_classification(self) -> None:
+        from factory.runner.paseo_helpers import is_retryable_wait_failure
+
+        for message in (
+            "Transport closed (code 1006)",
+            "Connection reset by peer",
+            "unexpected EOF while reading frame",
+        ):
+            stderr = json.dumps({"error": {"code": "WAIT_FAILED", "message": message}})
+            with self.subTest(message=message):
+                self.assertTrue(is_retryable_wait_failure(1, "", stderr))
+
+        # Non-transport WAIT_FAILED, wrong error code, or zero/bool returncode must not retry
+        non_retryable = [
+            (0, "", json.dumps({"error": {"code": "WAIT_FAILED", "message": "Transport closed (code 1006)"}})),
+            (True, "", json.dumps({"error": {"code": "WAIT_FAILED", "message": "Transport closed (code 1006)"}})),
+            (1, "", json.dumps({"error": {"code": "WAIT_FAILED", "message": "agent not found"}})),
+            (1, "", json.dumps({"error": {"code": "AGENT_NOT_FOUND", "message": "Transport closed (code 1006)"}})),
+            (1, "", "connect ECONNREFUSED"),
+        ]
+        for rc, out, err in non_retryable:
+            with self.subTest(rc=rc, err=err):
+                self.assertFalse(is_retryable_wait_failure(rc, out, err))
+
+    def test_detect_provider_quota_error_classification(self) -> None:
+        from factory.runner.paseo_helpers import detect_provider_quota_error
+
+        log_with_allowance = (
+            "[info] starting turn\n"
+            "[error] HTTP 429: model allowance exhausted for current window\n"
+        )
+        matched = detect_provider_quota_error(log_with_allowance)
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        self.assertIn("429", matched)
+        self.assertIn("allowance", matched.lower())
+
+        log_with_rate_limit = (
+            "[error] API returned 429 quota exceeded earlier\n"
+            "[error] status=429 rate_limit_exceeded: retry later\n"
+        )
+        matched_tail = detect_provider_quota_error(log_with_rate_limit)
+        self.assertIsNotNone(matched_tail)
+        assert matched_tail is not None
+        self.assertIn("rate_limit_exceeded", matched_tail)
+
+        for variant_line in (
+            "[error] HTTP 429 rate_limit_error: too many requests",
+            "[error] 429 RateLimitError: request throttled",
+            "[error] status 429 quota_exceeded for model",
+        ):
+            with self.subTest(variant_line=variant_line):
+                matched_variant = detect_provider_quota_error(variant_line)
+                self.assertIsNotNone(matched_variant)
+                assert matched_variant is not None
+                self.assertIn("429", matched_variant)
+
+        for non_quota in (
+            "",
+            "   \n",
+            "[info] finished line 429 without writing result",
+            "[error] quota configuration loaded successfully",
+            "[info] commit 429abcdef",
+        ):
+            with self.subTest(log=non_quota):
+                self.assertIsNone(detect_provider_quota_error(non_quota))
+
+    def test_wait_retries_once_on_transient_disconnect_and_recovers(self) -> None:
+        sleeps: list[float] = []
+        runner = PaseoRunner(sleep_fn=sleeps.append)
+        disconnect = _completed(
+            returncode=1,
+            stderr=json.dumps({"error": {"code": "WAIT_FAILED", "message": "Transport closed (code 1006)"}}),
+        )
+        settled = _completed(stdout=json.dumps({"id": "agt-1", "status": "idle", "exitCode": 0}))
+        with patch("factory.runner.paseo.subprocess.run", side_effect=[disconnect, settled]) as mock_wait:
+            status = runner.wait("agt-1", 600)
+        self.assertEqual(status.agent_id, "agt-1")
+        self.assertEqual(status.status, "idle")
+        self.assertEqual(status.exit_code, 0)
+        self.assertEqual(mock_wait.call_count, 2)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_wait_retries_once_on_transient_disconnect_and_raises_when_exhausted(self) -> None:
+        sleeps: list[float] = []
+        runner = PaseoRunner(sleep_fn=sleeps.append)
+        disconnect = _completed(
+            returncode=1,
+            stderr=json.dumps({"error": {"code": "WAIT_FAILED", "message": "Transport closed (code 1006)"}}),
+        )
+        with (
+            patch("factory.runner.paseo.subprocess.run", side_effect=[disconnect, disconnect]) as mock_wait,
+            self.assertRaises(RunnerError) as ctx,
+        ):
+            runner.wait("agt-1", 600)
+        self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertEqual(mock_wait.call_count, 2)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_wait_does_not_retry_non_transport_wait_failure(self) -> None:
+        sleeps: list[float] = []
+        runner = PaseoRunner(sleep_fn=sleeps.append)
+        non_transport = _completed(
+            returncode=1,
+            stderr=json.dumps({"error": {"code": "WAIT_FAILED", "message": "agent not found"}}),
+        )
+        with (
+            patch("factory.runner.paseo.subprocess.run", return_value=non_transport) as mock_wait,
+            self.assertRaises(RunnerError) as ctx,
+        ):
+            runner.wait("agt-1", 600)
+        self.assertEqual(ctx.exception.code, "RUNNER_UNAVAILABLE")
+        self.assertEqual(mock_wait.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+
 if __name__ == "__main__":
     unittest.main()

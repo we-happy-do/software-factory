@@ -28,6 +28,7 @@ from factory.runner.paseo_helpers import (
     collect_runner_config_targets,
     is_config_rejection,
     is_retryable_launch_failure,
+    is_retryable_wait_failure,
     normalize_launch_retry_params,
     parse_provider_inventory,
     provider_launch_lock_filename,
@@ -327,25 +328,24 @@ class PaseoRunner:
     def wait(self, agent_id: str, timeout_sec: int) -> AgentStatus:
         """Wait for a Paseo agent to settle, converting wait timeouts to status='timeout'."""
         subproc_timeout = timeout_sec + 30 if timeout_sec > 0 else None
-        try:
-            proc = self._run_cli(
-                ["wait", agent_id, "--timeout", str(timeout_sec), "--json"],
-                context="wait",
-                timeout=subproc_timeout,
-                allow_timeout=True,
-            )
-        except subprocess.TimeoutExpired:
-            return AgentStatus(
-                agent_id=agent_id,
-                status="timeout",
-                exit_code=None,
-                raw={"timeout_sec": timeout_sec, "reason": "subprocess_timeout"},
-            )
-
-        if proc.returncode != 0:
-            timed_out = payloads.wait_timeout(agent_id, proc.returncode, proc.stdout, proc.stderr)
-            if timed_out:
+        for attempt in range(2):
+            try:
+                proc = self._run_cli(
+                    ["wait", agent_id, "--timeout", str(timeout_sec), "--json"],
+                    context="wait", timeout=subproc_timeout, allow_timeout=True,
+                )
+            except subprocess.TimeoutExpired:
+                return AgentStatus(
+                    agent_id=agent_id, status="timeout", exit_code=None,
+                    raw={"timeout_sec": timeout_sec, "reason": "subprocess_timeout"},
+                )
+            if proc.returncode == 0:
+                break
+            if timed_out := payloads.wait_timeout(agent_id, proc.returncode, proc.stdout, proc.stderr):
                 return timed_out
+            if attempt == 0 and is_retryable_wait_failure(proc.returncode, proc.stdout, proc.stderr):
+                self.sleep_fn(2.0)
+                continue
             self._require_ok(proc, context="wait")
 
         payload = payloads.parse_json_dict(proc.stdout, context="wait")

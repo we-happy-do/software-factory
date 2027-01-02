@@ -932,6 +932,44 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertIn("without writing result", log_file.read_text(encoding="utf-8"))
             self.assertTrue((store.run_dir / "escalation-report.md").is_file())
 
+    def test_e2e_missing_result_with_429_quota_log_escalates_provider_quota_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-quota-429-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, _, _ = _seed_frozen_run(
+                target_repo, run_id="20261228-100350-quota429", ui_touched=False
+            )
+
+            runner = StubRunner(lambda spec, res_p, aid: "missing_result")
+            orig_logs = runner.logs
+
+            def _quota_logs(agent_id: str, tail: int = 40) -> str:
+                del tail
+                return (
+                    f"{orig_logs(agent_id)}\n"
+                    "[error] HTTP 429 Too Many Requests: model quota allowance exceeded\n"
+                )
+
+            runner.logs = _quota_logs  # type: ignore[method-assign]
+            scm = StubSCM(origin_bare)
+            engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
+
+            escalated = engine.run_until_pause()
+            self.assertEqual(escalated.state, State.ESCALATED)
+            self.assertIsNotNone(escalated.escalation)
+            assert escalated.escalation is not None
+            self.assertEqual(escalated.escalation.code, "PROVIDER_QUOTA_EXHAUSTED")
+            self.assertEqual(escalated.escalation.paused_from_state, State.IMPLEMENTING)
+            self.assertIn("429", escalated.escalation.reason)
+            self.assertIn("切换模型或等待额度重置后 resume", escalated.escalation.reason)
+            self.assertTrue(escalated.escalation.evidence_paths)
+            log_file = Path(escalated.escalation.evidence_paths[0])
+            self.assertTrue(log_file.is_file())
+            report = (store.run_dir / "escalation-report.md").read_text(encoding="utf-8")
+            self.assertIn("PROVIDER_QUOTA_EXHAUSTED", report)
+            self.assertIn("切换模型或等待额度重置后 resume", report)
+
     def test_e2e_pr_opening_retry_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-pr-idem-") as td:
             tmp = Path(td)

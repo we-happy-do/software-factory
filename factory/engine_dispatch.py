@@ -52,6 +52,7 @@ from factory.models import (
 from factory.review_budget import effective_budget_limit
 from factory.runner.base import AgentRunner, RunnerError
 from factory.runner.paseo import PaseoRunner
+from factory.runner.paseo_helpers import detect_provider_quota_error
 from factory.states import State, VerifySubstep
 from factory.store import RunStore, StoreCorruptionError
 
@@ -437,6 +438,17 @@ class StageDispatcher:
 
         if not effective_result_path.is_file():
             log_path = self._capture_agent_logs(state, agent_id, f"{stem}-invalid-output.log")
+            try:
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                log_text = ""
+            if quota_err := detect_provider_quota_error(log_text):
+                return escalate(
+                    state,
+                    "PROVIDER_QUOTA_EXHAUSTED",
+                    f"Agent {agent_id} hit provider quota limit (429): {quota_err}。请切换模型或等待额度重置后 resume。",
+                    [str(log_path)],
+                )
             extra = f" (agent status={wait_status.status!r})" if settled in _FAILED_AGENT_STATUSES else ""
             return escalate(state, "INVALID_STAGE_OUTPUT", f"Agent {agent_id} finished without writing {effective_result_path}{extra}", [str(log_path)])
 
