@@ -27,7 +27,7 @@ description: Use when 交付方案冻结前需要附图、复盘需要拆解 Top
 
 ## 渲染与交付
 
-1. 中间文件和最终 PNG 仅写入当前工作区已被 Git 忽略的临时目录。先用 `git check-ignore .superpowers/diagrams/board.png` 确认示例路径适用，未命中就另选已忽略的位置，不改忽略规则。
+1. 中间文件和最终 PNG 仅写入当前工作区已被 Git 忽略的临时目录。先用 `git check-ignore .factory/diagrams/board.png` 确认示例路径适用，未命中就另选已忽略的位置，不改忽略规则；严禁将用于对话内联展示的图片写入当前工作区外（如 `~/.gemini/.../scratch/`、`~/.codex/...` 或 `/tmp`）。
 2. 先绘制完整 SVG，给文字和滤镜边缘留足空间。优先用本机无头浏览器（Chromium 或 Chrome）打开，等中文字体加载完毕，按画布尺寸以两倍像素密度渲染高清 PNG。
 3. 打开实际 PNG，检查中文和滤镜是否完整、文字有无裁切、箭头和标签有无重叠错位、缩小后层级是否清晰。发现问题就调整 SVG 并重新渲染、复查。
-4. 在对话中内联展示 PNG，方便手机和桌面查看。若用于 `factory-deliver` 交付冻结前汇报，必须在 `init` 或 `freeze` 时通过 `--design-diagram <png_path>` 一并传入任务（内核会复制到 `<run_dir>/design-diagrams/`，后台开 PR 时自动通过 `gh --attach` 原生附件附进 PR 正文，附件可见性随仓库权限：私有仓受仓库权限保护，公开仓图片公开可读）；确认已交接落盘后再按需清理工作区临时文件，保持 Git 状态不变。
+4. 在对话中内联展示当前工作区内的 PNG（优先使用相对路径如 `.factory/diagrams/<name>.png`），方便手机和桌面查看。若用于 `factory-deliver` 交付冻结前汇报，必须在 `init` 或 `freeze` 时通过 `--design-diagram <png_path>` 一并传入任务（内核会复制到 `<run_dir>/design-diagrams/`，后台开 PR 时自动通过 `gh --attach` 原生附件附进 PR 正文，附件可见性随仓库权限：私有仓受仓库权限保护，公开仓图片公开可读）；跨仓投递时不要在对话中改引用目标仓 `<run_dir>/design-diagrams/` 下的副本，也不要在冻结汇报展示完前提前删除当前工作区 PNG，待交付或讨论结束后再按需清理，保持 Git 状态不变。
