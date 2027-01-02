@@ -16,6 +16,8 @@ from factory.engine_workspace import verify_binding
 from factory.machine import on_aborted
 from factory.models import IntakeSpec, RepoConfig, RunState
 from factory.paseo_locks import exclusive_lock
+from factory.post_merge import run_post_merge_wrapup
+from factory.reporting import render_delivery_report, write_report
 from factory.runner import AgentRunner
 from factory.runner.paseo import PaseoRunner
 from factory.states import TERMINAL_STATES, State
@@ -61,7 +63,9 @@ def _stop_owned(state: RunState, cfg: RepoConfig, runner: AgentRunner) -> None:
         return
     if not state.paseo_workspace or not isinstance(runner, PaseoRunner):
         raise ValueError("Missing Paseo ownership")
-    aid = stop_bound_agent(state, cfg, runner, stop_if={"initializing", "running"}, settled=_SETTLED)
+    aid = stop_bound_agent(
+        state, cfg, runner, stop_if={"initializing", "running"}, settled=_SETTLED
+    )
     if state.pending_dispatch:
         state.paseo_workspace.agent_ids.append(aid)
         state.paseo_workspace.dispatch_tokens[aid] = state.pending_dispatch.token
@@ -172,6 +176,9 @@ def _run_cleanup(
     return state, True
 
 
+run_cleanup_step = _run_cleanup
+
+
 def finish_cleanup(
     store: RunStore, cfg: RepoConfig, state: RunState, runner: AgentRunner, *, retry: bool = False
 ) -> RunState:
@@ -222,14 +229,49 @@ def abort_locked(
     return result_state, True
 
 
-def retry_cleanup(
-    run_dir: Path, config_path: Path | None, adapters: Callable
+def _retry_merged_wrapup(
+    store: RunStore, state: RunState, config_path: Path | None, adapters: Callable
 ) -> dict[str, Any]:
+    intake = store.load_intake()
+    cfg = load_run_repo_config(intake, config_path)
+    runner = adapters(cfg)[0]
+    state = run_post_merge_wrapup(
+        store, cfg, state, runner, retry_only=True, cleanup_fn=_run_cleanup
+    )
+    write_report(
+        store.run_dir / "delivery-report.md",
+        render_delivery_report(intake, state, repo_cfg=cfg),
+    )
+    binding = state.paseo_workspace
+    pm = state.post_merge or {"overall": "ok", "steps": []}
+    overall_ok = pm.get("overall") == "ok"
+    recovery = (
+        None
+        if overall_ok
+        else (
+            (binding.recovery if binding and binding.recovery else None)
+            or "合入后收尾存在未完成项，请核对 delivery-report.md 及相关日志后执行 python3 -m factory.cli retry-cleanup --run "
+            + shlex.quote(str(store.run_dir))
+        )
+    )
+    return {
+        "ok": overall_ok,
+        "run_id": state.run_id,
+        "state": state.state.value,
+        "archive_status": binding.archive_status if binding else None,
+        "post_merge": pm,
+        "recovery": recovery,
+    }
+
+
+def retry_cleanup(run_dir: Path, config_path: Path | None, adapters: Callable) -> dict[str, Any]:
     store = RunStore(run_dir.expanduser().resolve())
     with store.acquire_lock():
         state = store.load_state()
         if state.state not in TERMINAL_STATES:
             raise ValueError("retry-cleanup requires MERGED or ABORTED")
+        if state.state == State.MERGED:
+            return _retry_merged_wrapup(store, state, config_path, adapters)
         binding = state.paseo_workspace
         cfg = None if binding else load_run_repo_config(store.load_intake(), config_path)
         needs_cleanup = bool(
@@ -239,8 +281,17 @@ def retry_cleanup(
                 and (
                     state.active_agent
                     or state.pending_dispatch
-                    or (state.created_worktree_by_factory and state.worktree_path and Path(state.worktree_path).exists())
-                    or (state.state == State.MERGED and cfg is not None and cfg.delete_branch_on_merge and state.branch)
+                    or (
+                        state.created_worktree_by_factory
+                        and state.worktree_path
+                        and Path(state.worktree_path).exists()
+                    )
+                    or (
+                        state.state == State.MERGED
+                        and cfg is not None
+                        and cfg.delete_branch_on_merge
+                        and state.branch
+                    )
                 )
             )
         )
@@ -250,8 +301,10 @@ def retry_cleanup(
             runner = adapters(cfg)[0]
             state, cleaned_ok = _run_cleanup(store, cfg, state, runner)
             binding = state.paseo_workspace
-        retained = not binding and state.created_worktree_by_factory and (
-            bool(state.worktree_path) and Path(state.worktree_path).exists()
+        retained = (
+            not binding
+            and state.created_worktree_by_factory
+            and (bool(state.worktree_path) and Path(state.worktree_path).exists())
         )
         unbound_ok = cleaned_ok and not (retained or state.active_agent or state.pending_dispatch)
         return {

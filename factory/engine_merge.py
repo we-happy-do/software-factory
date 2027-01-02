@@ -8,7 +8,7 @@ from typing import Any
 
 from factory import git_ops, machine
 from factory import review_budget as rb
-from factory.engine_cleanup import finish_cleanup
+from factory.engine_cleanup import run_cleanup_step
 from factory.engine_helpers import (
     StageContext,
     base_branch_for,
@@ -19,6 +19,7 @@ from factory.engine_helpers import (
 )
 from factory.engine_helpers import run_gates_and_redlines as _run_gates_and_redlines
 from factory.models import RepoConfig, RunState
+from factory.post_merge import run_post_merge_wrapup
 from factory.repo_identity import (
     fetch_and_check_base_included,
     rebase_review_diff,
@@ -299,4 +300,6 @@ def handle_merging(ctx: StageContext, state: RunState) -> RunState:
         result = _execute_merging_under_lock(ctx, wt, base, state)
     if result.state != State.MERGED:
         return result
-    return finish_cleanup(ctx.store, ctx.repo_cfg, result, ctx.runner)
+    return run_post_merge_wrapup(
+        ctx.store, ctx.repo_cfg, result, ctx.runner, cleanup_fn=run_cleanup_step
+    )

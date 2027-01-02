@@ -75,6 +75,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.engine_workspace": "L4",
     "factory.engine_dispatch": "L4",
     "factory.engine_cleanup": "L4",
+    "factory.post_merge": "L4",
     "factory.progress_dispatch": "L4",
     "factory.caller_title": "L4",
     "factory.reporting": "L4",

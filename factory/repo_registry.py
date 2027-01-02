@@ -361,6 +361,12 @@ def _build_repo_config(
         cfg.paseo_notify_events.remove("PROGRESS")
     _validate_queue_config(cfg.queue, cfg.name)
     cfg.queue.max_concurrent_runs = defaults_queue.max_concurrent_runs
+    for idx, cmd in enumerate(cfg.post_merge_commands, start=1):
+        if not cmd or any(not isinstance(tok, str) or not tok.strip() for tok in cmd):
+            raise ConfigError(
+                f"Invalid post_merge_commands[{idx - 1}] for {cfg.name!r}: "
+                "must be a non-empty list of non-empty strings"
+            )
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
 
