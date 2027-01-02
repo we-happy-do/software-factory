@@ -43,6 +43,7 @@ class DesignRef(SerializableModel):
     frozen: bool = False
     frozen_by: str | None = None
     frozen_at: str | None = None
+    diagram_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -131,7 +132,6 @@ class BudgetsConfig(SerializableModel):
 class UIEvidenceConfig(SerializableModel):
     path_globs: list[str] = field(default_factory=list)
     embed_in_pr_body: bool = False
-    upload_strategy: str = "gist_git"
     protocol_version: int | None = None
     supports_retake: bool = False
 

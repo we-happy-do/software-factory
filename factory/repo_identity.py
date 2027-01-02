@@ -1,4 +1,4 @@
-"""L1 canonical Git repository identity, shared repo admin lock, credential probe, and baseline ancestry."""
+"""L1 canonical Git repository identity, shared repo admin lock, and baseline ancestry."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from factory.cmd_runner import clean_subprocess_env
 
 __all__ = [
     "GitError",
-    "check_git_credential_for_host",
     "external_branch",
     "fetch_and_check_base_included",
     "is_transient_git_network_error",
@@ -76,7 +75,11 @@ def run_git_network_with_retry(
                 sleeper(retry_delays[idx])
                 continue
             raise
-        if proc.returncode == 0 or idx >= attempts or not is_transient_git_network_error(_proc_detail(proc)):
+        if (
+            proc.returncode == 0
+            or idx >= attempts
+            or not is_transient_git_network_error(_proc_detail(proc))
+        ):
             return proc
         sleeper(retry_delays[idx])
     raise AssertionError("unreachable")
@@ -194,15 +197,30 @@ def repo_git_admin_lock(repo_root: Path | str) -> Iterator[None]:
 
 def rebase_review_diff(wt: Path, base_sha: str, head: str, *, before: bool) -> bytes | None:
     """Compare full blob IDs, modes and raw path bytes against a pinned upstream."""
+
     def git(*args: str) -> bytes:
         return subprocess.run(
-            ["git", *args], cwd=wt, env=clean_subprocess_env(cwd=wt),
-            capture_output=True, check=True, timeout=30,
+            ["git", *args],
+            cwd=wt,
+            env=clean_subprocess_env(cwd=wt),
+            capture_output=True,
+            check=True,
+            timeout=30,
         ).stdout
 
     def diff(kind: str, start: str, end: str) -> bytes:
-        return git("diff", kind, "--no-abbrev", "--no-renames", "--ignore-submodules=none",
-                   "--no-ext-diff", "-z", start, end, "--")
+        return git(
+            "diff",
+            kind,
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--no-ext-diff",
+            "-z",
+            start,
+            end,
+            "--",
+        )
 
     try:
         anchor = base_sha
@@ -243,16 +261,31 @@ def fetch_and_check_base_included(
                     lambda: _run_git(wt, ["fetch", "origin", refspec], timeout_sec=timeout_sec)
                 )
                 if fetch_proc.returncode != 0:
-                    detail = (fetch_proc.stderr or fetch_proc.stdout).strip() or f"rc={fetch_proc.returncode}"
+                    detail = (
+                        fetch_proc.stderr or fetch_proc.stdout
+                    ).strip() or f"rc={fetch_proc.returncode}"
                     raise RuntimeError(f"git fetch origin {norm_base} failed: {detail}")
-                sha_proc = _run_git(wt, ["rev-parse", f"{full_remote_ref}^{{commit}}"], timeout_sec=15)
+                sha_proc = _run_git(
+                    wt, ["rev-parse", f"{full_remote_ref}^{{commit}}"], timeout_sec=15
+                )
             base_ref = f"origin/{norm_base}"
         else:
-            if _run_git(wt, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{norm_base}"]).returncode == 0:
+            if (
+                _run_git(
+                    wt, ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{norm_base}"]
+                ).returncode
+                == 0
+            ):
                 base_ref = f"origin/{norm_base}"
             elif (
-                _run_git(wt, ["rev-parse", "--verify", "--quiet", f"refs/heads/{norm_base}"]).returncode == 0
-                or _run_git(wt, ["rev-parse", "--verify", "--quiet", f"{norm_base}^{{commit}}"]).returncode == 0
+                _run_git(
+                    wt, ["rev-parse", "--verify", "--quiet", f"refs/heads/{norm_base}"]
+                ).returncode
+                == 0
+                or _run_git(
+                    wt, ["rev-parse", "--verify", "--quiet", f"{norm_base}^{{commit}}"]
+                ).returncode
+                == 0
             ):
                 base_ref = norm_base
             else:
@@ -275,39 +308,6 @@ def fetch_and_check_base_included(
         raise RuntimeError(f"git operation timed out in {wt}: {exc}") from exc
     except OSError as exc:
         raise RuntimeError(f"git operation failed in {wt}: {exc}") from exc
-
-
-def check_git_credential_for_host(host: str, *, timeout_sec: int = 10) -> tuple[bool, str]:
-    """Probe non-interactive `git credential fill` for HTTPS push readiness on `host`."""
-    clean_host = host.strip()
-    if not clean_host:
-        return False, "host must be non-empty"
-    env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"})
-    try:
-        proc = subprocess.run(
-            ["git", "credential", "fill"],
-            input=f"protocol=https\nhost={clean_host}\n\n".encode(),
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"git credential fill timed out for {clean_host} after {timeout_sec}s"
-    except OSError as exc:
-        return False, f"git credential fill failed for {clean_host}: {exc}"
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip() or f"rc={proc.returncode}"
-        return False, f"git credential fill failed for {clean_host} ({detail}); run `gh auth setup-git`"
-    kv = {
-        k.strip(): v.strip()
-        for ln in proc.stdout.decode("utf-8", errors="replace").splitlines()
-        if "=" in ln
-        for k, _, v in [ln.partition("=")]
-    }
-    if not kv.get("password"):
-        return False, f"No git credential password resolved for {clean_host}; run `gh auth setup-git`"
-    return True, f"git credential ready for {clean_host}"
 
 
 def main_checkout(root: Path, wt: Path) -> Path:

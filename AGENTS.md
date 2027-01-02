@@ -3,17 +3,17 @@
 ## 沟通语言与项目定位
 
 - **沟通语言**：本仓库及运行本系统 Skill 的所有 AI 代理，在一切问答、对话交互、状态更新、设计讨论、代码审查总结/缺陷描述与最终回复中，**必须默认使用简体中文**，除非用户明确要求其他语言（CLI 标志、代码标识符、JSON 键名与协议枚举值保持原格式）。
-- **项目定位**：`software-factory` 是跨仓自主化后台软件工厂的确定性编排内核。基于**零外部运行时依赖的 Python 3.10+ 标准库核心（`factory/`）**，前台对话冻结设计后脱离至后台按阶段拉起全新顶层 `Paseo` Agent 会话，原生嵌入 Superpowers 与 `code-swarm-review`（CSR）技能体系，严格执行确定性追加提交（主干由 GitHub Squash + CI PR 标题校验保障单提交）、`verify-pass-tree` 印章、`gist_git` UI 证据与 6 项 fail-closed 终检合入。
+- **项目定位**：`software-factory` 是跨仓自主化后台软件工厂的确定性编排内核。基于**零外部运行时依赖的 Python 3.10+ 标准库核心（`factory/`）**，前台对话冻结设计后脱离至后台按阶段拉起全新顶层 `Paseo` Agent 会话，原生嵌入 Superpowers 与 `code-swarm-review`（CSR）技能体系，严格执行确定性追加提交（主干由 GitHub Squash + CI PR 标题校验保障单提交）、`verify-pass-tree` 印章、`gh --attach` 原生私密 PR 附图（设计白板图与 UI 证据）与 6 项 fail-closed 终检合入。
 
 ## L0–L4 五层架构分层地图
 
 `factory/` 遵循 **5 层单向 DAG（零循环依赖、无未登记孤儿模块）**，由 `tests/arch/test_architecture_guards.py`（`ARCH-001`–`ARCH-009`）强制守卫：
 
 - **`L0` 绝对叶子与契约**：`__init__.py`、`model_base.py`、`runner_config.py`、`config_models.py`、`models.py`、`states.py`、`queue_models.py`、`runner/base.py`、`scm/base.py`（仅允许 L0 内部单向依赖；物理纯化，严禁 `subprocess`/`socket`/`http`/`urllib` 网络调用/磁盘 IO/`os.environ` 修改）。
-- **`L1` 底层边界与基础设施**：`store.py`、`queue_store.py`、`repo_registry.py`、`overview_store.py`、`registry_queue.py`、`repo_identity.py`、`phase_locks.py`、`paseo_locks.py`、`git_ops.py`、`cmd_runner.py`、`notify.py`（仅允许依赖 L0 + L1；负责原子 JSON/文件锁/exclude 管理、跨仓队列注册表与安全 `git pull --ff-only`、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 同仓 `MERGING` 串行锁与 Paseo 登记锁、Git 隔离/追加提交/红线/印章、日志化子命令与进程组清理及可选桌面通知）。
+- **`L1` 底层边界与基础设施**：`store.py`、`queue_store.py`、`repo_registry.py`、`overview_store.py`、`registry_queue.py`、`repo_identity.py`、`phase_locks.py`、`paseo_locks.py`、`git_ops.py`、`git_redlines.py`、`cmd_runner.py`、`notify.py`（仅允许依赖 L0 + L1；负责原子 JSON/文件锁/exclude 管理、跨仓队列注册表与安全 `git pull --ff-only`、三层配置合并、规范 Git `--git-common-dir` 仓库标识与基线祖先探测、跨进程 `fcntl.flock` 同仓 `MERGING` 串行锁与 Paseo 登记锁、Git 隔离/追加提交/红线/印章、日志化子命令与进程组清理及可选桌面通知）。
 - **`L2` 纯核心引擎**：`machine.py`、`machine_core.py`、`machine_post_pr.py`、`review_budget.py`、`progress.py`、`execution.py`、`queue_policy.py`、`queue_scheduler.py`、`csr_bridge.py`、`context_pack.py`（仅允许依赖 L0 + L2；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/网络/磁盘写/`os.environ` 修改）。
-- **`L3` 外部平台适配层**：`runner/__init__.py`、`runner/paseo.py`、`runner/paseo_helpers.py`、`runner/paseo_payloads.py`、`scm/__init__.py`、`scm/github.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 调用严格隔离于 `factory/scm/github.py`，`paseo` CLI 调用严格隔离于 `factory/runner/paseo.py`，`runner/paseo_helpers.py` 仅含纯 JSON/校验辅助且不含任何 `paseo` CLI 或 `subprocess` 调用）。
-- **`L4` 编排入口与 CLI**：`engine.py`、`engine_merge.py`、`overview.py`、`retro.py`、`cli_parser.py`、`engine_stages.py`、`engine_helpers.py`、`engine_ui.py`、`ui_delivery.py`、`engine_workspace.py`、`engine_dispatch.py`、`engine_cleanup.py`、`caller_title.py`、`reporting.py`、`progress_dispatch.py`、`doctor.py`、`watchdog.py`、`queue_relay.py`、`queue_relay_helpers.py`、`cli.py`、`cli_stubs.py`（允许依赖 L0–L4；协调后台状态机循环、同仓串行合入与阶段执行、轻量按需 UI 视觉巡检与 `gist_git` 嵌图、发起会话标题状态前缀同步、只读复盘聚合、报告与异步回调通知、环境诊断、崩溃监督与死进程巡检、零守护进程跨仓队列接力与配置冲突校验、崩溃恢复与紧凑 JSON CLI 输出）。
+- **`L3` 外部平台适配层**：`runner/__init__.py`、`runner/paseo.py`、`runner/paseo_helpers.py`、`runner/paseo_payloads.py`、`scm/__init__.py`、`scm/github.py`、`scm/github_helpers.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 调用严格隔离于 `factory/scm/github.py`，`paseo` CLI 调用严格隔离于 `factory/runner/paseo.py`，`runner/paseo_helpers.py` 与 `scm/github_helpers.py` 仅含纯 JSON/解析校验辅助且不含任何 CLI 或 `subprocess` 调用）。
+- **`L4` 编排入口与 CLI**：`engine.py`、`engine_merge.py`、`overview.py`、`retro.py`、`cli_parser.py`、`engine_stages.py`、`engine_helpers.py`、`engine_ui.py`、`ui_delivery.py`、`engine_workspace.py`、`engine_dispatch.py`、`engine_cleanup.py`、`caller_title.py`、`reporting.py`、`progress_dispatch.py`、`doctor.py`、`watchdog.py`、`queue_relay.py`、`queue_relay_helpers.py`、`cli.py`、`cli_intake.py`、`cli_stubs.py`（允许依赖 L0–L4；协调后台状态机循环、同仓串行合入与阶段执行、轻量按需 UI 视觉巡检与 `gh --attach` 原生设计图/UI 嵌图、发起会话标题状态前缀同步、只读复盘聚合、报告与异步回调通知、环境诊断、崩溃监督与死进程巡检、零守护进程跨仓队列接力与配置冲突校验、崩溃恢复与紧凑 JSON CLI 输出）。
 
 ## 核心工程原则与风险分级验证
 

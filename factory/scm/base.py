@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from factory.models import CIStatus, PRSnapshot, UploadedAsset
+from factory.models import CIStatus, PRSnapshot
 
 
 class SCMError(RuntimeError):
@@ -32,7 +33,9 @@ class SCMAdapter(Protocol):
         title: str,
         body: str,
         *,
-        expected_pr: PRSnapshot | None = None, create_only: bool = False,
+        expected_pr: PRSnapshot | None = None,
+        create_only: bool = False,
+        attachments: Sequence[Path] = (),
     ) -> PRSnapshot:
         """Guard updates by snapshot (including head and body), or require absence with create_only."""
         ...
@@ -43,15 +46,6 @@ class SCMAdapter(Protocol):
 
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
         """Fetch aggregated CI check status for pr_number at head_sha."""
-        ...
-
-    def upload_evidence(
-        self,
-        png_paths: list[Path],
-        gist_id: str | None = None,
-        description: str = "",
-    ) -> tuple[str, list[UploadedAsset]]:
-        """Upload binary PNG evidence assets, returning (gist_id, assets)."""
         ...
 
     def merge_pr(

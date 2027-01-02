@@ -1,7 +1,7 @@
 ---
 title: Runner、SCM 适配与 Superpowers / CSR 嵌入
 category: 集成与适配
-summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gist_git 证据上传、Superpowers/CSR 无头契约与多仓配置合并
+summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工作区绑定、派发核验与故障续接、GitHubAdapter 与 gh --attach 原生附件、Superpowers/CSR 无头契约与多仓配置合并
 ---
 
 # Runner、SCM 适配与 Superpowers / CSR 嵌入
@@ -52,13 +52,13 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 **CSR 策略完全解耦**：`factory/csr_bridge.py`（L2）只对 `preflight.json` 与 `final.json` 执行严格 fail-closed 校验（核对 `head_sha`、`score_result.merge_allowed` 与 `open_blocking_fps`）并解析 `RESOLVING` 结果状态（`resolved` / `dismissed_only` / `needs_human` / `no_actionable_changes`）；`IntakeSpec.overrides` 支持按次覆盖 `provider`、`csr_review_skill`、`csr_resolve_skill`、`csr_auto_resolve` 与 `merge_method`。
 
-## 3. `GitHubAdapter` 与 `gist_git` 二进制证据上传
+## 3. `GitHubAdapter` 与 `gh --attach` 原生附件上传
 
 `factory/scm/base.py`（L0）定义 `SCMAdapter` Protocol；全库仅 `factory/scm/github.py`（L3）允许调用 `gh` CLI（`ARCH-004`）：
 
 - **幂等 PR 打开与更新**：`create_or_update_pr` 先经 `find_open_pr(head_branch)` 查询已有打开 PR，存在则 `gh pr edit` 更新标题与正文，否则 `gh pr create`，彻底消除崩溃重试时的重复创建错误。
 - **CI 聚合与失败日志抓取**：`get_ci_status` 先校验远端 `headRefOid` 与目标 `head_sha` 匹配，再汇总 `statusCheckRollup`。CheckRun 按工作流和检查名分组，StatusContext 按上下文分组，每组只统计最新结果。依次取完成、开始或创建时间比较，时间相同或均缺失时取列表中靠后的一条。最新结果为取消时仍判失败。即使已上报检查全部成功，`mergeStateStatus` 为 `BLOCKED` 或 `UNKNOWN` 时仍等待。遇到 `BLOCKED` 时按目标分支生效的规则集列出尚未上报的必需检查名称。规则不可读、审批未完成或同名检查的来源不匹配时，仍以 GitHub 的阻塞状态为准。对失败的 GitHub Actions 运行自动执行 `gh run view <run_id> --log-failed` 并截断尾段回传。
-- **`gist_git` 二进制 PNG 上传**：首次上传先用 `gh gist create` 创建 secret 占位 Gist 并立即将 `ui_evidence_gist_id` 落盘，随后委托 L1 `git_ops.push_files_to_gist_repo` 在临时目录 clone、拷贝 PNG、commit 并 push（`finally` 必清理临时目录；失败时经 `EvidenceUploadError.gist_id` 保留已建 Gist 供重试），生成固定 commit SHA 的 `raw` URL 嵌入 PR 正文；`REVERIFYING` 重拍截图时复用同一 Gist 刷新。仅发布批准清单中的快照。私有仓默认关闭发布。自定义 SCM 适配器需支持首次发布时的 `create_only` 及重试与复验时的 `expected_pr` 关键字参数。
+- **`gh --attach` 原生私密附件上传**：`create_or_update_pr(..., attachments=...)` 支持为 `gh pr create` / `gh pr edit` 追加重复 `--attach <path>`，由 GitHub 原生将正文中的本地图片 Markdown 引用原地替换为受仓库权限保护的附件 URL（`https://github.com/user-attachments/assets/...`）。带附件回读校验验证 PR 仍为 `OPEN`、分支与 `HEAD` 匹配、目标区块标记完整且无残留本地文件路径占位。自定义 SCM 适配器需支持首次发布时的 `create_only`、重试与复验时的 `expected_pr` 及可选的 `attachments` 关键字参数。
 
 ## 4. 外循环输入契约、三层配置合并与工作区引导
 
@@ -144,4 +144,4 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
   - **子进程 `PYTHONPATH` 隔离**：L1 `cmd_runner.clean_subprocess_env`（复用于 `git_ops` 与目标仓命令执行）在调用目标仓外部命令前自动剥离 `PYTHONPATH` 中指向 `software-factory` 仓库的条目（若剥离后为空则移除该键），防止工厂模块污染目标仓脚本与测试环境；后台守护进程自举 `_spawn_detached_worker` 则显式保留 `PYTHONPATH`。
   - `factory/store.py` 逐项检查 `.factory/`、`.csr/` 与 `.worktrees/`。若外部规则已忽略全部三个目录，则跳过写入。否则将三条规则写入目标仓 `<git-common-dir>/info/exclude` 的受管区块，无需修改目标仓的 `.gitignore`。
   - 脱离运行的监督进程和工作进程以运行目录为工作目录，Paseo 通知和归档命令使用用户主目录，避免清理 worktree 后丢失当前目录。
-- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（具备定向能力且开启 PR 嵌入时按当前活跃账号校验 `gist` scope 并探测 `gist.github.com` 的 `git credential fill` 就绪度）、`paseo_daemon`、`paseo_config`（由 L3 `PaseoRunner.check_runner_configs` 对照 `paseo provider ls --json` 与 `paseo provider models <provider> --json` 交叉校验配置中的 provider、model、mode ID 与 thinking 选项；优先读取结构化 `modeIds`/`modes[].id`，对展示名清单归一化为合法 slug/alias mode ID 并执行大小写精确匹配，且对无 mode 支持的 provider 拦截显式 mode 配置）与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。
+- **环境诊断与前台入口**：`python3 -m factory.cli doctor` 统一检查 `python`、`git`、`config`、`gh_auth`（校验 `gh auth status` 登录就绪）、`paseo_daemon`、`paseo_config`（由 L3 `PaseoRunner.check_runner_configs` 对照 `paseo provider ls --json` 与 `paseo provider models <provider> --json` 交叉校验配置中的 provider、model、mode ID 与 thinking 选项；优先读取结构化 `modeIds`/`modes[].id`，对展示名清单归一化为合法 slug/alias mode ID 并执行大小写精确匹配，且对无 mode 支持的 provider 拦截显式 mode 配置）与 `csr_home`；前台对话操作规程见 [factory-deliver Skill](../../skills/factory-deliver/SKILL.md) 与 [状态机、预算熔断与合入终检](./state-machine-and-gates.md)。

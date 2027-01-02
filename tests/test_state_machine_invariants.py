@@ -302,10 +302,9 @@ class TestStateMachineInvariants(unittest.TestCase):
             pr_number=10,
             pr_url="https://github.com/example/traceboard/pull/10",
             head_sha="sha-verified",
-            ui_evidence_gist_id="gist123",
         )
         self.assertEqual(reviewing.state, State.REVIEWING)
-        self.assertEqual(reviewing.ui_evidence_gist_id, "gist123")
+        self.assertEqual(reviewing.pr_number, 10)
 
     def test_orthogonal_budgets_and_ci_fix_rereview_pass_not_penalized(self) -> None:
         cfg = _make_repo_cfg(max_review_rounds=3, max_ci_fix_rounds=2)

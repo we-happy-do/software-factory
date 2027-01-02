@@ -3,153 +3,77 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
-import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from factory.git_ops import GitError, check_git_credential_for_host, push_files_to_gist_repo
-from factory.models import VALID_MERGE_METHODS, CIStatus, PRSnapshot, UploadedAsset
+from factory.models import VALID_MERGE_METHODS, CIStatus, PRSnapshot
 from factory.scm.base import SCMError
+from factory.scm.github_helpers import (
+    _ACTIONS_JOB_ID_RE,
+    _ACTIONS_RUN_ID_RE,
+    _PR_URL_NUM_RE,
+    _TRANSIENT_GH_RE,
+    _classify_check_entry,
+    _latest_checks,
+    _parse_pr_snapshot,
+    _pr_matches_create,
+    _pr_matches_edit,
+    _truncate_log_tail,
+)
 
 _PR_JSON_FIELDS = "number,url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,title,body"
-_PR_URL_NUM_RE = re.compile(r"/pull/(\d+)\b")
-_GIST_URL_RE = re.compile(r"https://gist\.github\.com/(?:([^/\s]+)/)?([0-9a-fA-F]+)\b")
-_ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)\b")
-_ACTIONS_JOB_ID_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)\b")
-_GIST_SCOPE_RE = re.compile(r"\bgist\b", re.IGNORECASE)
-_TRANSIENT_GH_RE = re.compile(
-    r"\b(?:unexpected\s+eof|eof|connection\s+reset|connection\s+refused|broken\s+pipe|"
-    r"tls\s+handshake\s+timeout|i/o\s+timeout|timed\s+out|bad\s+gateway|"
-    r"service\s+unavailable|gateway\s+timeout|http\s*50[234]|"
-    r"could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution)\b",
-    re.IGNORECASE,
-)
 _GH_RETRY_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
-_PASS_CONCLUSIONS: frozenset[str] = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
-_PENDING_STATUS_STATES: frozenset[str] = frozenset({"PENDING", "EXPECTED", ""})
-_MAX_LOG_TAIL_CHARS = 8000
 
 
 def _is_transient_gh_output(proc: subprocess.CompletedProcess[str]) -> bool:
-    return proc.returncode != 0 and _TRANSIENT_GH_RE.search(f"{proc.stderr or ''}\n{proc.stdout or ''}") is not None
-
-
-class EvidenceUploadError(SCMError):
-    """SCMError preserving created `gist_id` so the engine can reuse it on retry."""
-
-    def __init__(self, message: str, *, gist_id: str | None = None, code: str = "EVIDENCE_UPLOAD_FAILED") -> None:
-        super().__init__(message, code=code)
-        self.gist_id = gist_id
-
-
-def _parse_pr_snapshot(data: Mapping[str, Any]) -> PRSnapshot:
-    raw_num, raw_url = data.get("number"), data.get("url")
-    if isinstance(raw_num, bool) or not isinstance(raw_num, int) or raw_num <= 0:
-        raise SCMError(f"PR JSON missing valid number: {data!r}", code="PR_PARSE_ERROR")
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise SCMError(f"PR JSON missing valid url: {data!r}", code="PR_PARSE_ERROR")
-    return PRSnapshot(
-        number=raw_num, url=raw_url.strip(), state=str(data.get("state") or "OPEN"),
-        head_sha=str(data.get("headRefOid") or ""), head_branch=str(data.get("headRefName") or ""),
-        base_branch=str(data.get("baseRefName") or "main"), is_draft=bool(data.get("isDraft", False)),
-        mergeable=str(data.get("mergeable") or "UNKNOWN"), merge_state_status=str(data.get("mergeStateStatus") or "UNKNOWN"),
-        title=str(data.get("title") or ""), body=str(data.get("body") or ""),
+    return (
+        proc.returncode != 0
+        and _TRANSIENT_GH_RE.search(f"{proc.stderr or ''}\n{proc.stdout or ''}") is not None
     )
 
 
-def _active_account_scope_lines(output: str) -> list[str]:
-    """Return `Token scopes:` lines scoped to active accounts (or all lines for single-account output)."""
-    lines = output.splitlines()
-    if not any("active account:" in ln.lower() for ln in lines):
-        return [ln for ln in lines if "token scopes:" in ln.lower()]
-    blocks: list[list[str]] = []
-    cur: list[str] = []
-    for ln in lines:
-        if "logged in to " in ln.lower() and cur:
-            blocks.append(cur)
-            cur = [ln]
-        else:
-            cur.append(ln)
-    if cur:
-        blocks.append(cur)
-    active_scopes: list[str] = []
-    for blk in blocks:
-        if any(re.search(r"active account:\s*true\b", ln, re.IGNORECASE) for ln in blk):
-            active_scopes.extend(ln for ln in blk if "token scopes:" in ln.lower())
-    return active_scopes
-
-
-def _truncate_log_tail(text: str, max_lines: int) -> str:
-    lines = text.splitlines()
-    tail = "\n".join(lines[-max_lines:]) if max_lines > 0 else text
-    return tail[-_MAX_LOG_TAIL_CHARS:]
-
-
-def _latest_checks(rollup: Any) -> list[Mapping[str, Any]]:
-    latest: dict[tuple[str | None, str], tuple[str, Mapping[str, Any]]] = {}
-    for entry in rollup if isinstance(rollup, list) else []:
-        if not isinstance(entry, Mapping):
-            continue
-        key = (None, entry["context"]) if "context" in entry else (entry.get("workflowName") or "", entry.get("name"))
-        times = (entry.get(field) for field in ("completedAt", "startedAt", "createdAt"))
-        timestamp = next((t for t in times if t and t != "0001-01-01T00:00:00Z"), "")
-        if key not in latest or timestamp >= latest[key][0]:
-            latest[key] = timestamp, entry
-    return [entry for _, entry in latest.values()]
-
-
-def _classify_check_entry(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
-    """Return (category: pass|pending|fail, name, detail_status, url) for a rollup entry."""
-    name = str(entry.get("name") or entry.get("context") or "unknown")
-    url = str(entry.get("detailsUrl") or entry.get("targetUrl") or entry.get("link") or "")
-
-    if "bucket" in entry:
-        bucket = str(entry.get("bucket") or "").strip().lower()
-        state = str(entry.get("state") or bucket).upper()
-        if bucket in {"pass", "skipping"}:
-            return "pass", name, state, url
-        if bucket in {"fail", "cancel"}:
-            return "fail", name, state, url
-        return "pending", name, state, url
-
-    if "status" in entry or "conclusion" in entry:
-        status_u = str(entry.get("status") or "").strip().upper()
-        concl_u = str(entry.get("conclusion") or "").strip().upper()
-        if status_u != "COMPLETED" and not concl_u:
-            return "pending", name, status_u or "PENDING", url
-        if concl_u in _PASS_CONCLUSIONS:
-            return "pass", name, concl_u, url
-        return "fail", name, concl_u or status_u or "FAILURE", url
-
-    state_u = str(entry.get("state") or "").strip().upper()
-    if state_u == "SUCCESS":
-        return "pass", name, state_u, url
-    if state_u in _PENDING_STATUS_STATES:
-        return "pending", name, state_u or "PENDING", url
-    return "fail", name, state_u, url
-
-
 class GitHubAdapter:
-    """SCMAdapter implementation backed by the GitHub `gh` CLI and L1 `git_ops`."""
+    """SCMAdapter implementation backed by the GitHub `gh` CLI."""
 
-    def __init__(self, *, binary: str = "gh", log_tail_lines: int = 80, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+    def __init__(
+        self,
+        *,
+        binary: str = "gh",
+        log_tail_lines: int = 80,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.binary = binary
         self.log_tail_lines = log_tail_lines
         self._sleep = sleep_fn
 
-    def _run_gh(self, args: list[str], *, cwd: Path | None = None, timeout: int | None = 120, retry: bool = True) -> subprocess.CompletedProcess[str]:
+    def _run_gh(
+        self,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: int | None = 120,
+        retry: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
         delays = _GH_RETRY_BACKOFFS if retry else ()
         for attempt in range(len(delays) + 1):
             try:
-                proc = subprocess.run([self.binary, *args], cwd=str(cwd) if cwd is not None else None, capture_output=True, text=True, check=False, timeout=timeout)
+                proc = subprocess.run(
+                    [self.binary, *args],
+                    cwd=str(cwd) if cwd is not None else None,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=timeout,
+                )
             except subprocess.TimeoutExpired as exc:
-                raise SCMError(f"gh {' '.join(args[:2])} timed out after {timeout}s", code="SCM_TIMEOUT") from exc
+                raise SCMError(
+                    f"gh {' '.join(args[:2])} timed out after {timeout}s", code="SCM_TIMEOUT"
+                ) from exc
             except OSError as exc:
                 raise SCMError(f"gh CLI unavailable: {exc}", code="SCM_UNAVAILABLE") from exc
             if attempt < len(delays) and _is_transient_gh_output(proc):
@@ -159,10 +83,18 @@ class GitHubAdapter:
         raise AssertionError("unreachable")
 
     def _run_gh_mutating(
-        self, args: list[str], *, cwd: Path, action: str, code: str, readback: Callable[[], Any],
-        readback_on_any_error: bool = False, abort_on_readback_error: bool = False,
+        self,
+        args: list[str],
+        *,
+        cwd: Path,
+        action: str,
+        code: str,
+        readback: Callable[[], Any],
+        readback_on_any_error: bool = False,
+        abort_on_readback_error: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str] | None, Any]:
         """Run a mutating `gh` command; read back remote state on transient errors and retry up to 2x."""
+
         def _probe() -> Any:
             try:
                 return readback()
@@ -191,7 +123,9 @@ class GitHubAdapter:
             self._require_ok(proc, action=action, code=code)
         raise AssertionError("unreachable")
 
-    def _require_ok(self, proc: subprocess.CompletedProcess[str], *, action: str, code: str) -> None:
+    def _require_ok(
+        self, proc: subprocess.CompletedProcess[str], *, action: str, code: str
+    ) -> None:
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or "no stderr"
             raise SCMError(f"gh {action} failed (rc={proc.returncode}): {detail}", code=code)
@@ -203,23 +137,15 @@ class GitHubAdapter:
         try:
             return json.loads(stripped)
         except json.JSONDecodeError as exc:
-            raise SCMError(f"Malformed JSON from gh {action}: {stripped[:200]!r}", code="SCM_PARSE_ERROR") from exc
-
-    def _resolve_login(self, *, gist_id: str | None = None) -> str:
-        try:
-            proc = self._run_gh(["api", "user", "--jq", ".login"], timeout=30)
-        except SCMError as exc:
-            if gist_id:
-                raise EvidenceUploadError(str(exc), gist_id=gist_id) from exc
-            raise
-        if proc.returncode != 0 or not proc.stdout.strip():
-            detail = (proc.stderr or proc.stdout or "").strip() or "empty login"
-            raise EvidenceUploadError(f"Failed to resolve GitHub login via gh api user: {detail}", gist_id=gist_id)
-        return proc.stdout.strip().splitlines()[0].strip()
+            raise SCMError(
+                f"Malformed JSON from gh {action}: {stripped[:200]!r}", code="SCM_PARSE_ERROR"
+            ) from exc
 
     def _fetch_failed_log_tail(self, repo_root: Path, *selector: str) -> str:
         try:
-            proc = self._run_gh(["run", "view", *selector, "--log-failed"], cwd=repo_root, timeout=60)
+            proc = self._run_gh(
+                ["run", "view", *selector, "--log-failed"], cwd=repo_root, timeout=60
+            )
         except SCMError:
             return ""
         if proc.returncode != 0:
@@ -245,7 +171,10 @@ class GitHubAdapter:
 
     def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
         """Locate an existing open PR for `head_branch`, or return None."""
-        proc = self._run_gh(["pr", "list", "--head", head_branch, "--state", "open", "--json", _PR_JSON_FIELDS], cwd=repo_root)
+        proc = self._run_gh(
+            ["pr", "list", "--head", head_branch, "--state", "open", "--json", _PR_JSON_FIELDS],
+            cwd=repo_root,
+        )
         self._require_ok(proc, action="pr list", code="PR_QUERY_FAILED")
         items = self._parse_json(proc.stdout, action="pr list")
         if not isinstance(items, list):
@@ -260,67 +189,154 @@ class GitHubAdapter:
         return _parse_pr_snapshot(items[0])
 
     def create_or_update_pr(
-        self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str,
-        *, expected_pr: PRSnapshot | None = None, create_only: bool = False,
+        self,
+        repo_root: Path,
+        base_branch: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        *,
+        expected_pr: PRSnapshot | None = None,
+        create_only: bool = False,
+        attachments: Sequence[Path] = (),
     ) -> PRSnapshot:
         """Idempotently update an existing open PR or create a new one for `head_branch`."""
+        resolved_attachments: list[Path] = []
+        for item in attachments:
+            resolved = Path(item).expanduser().resolve()
+            if not resolved.is_file():
+                raise SCMError(
+                    f"Attachment file not found or not a regular file: {resolved}",
+                    code="ATTACHMENT_NOT_FOUND",
+                )
+            resolved_attachments.append(resolved)
+        attach_args = [arg for p in resolved_attachments for arg in ("--attach", str(p))]
+
         norm_base = base_branch.strip().removeprefix("origin/")
         existing = self.find_open_pr(repo_root, head_branch)
         if create_only and existing is not None:
             raise SCMError("分支已出现新 PR，请重试", code="PR_UPDATE_FAILED")
+
         def _check_expected(cur: PRSnapshot | None) -> None:
             if expected_pr is not None and (
-                cur is None or cur.number != expected_pr.number or cur.state != "OPEN"
-                or cur.head_branch != head_branch or cur.body != expected_pr.body or cur.head_sha != expected_pr.head_sha
+                cur is None
+                or cur.number != expected_pr.number
+                or cur.state != "OPEN"
+                or cur.head_branch != head_branch
+                or cur.body != expected_pr.body
+                or cur.head_sha != expected_pr.head_sha
             ):
-                raise SCMError("原 PR 已关闭、被替换、版本或正文已变化，请重试", code="PR_UPDATE_FAILED")
+                raise SCMError(
+                    "原 PR 已关闭、被替换、版本或正文已变化，请重试", code="PR_UPDATE_FAILED"
+                )
 
         _check_expected(existing)
         if existing is not None:
             if existing.base_branch.strip().removeprefix("origin/") != norm_base:
-                raise SCMError(f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}", code="PR_BASE_MISMATCH")
+                raise SCMError(
+                    f"Existing open PR #{existing.number} targets {existing.base_branch!r}, expected {norm_base!r}",
+                    code="PR_BASE_MISMATCH",
+                )
             title_args = [] if expected_pr is not None else ["--title", title]
+
+            def _edit_ok(cur: PRSnapshot) -> bool:
+                return _pr_matches_edit(
+                    cur,
+                    existing=existing,
+                    head_branch=head_branch,
+                    title=title,
+                    body=body,
+                    expected_pr=expected_pr,
+                    resolved_attachments=resolved_attachments,
+                    raw_attachments=attachments,
+                )
 
             def _read_edited() -> PRSnapshot | None:
                 try:
                     cur = self.get_pr_status(repo_root, existing.number)
                 except SCMError as exc:
                     if expected_pr is not None:
-                        raise SCMError(f"编辑后回读 PR 状态失败，已停止重试: {exc}", code="PR_UPDATE_FAILED") from exc
+                        raise SCMError(
+                            f"编辑后回读 PR 状态失败，已停止重试: {exc}", code="PR_UPDATE_FAILED"
+                        ) from exc
                     raise
+                if _edit_ok(cur):
+                    return cur
                 if expected_pr is not None:
-                    if cur.number == expected_pr.number and cur.state == "OPEN" and cur.head_branch == head_branch and cur.head_sha == expected_pr.head_sha and cur.body == body:
-                        return cur
                     _check_expected(cur)
-                    return None
-                return cur if cur.body == body and cur.title == title else None
+                return None
 
             _, found = self._run_gh_mutating(
-                ["pr", "edit", str(existing.number), *title_args, "--body", body],
-                cwd=repo_root, action="pr edit", code="PR_UPDATE_FAILED",
-                readback=_read_edited, abort_on_readback_error=(expected_pr is not None),
+                ["pr", "edit", str(existing.number), *title_args, "--body", body, *attach_args],
+                cwd=repo_root,
+                action="pr edit",
+                code="PR_UPDATE_FAILED",
+                readback=_read_edited,
+                abort_on_readback_error=(expected_pr is not None),
             )
-            return found if found is not None else self.get_pr_status(repo_root, existing.number)
+            if isinstance(found, PRSnapshot):
+                return found
+            cur = self.get_pr_status(repo_root, existing.number)
+            if not _edit_ok(cur):
+                raise SCMError("编辑后回读 PR 状态或正文与预期不符", code="PR_UPDATE_FAILED")
+            return cur
+
+        def _create_ok(cur: PRSnapshot) -> bool:
+            return _pr_matches_create(
+                cur,
+                head_branch=head_branch,
+                norm_base=norm_base,
+                body=body,
+                resolved_attachments=resolved_attachments,
+                raw_attachments=attachments,
+            )
+
+        def _read_created() -> PRSnapshot | None:
+            cur = self.find_open_pr(repo_root, head_branch)
+            return cur if cur is not None and _create_ok(cur) else None
 
         proc, found = self._run_gh_mutating(
-            ["pr", "create", "--base", norm_base, "--head", head_branch, "--title", title, "--body", body],
-            cwd=repo_root, action="pr create", code="PR_CREATE_FAILED",
-            readback=lambda: self.find_open_pr(repo_root, head_branch),
+            [
+                "pr",
+                "create",
+                "--base",
+                norm_base,
+                "--head",
+                head_branch,
+                "--title",
+                title,
+                "--body",
+                body,
+                *attach_args,
+            ],
+            cwd=repo_root,
+            action="pr create",
+            code="PR_CREATE_FAILED",
+            readback=_read_created,
         )
-        if found is not None:
+        if isinstance(found, PRSnapshot):
             return found
         assert proc is not None
         match = _PR_URL_NUM_RE.search(proc.stdout)
-        if match:
-            return self.get_pr_status(repo_root, int(match.group(1)))
-        located = self.find_open_pr(repo_root, head_branch)
-        if located is None:
-            raise SCMError(f"PR created for {head_branch!r} but could not resolve PR number from output", code="PR_CREATE_FAILED")
-        return located
+        created = (
+            self.get_pr_status(repo_root, int(match.group(1)))
+            if match
+            else self.find_open_pr(repo_root, head_branch)
+        )
+        if created is None:
+            raise SCMError(
+                f"PR created for {head_branch!r} but could not resolve PR number from output",
+                code="PR_CREATE_FAILED",
+            )
+        if not _create_ok(created):
+            raise SCMError("创建后回读 PR 状态或附件正文与预期不符", code="PR_CREATE_FAILED")
+        return created
 
     def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
         """Fetch current PR state, head SHA, and mergeability metadata."""
-        proc = self._run_gh(["pr", "view", str(pr_number), "--json", _PR_JSON_FIELDS], cwd=repo_root)
+        proc = self._run_gh(
+            ["pr", "view", str(pr_number), "--json", _PR_JSON_FIELDS], cwd=repo_root
+        )
         self._require_ok(proc, action="pr view", code="PR_VIEW_FAILED")
         data = self._parse_json(proc.stdout, action="pr view")
         if not isinstance(data, Mapping):
@@ -330,7 +346,13 @@ class GitHubAdapter:
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
         """Inspect PR status checks and attach truncated failed Actions run logs."""
         proc = self._run_gh(
-            ["pr", "view", str(pr_number), "--json", "statusCheckRollup,headRefOid,mergeStateStatus,baseRefName"],
+            [
+                "pr",
+                "view",
+                str(pr_number),
+                "--json",
+                "statusCheckRollup,headRefOid,mergeStateStatus,baseRefName",
+            ],
             cwd=repo_root,
         )
         observed_at = datetime.now(timezone.utc).isoformat()
@@ -343,7 +365,10 @@ class GitHubAdapter:
         observed = actual_sha if isinstance(data.get("headRefOid"), str) else None
         if actual_sha and head_sha.strip() and actual_sha != head_sha.strip():
             return CIStatus(
-                head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at, state="PENDING",
+                head_sha=head_sha,
+                observed_head_sha=observed,
+                observed_at=observed_at,
+                state="PENDING",
                 summary=f"Waiting for PR headRefOid ({actual_sha}) to match {head_sha}",
             )
 
@@ -402,83 +427,66 @@ class GitHubAdapter:
             summary = f"All {total} status checks passed" if total else "No status checks reported"
 
         return CIStatus(
-            head_sha=head_sha, observed_head_sha=observed, observed_at=observed_at, state=state,
-            total_checks=total, passed_checks=passed_count, failed_checks=failed_entries,
-            pending_checks=pending_names, summary=summary,
+            head_sha=head_sha,
+            observed_head_sha=observed,
+            observed_at=observed_at,
+            state=state,
+            total_checks=total,
+            passed_checks=passed_count,
+            failed_checks=failed_entries,
+            pending_checks=pending_names,
+            summary=summary,
         )
 
-    def upload_evidence(self, png_paths: list[Path], gist_id: str | None = None, description: str = "") -> tuple[str, list[UploadedAsset]]:
-        """Upload binary PNG evidence via secret Gist Git push, reusing `gist_id` if provided."""
-        if not png_paths:
-            raise EvidenceUploadError("png_paths must be non-empty", gist_id=gist_id)
-        target_gist_id = gist_id.strip() if isinstance(gist_id, str) and gist_id.strip() else ""
-        resolved_paths: list[Path] = []
-        seen_names: set[str] = set()
-        for item in png_paths:
-            resolved = Path(item).expanduser().resolve()
-            if not resolved.is_file():
-                raise EvidenceUploadError(f"Evidence file not found or not a regular file: {resolved}", gist_id=target_gist_id or None)
-            if resolved.name in seen_names:
-                raise EvidenceUploadError(f"Duplicate evidence filename in upload batch: {resolved.name!r}", gist_id=target_gist_id or None)
-            seen_names.add(resolved.name)
-            resolved_paths.append(resolved)
-        desc, owner = description.strip() or "Software Factory UI verification evidence", ""
-
-        if not target_gist_id:
-            with tempfile.TemporaryDirectory(prefix="factory-gist-init-") as tmp_dir:
-                readme = Path(tmp_dir) / "README.md"
-                readme.write_text(f"# UI Verification Evidence\n\n{desc}\n", encoding="utf-8")
-                proc = self._run_gh(["gist", "create", "--desc", desc, str(readme)], timeout=60, retry=False)
-            self._require_ok(proc, action="gist create", code="EVIDENCE_UPLOAD_FAILED")
-            match = _GIST_URL_RE.search(proc.stdout)
-            if not match:
-                raise EvidenceUploadError(f"Could not parse gist_id from gh gist create output: {proc.stdout!r}", gist_id=None)
-            owner, target_gist_id = (match.group(1) or "").strip(), match.group(2).strip()
-
-        if not owner:
-            owner = self._resolve_login(gist_id=target_gist_id)
-
-        try:
-            commit_sha = push_files_to_gist_repo(f"https://gist.github.com/{target_gist_id}.git", resolved_paths, desc)
-        except GitError as exc:
-            raise EvidenceUploadError(f"Failed to push PNG evidence to gist {target_gist_id}: {exc}", gist_id=target_gist_id) from exc
-
-        assets = [
-            UploadedAsset(
-                filename=path.name, commit_sha=commit_sha, gist_id=target_gist_id,
-                raw_url=f"https://gist.githubusercontent.com/{owner}/{target_gist_id}/raw/{commit_sha}/{quote(path.name)}",
-            )
-            for path in resolved_paths
-        ]
-        return target_gist_id, assets
-
-    def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool, expected_head_sha: str | None = None) -> str:
+    def merge_pr(
+        self,
+        repo_root: Path,
+        pr_number: int,
+        method: str,
+        delete_branch: bool,
+        expected_head_sha: str | None = None,
+    ) -> str:
         """Merge a pull request using `method` and return the resulting merge commit SHA."""
         del delete_branch
         norm_method = method.strip().lower()
         if norm_method not in VALID_MERGE_METHODS:
-            raise SCMError(f"Unsupported merge method {method!r}; expected one of {sorted(VALID_MERGE_METHODS)}", code="INVALID_MERGE_METHOD")
+            raise SCMError(
+                f"Unsupported merge method {method!r}; expected one of {sorted(VALID_MERGE_METHODS)}",
+                code="INVALID_MERGE_METHOD",
+            )
         args = ["pr", "merge", str(pr_number), f"--{norm_method}"]
         if expected_head_sha and expected_head_sha.strip():
             args.extend(["--match-head-commit", expected_head_sha.strip()])
 
         self._run_gh_mutating(
-            args, cwd=repo_root, action="pr merge", code="PR_MERGE_FAILED",
-            readback=lambda: True if self.get_pr_status(repo_root, pr_number).state.strip().upper() == "MERGED" else None,
+            args,
+            cwd=repo_root,
+            action="pr merge",
+            code="PR_MERGE_FAILED",
+            readback=lambda: (
+                True
+                if self.get_pr_status(repo_root, pr_number).state.strip().upper() == "MERGED"
+                else None
+            ),
             readback_on_any_error=True,
         )
 
-        view_proc = self._run_gh(["pr", "view", str(pr_number), "--json", "mergeCommit"], cwd=repo_root)
+        view_proc = self._run_gh(
+            ["pr", "view", str(pr_number), "--json", "mergeCommit"], cwd=repo_root
+        )
         self._require_ok(view_proc, action="pr view mergeCommit", code="PR_MERGE_FAILED")
         data = self._parse_json(view_proc.stdout, action="pr view mergeCommit")
         merge_commit = data.get("mergeCommit") if isinstance(data, Mapping) else None
         oid = merge_commit.get("oid") if isinstance(merge_commit, Mapping) else None
         if not isinstance(oid, str) or not oid.strip():
-            raise SCMError(f"PR #{pr_number} merged but mergeCommit.oid missing in gh pr view output", code="PR_MERGE_FAILED")
+            raise SCMError(
+                f"PR #{pr_number} merged but mergeCommit.oid missing in gh pr view output",
+                code="PR_MERGE_FAILED",
+            )
         return oid.strip()
 
-    def check_auth_health(self, require_gist_push: bool = False) -> tuple[bool, str]:
-        """Verify GitHub CLI authentication and optional active-account `gist` scope / credential readiness."""
+    def check_auth_health(self) -> tuple[bool, str]:
+        """Verify GitHub CLI authentication readiness."""
         try:
             proc = self._run_gh(["auth", "status"], timeout=20)
         except SCMError as exc:
@@ -486,15 +494,4 @@ class GitHubAdapter:
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or "not authenticated"
             return False, f"gh auth status failed (rc={proc.returncode}): {detail}"
-        combined = f"{proc.stdout}\n{proc.stderr}"
-        if require_gist_push:
-            scope_lines = _active_account_scope_lines(combined)
-            if scope_lines and not any(_GIST_SCOPE_RE.search(line) for line in scope_lines):
-                return False, "gh active account token is missing 'gist' scope required for gist_git evidence upload"
-            try:
-                login = self._resolve_login()
-            except SCMError as exc:
-                return False, str(exc)
-            cred_ok, cred_msg = check_git_credential_for_host("gist.github.com")
-            return (True, f"gh authenticated as {login} with gist_git evidence readiness") if cred_ok else (False, cred_msg)
         return True, "gh authenticated"

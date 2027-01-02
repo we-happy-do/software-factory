@@ -473,7 +473,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             self.assertIn("better-paseo-antigravity", cfg_by_name.runner.provider_modes)
             self.assertIsNotNone(cfg_by_name.ui_evidence)
             assert cfg_by_name.ui_evidence is not None
-            self.assertEqual(cfg_by_name.ui_evidence.upload_strategy, "gist_git")
+            self.assertFalse(cfg_by_name.ui_evidence.embed_in_pr_body)
             self.assertIsNone(cfg_by_name.ui_evidence.protocol_version)
             self.assertFalse(cfg_by_name.ui_evidence.supports_retake)
 

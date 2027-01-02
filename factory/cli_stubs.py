@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from factory import models
@@ -43,24 +44,37 @@ class StubSCM:
         return None
 
     def create_or_update_pr(
-        self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str
+        self,
+        repo_root: Path,
+        base_branch: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        *,
+        expected_pr: models.PRSnapshot | None = None,
+        create_only: bool = False,
+        attachments: Sequence[Path] = (),
     ) -> models.PRSnapshot:
-        del repo_root, body
-        return models.PRSnapshot(1, "https://example.invalid/pr/1", "OPEN", "0" * 40, head_branch, base_branch, title=title)
+        del repo_root, body, expected_pr, create_only, attachments
+        return models.PRSnapshot(
+            1,
+            "https://example.invalid/pr/1",
+            "OPEN",
+            "0" * 40,
+            head_branch,
+            base_branch,
+            title=title,
+        )
 
     def get_pr_status(self, repo_root: Path, pr_number: int) -> models.PRSnapshot:
         del repo_root
-        return models.PRSnapshot(pr_number, f"https://example.invalid/pr/{pr_number}", "OPEN", "0" * 40)
+        return models.PRSnapshot(
+            pr_number, f"https://example.invalid/pr/{pr_number}", "OPEN", "0" * 40
+        )
 
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> models.CIStatus:
         del repo_root, pr_number
         return models.CIStatus(head_sha=head_sha, state="SUCCESS", summary="stub ci pass")
-
-    def upload_evidence(
-        self, png_paths: list[Path], gist_id: str | None = None, description: str = ""
-    ) -> tuple[str, list[models.UploadedAsset]]:
-        del png_paths, description
-        return gist_id or "stub-gist", []
 
     def merge_pr(
         self,

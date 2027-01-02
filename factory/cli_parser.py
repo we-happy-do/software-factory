@@ -9,21 +9,84 @@ from factory import models
 def register_commands(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     specs: dict[str, tuple[str, tuple[tuple[str, dict[str, Any]], ...]]] = {
-        "init": ("Initialize a new factory run", (*[(f, {"default": None}) for f in ("--repo", "--title", "--summary", "--design-file", "--intake", "--use-existing-worktree", "--config")], ("--ui-touched", {"action": "store_true"}), ("--acceptance", {"action": "append", "default": None}), ("--after", {"action": "append", "default": None}))),
-        "freeze": ("Freeze design document before background execution", (("--run", {"required": True}), ("--design-file", {"default": None}), ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        "run": ("Run orchestration loop (foreground or --detach)", (("--run", {"action": "append", "required": True}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        "resume": ("Resume a WAITING_HUMAN or ESCALATED run", (("--run", {"required": True}), *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")], ("--extra-rounds", {"type": int, "default": 0}), *[(f, {"action": "store_true"}) for f in ("--allow-ratchet-once", "--reverify", "--accept-review", "--detach")])),
-        "retry-cleanup": ("Retry terminal cleanup", (("--run", {"required": True}), ("--config", {"default": None}))),
-        "abort": ("Stop active worker/agent and abort a run", (("--run", {"required": True}), ("--reason", {"default": "aborted by user"}), ("--config", {"default": None}))),
-        "doctor": ("Check runtime environment, auth, daemon, and config", (("--config", {"default": None}),)),
+        "init": (
+            "Initialize a new factory run",
+            (
+                *[
+                    (f, {"default": None})
+                    for f in (
+                        "--repo",
+                        "--title",
+                        "--summary",
+                        "--intake",
+                        "--use-existing-worktree",
+                        "--config",
+                    )
+                ],
+                ("--ui-touched", {"action": "store_true"}),
+                ("--acceptance", {"action": "append", "default": None}),
+                ("--after", {"action": "append", "default": None}),
+                ("--design-diagram", {"action": "append", "default": None}),
+            ),
+        ),
+        "freeze": (
+            "Freeze design document before background execution",
+            (
+                ("--run", {"required": True}),
+                ("--design-diagram", {"action": "append", "default": None}),
+                ("--frozen-by", {"choices": ("human", "policy"), "default": "human"}),
+                ("--after", {"action": "append", "default": None}),
+                ("--config", {"default": None}),
+            ),
+        ),
+        "run": (
+            "Run orchestration loop (foreground or --detach)",
+            (
+                ("--run", {"action": "append", "required": True}),
+                ("--after", {"action": "append", "default": None}),
+                ("--config", {"default": None}),
+            ),
+        ),
+        "resume": (
+            "Resume a WAITING_HUMAN or ESCALATED run",
+            (
+                ("--run", {"required": True}),
+                *[(f, {"default": None}) for f in ("--decision-file", "--note", "--config")],
+                ("--extra-rounds", {"type": int, "default": 0}),
+                *[
+                    (f, {"action": "store_true"})
+                    for f in ("--allow-ratchet-once", "--reverify", "--accept-review", "--detach")
+                ],
+            ),
+        ),
+        "retry-cleanup": (
+            "Retry terminal cleanup",
+            (("--run", {"required": True}), ("--config", {"default": None})),
+        ),
+        "abort": (
+            "Stop active worker/agent and abort a run",
+            (
+                ("--run", {"required": True}),
+                ("--reason", {"default": "aborted by user"}),
+                ("--config", {"default": None}),
+            ),
+        ),
+        "doctor": (
+            "Check runtime environment, auth, daemon, and config",
+            (("--config", {"default": None}),),
+        ),
     }
     for cmd_name, (help_txt, arg_specs) in specs.items():
         p = sub.add_parser(cmd_name, help=help_txt)
         for flag, kw in arg_specs:
             p.add_argument(flag, **kw)
+        if cmd_name in {"init", "freeze"}:
+            p.add_argument("--design-file", "--design", dest="design_file", default=None)
         if cmd_name == "init":
             p.add_argument("--management-mode", choices=models.MANAGEMENT_MODES)
-            p.add_argument("--archive-agent-on-done", action=argparse.BooleanOptionalAction, default=None)
+            p.add_argument(
+                "--archive-agent-on-done", action=argparse.BooleanOptionalAction, default=None
+            )
         if cmd_name == "run":
             run_grp = p.add_mutually_exclusive_group(required=False)
             run_grp.add_argument("--detach", action="store_true")
@@ -56,11 +119,29 @@ def register_commands(parser: argparse.ArgumentParser) -> None:
     retro_scope.add_argument("--all", action="store_true")
     p_retro.add_argument("--days", type=int, default=7)
     p_retro.add_argument("--config", default=None)
-    qsub = sub.add_parser("queue", help="Inspect, enqueue, or dispatch cross-repo DAG queue").add_subparsers(dest="queue_command", required=True)
+    qsub = sub.add_parser(
+        "queue", help="Inspect, enqueue, or dispatch cross-repo DAG queue"
+    ).add_subparsers(dest="queue_command", required=True)
     for qname, qhelp, qargs in (
-        ("status", "Show global or per-repo queue status", (("--repo", {"default": None}), ("--config", {"default": None}))),
-        ("enqueue", "Enqueue one or more frozen runs and dispatch eligible ones", (("--run", {"action": "append", "required": True}), ("--after", {"action": "append", "default": None}), ("--config", {"default": None}))),
-        ("dispatch", "Reconcile queue and dispatch eligible runs", (("--config", {"default": None}),)),
+        (
+            "status",
+            "Show global or per-repo queue status",
+            (("--repo", {"default": None}), ("--config", {"default": None})),
+        ),
+        (
+            "enqueue",
+            "Enqueue one or more frozen runs and dispatch eligible ones",
+            (
+                ("--run", {"action": "append", "required": True}),
+                ("--after", {"action": "append", "default": None}),
+                ("--config", {"default": None}),
+            ),
+        ),
+        (
+            "dispatch",
+            "Reconcile queue and dispatch eligible runs",
+            (("--config", {"default": None}),),
+        ),
     ):
         qp = qsub.add_parser(qname, help=qhelp)
         for flag, kw in qargs:

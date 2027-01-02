@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -69,14 +70,18 @@ def _init_repo(path: Path) -> Path:
     _run_git(path, "config", "user.email", "test@example.com")
     (path / "README.md").write_text("# Demo\n", encoding="utf-8")
     (path / "tests" / "arch").mkdir(parents=True, exist_ok=True)
-    (path / "tests" / "arch" / "ratchet-baseline.json").write_text('{"limit": 500}\n', encoding="utf-8")
+    (path / "tests" / "arch" / "ratchet-baseline.json").write_text(
+        '{"limit": 500}\n', encoding="utf-8"
+    )
     _run_git(path, "add", "-A")
     _run_git(path, "commit", "-m", "chore: init")
     ensure_factory_excluded(path)
     return path
 
 
-def _make_intake(repo_root: Path, run_id: str = "run-audit-1", *, ui_touched: bool = False) -> IntakeSpec:
+def _make_intake(
+    repo_root: Path, run_id: str = "run-audit-1", *, ui_touched: bool = False
+) -> IntakeSpec:
     design_p = repo_root / ".factory" / "runs" / run_id / "design.md"
     return IntakeSpec(
         run_id=run_id,
@@ -85,7 +90,12 @@ def _make_intake(repo_root: Path, run_id: str = "run-audit-1", *, ui_touched: bo
         target_repo=TargetRepoRef(name="demo", root=str(repo_root), base_branch="main"),
         title="Audit regression test",
         summary="Verify audit fixes",
-        design=DesignRef(spec_path=str(design_p), frozen=True, frozen_by="human", frozen_at="2026-01-01T00:00:00Z"),
+        design=DesignRef(
+            spec_path=str(design_p),
+            frozen=True,
+            frozen_by="human",
+            frozen_at="2026-01-01T00:00:00Z",
+        ),
         ui_touched=ui_touched,
     )
 
@@ -95,7 +105,12 @@ def _make_repo_cfg(repo_root: Path, **kwargs: Any) -> RepoConfig:
         "name": "demo",
         "root": str(repo_root),
         "base_branch": "main",
-        "commands": {"check": None, "verify": None, "wiki_index_check": None, "pr_docs_check": None},
+        "commands": {
+            "check": None,
+            "verify": None,
+            "wiki_index_check": None,
+            "pr_docs_check": None,
+        },
         "runner": RunnerConfig(stage_timeout_sec=30),
         "budgets": BudgetsConfig(ci_poll_interval_sec=0, ci_timeout_sec=10),
         "desktop_notify": False,
@@ -145,15 +160,28 @@ class _FakeRunner:
 class _FakeSCM:
     def __init__(self, pr: PRSnapshot, ci: CIStatus | None = None) -> None:
         self.pr = pr
-        self.ci = ci or CIStatus(head_sha=pr.head_sha, state="SUCCESS", total_checks=1, passed_checks=1)
+        self.ci = ci or CIStatus(
+            head_sha=pr.head_sha, state="SUCCESS", total_checks=1, passed_checks=1
+        )
         self.merge_called = False
 
     def find_open_pr(self, repo_root: Path, head_branch: str) -> PRSnapshot | None:
         del repo_root, head_branch
         return self.pr
 
-    def create_or_update_pr(self, repo_root: Path, base_branch: str, head_branch: str, title: str, body: str) -> PRSnapshot:
-        del repo_root, base_branch, head_branch, title, body
+    def create_or_update_pr(
+        self,
+        repo_root: Path,
+        base_branch: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        *,
+        expected_pr: PRSnapshot | None = None,
+        create_only: bool = False,
+        attachments: Sequence[Path] = (),
+    ) -> PRSnapshot:
+        del repo_root, base_branch, head_branch, title, body, expected_pr, create_only, attachments
         return self.pr
 
     def get_pr_status(self, repo_root: Path, pr_number: int) -> PRSnapshot:
@@ -164,11 +192,14 @@ class _FakeSCM:
         del repo_root, pr_number, head_sha
         return self.ci
 
-    def upload_evidence(self, png_paths: list[Path], gist_id: str | None = None, description: str = "") -> tuple[str, list[Any]]:
-        del png_paths, gist_id, description
-        return "gist1", []
-
-    def merge_pr(self, repo_root: Path, pr_number: int, method: str, delete_branch: bool, expected_head_sha: str | None = None) -> str:
+    def merge_pr(
+        self,
+        repo_root: Path,
+        pr_number: int,
+        method: str,
+        delete_branch: bool,
+        expected_head_sha: str | None = None,
+    ) -> str:
         del repo_root, pr_number, method, delete_branch, expected_head_sha
         self.merge_called = True
         return "9" * 40
@@ -216,7 +247,7 @@ class TestAuditRegressions(unittest.TestCase):
                     script = (
                         '(sleep 0.4; echo stale > "$2") >/dev/null 2>&1 & '
                         'p=$!; printf "%s\\n" "$p" > "$1.tmp" && mv "$1.tmp" "$1"; '
-                        f'echo leader-done; exit {expected_rc}'
+                        f"echo leader-done; exit {expected_rc}"
                     )
                     res = run_logged_command(
                         ["sh", "-c", script, "_", str(pid_file), str(marker_file)],
@@ -239,7 +270,9 @@ class TestAuditRegressions(unittest.TestCase):
                             break
                     self.assertFalse(alive, f"Background pid {gpid} survived normal exit")
                     time.sleep(0.5)
-                    self.assertFalse(marker_file.exists(), "Background descendant wrote after command exit")
+                    self.assertFalse(
+                        marker_file.exists(), "Background descendant wrote after command exit"
+                    )
 
     def test_f002_missing_command_and_engine_runtime_errors_escalate_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,7 +319,7 @@ class TestAuditRegressions(unittest.TestCase):
 
     def test_f003_env_template_quoted_values_with_inline_comments(self) -> None:
         parsed = _parse_env_template_text(
-            '\n'.join(
+            "\n".join(
                 [
                     'A="v" # trailing comment',
                     'B="a" # "b"',
@@ -399,7 +432,12 @@ class TestAuditRegressions(unittest.TestCase):
                 mergeable="MERGEABLE",
                 merge_state_status="CLEAN",
             )
-            eng = FactoryEngine(store, _make_repo_cfg(repo), _FakeRunner(lambda *_a: AgentStatus("a", "idle")), _FakeSCM(pr))
+            eng = FactoryEngine(
+                store,
+                _make_repo_cfg(repo),
+                _FakeRunner(lambda *_a: AgentStatus("a", "idle")),
+                _FakeSCM(pr),
+            )
             observed_state_on_disk: list[State] = []
 
             def _spy_cleanup(*_args: Any, **_kwargs: Any) -> None:
@@ -407,8 +445,13 @@ class TestAuditRegressions(unittest.TestCase):
                 raise OSError("cleanup io failure")
 
             with (
-                mock.patch("factory.engine_stages.git_ops.cleanup_worktree", side_effect=_spy_cleanup),
-                mock.patch("factory.engine_stages.git_ops.delete_merged_branch", side_effect=OSError("branch io failure")),
+                mock.patch(
+                    "factory.engine_stages.git_ops.cleanup_worktree", side_effect=_spy_cleanup
+                ),
+                mock.patch(
+                    "factory.engine_stages.git_ops.delete_merged_branch",
+                    side_effect=OSError("branch io failure"),
+                ),
                 mock.patch.object(store, "write_log", side_effect=OSError("log disk full")),
             ):
                 final = eng.run_until_pause()
@@ -432,11 +475,15 @@ class TestAuditRegressions(unittest.TestCase):
             "factory.scm.github.subprocess.run",
             side_effect=[
                 subprocess.CompletedProcess(["gh"], 0, stdout="[]", stderr=""),
-                subprocess.CompletedProcess(["gh"], 0, stdout="https://github.com/o/r/pull/12\n", stderr=""),
+                subprocess.CompletedProcess(
+                    ["gh"], 0, stdout="https://github.com/o/r/pull/12\n", stderr=""
+                ),
                 subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(created_pr), stderr=""),
             ],
         ) as mock_run:
-            snap = adapter.create_or_update_pr(Path("/tmp"), "origin/main", "factory/demo", "title", "body")
+            snap = adapter.create_or_update_pr(
+                Path("/tmp"), "origin/main", "factory/demo", "title", "body"
+            )
         self.assertEqual(snap.number, 12)
         create_cmd = mock_run.call_args_list[1].args[0]
         self.assertIn("--base", create_cmd)
@@ -480,7 +527,9 @@ class TestAuditRegressions(unittest.TestCase):
                 merge_state_status="CLEAN",
             )
             scm = _FakeSCM(wrong_base_pr)
-            eng = FactoryEngine(store, _make_repo_cfg(repo), _FakeRunner(lambda *_a: AgentStatus("a", "idle")), scm)
+            eng = FactoryEngine(
+                store, _make_repo_cfg(repo), _FakeRunner(lambda *_a: AgentStatus("a", "idle")), scm
+            )
             out = eng.run_until_pause()
             self.assertEqual(out.state, State.ESCALATED)
             assert out.escalation is not None
@@ -526,10 +575,18 @@ class TestAuditRegressions(unittest.TestCase):
                 del op
                 captured_prompts.append(spec.prompt)
                 res_p = store.results_dir / "verifying_visual-r1.json"
-                res_p.write_text(json.dumps({"status": "needs_human", "needs_human_reason": "stop after check"}), encoding="utf-8")
+                res_p.write_text(
+                    json.dumps({"status": "needs_human", "needs_human_reason": "stop after check"}),
+                    encoding="utf-8",
+                )
                 return AgentStatus(aid, "idle")
 
-            eng = FactoryEngine(store, cfg, _FakeRunner(_handler), _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)))
+            eng = FactoryEngine(
+                store,
+                cfg,
+                _FakeRunner(_handler),
+                _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)),
+            )
             out = eng.run_until_pause()
             self.assertEqual(out.state, State.WAITING_HUMAN)
             self.assertTrue(captured_prompts)
@@ -562,7 +619,9 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertTrue(_matches_glob("./.storybook/preview.tsx", ".storybook/**"))
         self.assertFalse(_matches_glob(".storybook/preview.tsx", "storybook/**"))
 
-    def test_f011_implementing_round_num_increments_after_escalation_preserving_evidence(self) -> None:
+    def test_f011_implementing_round_num_increments_after_escalation_preserving_evidence(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             repo = _init_repo(tmp_p / "repo")
@@ -587,7 +646,12 @@ class TestAuditRegressions(unittest.TestCase):
                 calls["n"] += 1
                 return AgentStatus(aid, "timeout")
 
-            eng = FactoryEngine(store, cfg, _FakeRunner(_handler), _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)))
+            eng = FactoryEngine(
+                store,
+                cfg,
+                _FakeRunner(_handler),
+                _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)),
+            )
             esc1 = eng.run_until_pause()
             self.assertEqual(esc1.state, State.ESCALATED)
             self.assertTrue((store.prompts_dir / "implementing-r1-brief.md").is_file())
@@ -620,7 +684,9 @@ class TestAuditRegressions(unittest.TestCase):
                 forbidden_globs=[".env*"],
             )
             self.assertEqual(hits, [])
-            self.assertNotIn("tests/arch/ratchet-baseline.json", git_ops.changed_files_from_base(repo, "main"))
+            self.assertNotIn(
+                "tests/arch/ratchet-baseline.json", git_ops.changed_files_from_base(repo, "main")
+            )
 
     def test_f013_runner_error_during_wait_or_inspect_stops_orphan_agent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -646,7 +712,9 @@ class TestAuditRegressions(unittest.TestCase):
                 raise RunnerError("socket dropped", code="PASEO_WAIT_FAILED")
 
             runner = _FakeRunner(_raise_on_wait)
-            eng = FactoryEngine(store, cfg, runner, _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)))
+            eng = FactoryEngine(
+                store, cfg, runner, _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40))
+            )
             esc = eng.run_until_pause()
             self.assertEqual(esc.state, State.ESCALATED)
             self.assertEqual(runner.stopped, ["agent-1"])
@@ -660,11 +728,15 @@ class TestAuditRegressions(unittest.TestCase):
                 state=State.IMPLEMENTING,
                 worktree_path=str(repo),
                 branch="factory/demo",
-                active_agent=ActiveAgentRef(agent_id="agent-existing", state=State.IMPLEMENTING, round_num=1),
+                active_agent=ActiveAgentRef(
+                    agent_id="agent-existing", state=State.IMPLEMENTING, round_num=1
+                ),
             )
             store.save_state(st2)
             runner2 = _FakeRunner(_raise_on_wait)
-            eng2 = FactoryEngine(store, cfg, runner2, _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40)))
+            eng2 = FactoryEngine(
+                store, cfg, runner2, _FakeSCM(PRSnapshot(1, "https://e/1", "OPEN", "a" * 40))
+            )
             esc2 = eng2.run_until_pause()
             self.assertEqual(esc2.state, State.ESCALATED)
             self.assertEqual(runner2.stopped, ["agent-existing"])
@@ -694,24 +766,48 @@ class TestAuditRegressions(unittest.TestCase):
             old_dir.mkdir()
             cur_dir.mkdir()
             (cur_dir / "preflight.json").write_text(
-                json.dumps({"round": 2, "pr_info": {"head_sha": head}, "config": {"strictness": 2}}),
+                json.dumps(
+                    {"round": 2, "pr_info": {"head_sha": head}, "config": {"strictness": 2}}
+                ),
                 encoding="utf-8",
             )
             old_final = old_dir / "final.json"
             old_final.write_text(
-                json.dumps({"round": 1, "strictness": 2, "score_result": {"score": 5, "merge_allowed": True, "blocking_counts": {"P0": 0, "P1": 0, "P2": 0}}, "findings": []}),
+                json.dumps(
+                    {
+                        "round": 1,
+                        "strictness": 2,
+                        "score_result": {
+                            "score": 5,
+                            "merge_allowed": True,
+                            "blocking_counts": {"P0": 0, "P1": 0, "P2": 0},
+                        },
+                        "findings": [],
+                    }
+                ),
                 encoding="utf-8",
             )
 
             def _handler(op: str, aid: str, spec: AgentLaunchSpec) -> AgentStatus:
                 del op, spec
                 (store.results_dir / "reviewing-r1.json").write_text(
-                    json.dumps({"status": "completed", "csr_run_dir": str(cur_dir), "final_json_path": str(old_final)}),
+                    json.dumps(
+                        {
+                            "status": "completed",
+                            "csr_run_dir": str(cur_dir),
+                            "final_json_path": str(old_final),
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 return AgentStatus(aid, "idle")
 
-            eng = FactoryEngine(store, _make_repo_cfg(repo), _FakeRunner(_handler), _FakeSCM(PRSnapshot(5, "https://e/5", "OPEN", head)))
+            eng = FactoryEngine(
+                store,
+                _make_repo_cfg(repo),
+                _FakeRunner(_handler),
+                _FakeSCM(PRSnapshot(5, "https://e/5", "OPEN", head)),
+            )
             esc = eng.run_until_pause()
             self.assertEqual(esc.state, State.ESCALATED)
             assert esc.escalation is not None
@@ -723,14 +819,24 @@ class TestAuditRegressions(unittest.TestCase):
                 evaluate_csr_review(
                     {"status": "completed"},
                     {"round": 2, "pr_info": {"head_sha": head}},
-                    {"round": 1, "strictness": 2, "score_result": {"score": 5, "merge_allowed": True, "blocking_counts": {}}, "findings": []},
+                    {
+                        "round": 1,
+                        "strictness": 2,
+                        "score_result": {"score": 5, "merge_allowed": True, "blocking_counts": {}},
+                        "findings": [],
+                    },
                     expected_head_sha=head,
                 )
             with self.assertRaises(CSRVerificationError):
                 evaluate_csr_review(
                     {"status": "completed"},
                     {"round": 1, "pr_info": {"head_sha": head}, "config": {"strictness": 1}},
-                    {"round": 1, "strictness": 2, "score_result": {"score": 5, "merge_allowed": True, "blocking_counts": {}}, "findings": []},
+                    {
+                        "round": 1,
+                        "strictness": 2,
+                        "score_result": {"score": 5, "merge_allowed": True, "blocking_counts": {}},
+                        "findings": [],
+                    },
                     expected_head_sha=head,
                 )
 
@@ -740,9 +846,20 @@ class TestAuditRegressions(unittest.TestCase):
             commands={"check": ["bash", "-lc", "fnm exec --using=24 -- npm run check"]},
         )
         intake = _make_intake(Path("/tmp/tb"))
-        state = RunState(run_id=intake.run_id, repo_name="demo", state=State.RESOLVING, pr_number=3, head_sha="a" * 40)
+        state = RunState(
+            run_id=intake.run_id,
+            repo_name="demo",
+            state=State.RESOLVING,
+            pr_number=3,
+            head_sha="a" * 40,
+        )
         brief = context_pack.render_stage_brief(
-            stage=State.RESOLVING, substep=None, intake=intake, state=state, repo_cfg=cfg, result_path="/tmp/res.json"
+            stage=State.RESOLVING,
+            substep=None,
+            intake=intake,
+            state=state,
+            repo_cfg=cfg,
+            result_path="/tmp/res.json",
         )
         self.assertIn('"comments"', brief)
         self.assertIn('"decisions"', brief)
@@ -750,7 +867,9 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertNotIn('"optional"', brief)
         self.assertIn("bash -lc 'fnm exec --using=24 -- npm run check'", brief)
         with self.assertRaises(CSRVerificationError):
-            parse_csr_resolve_result({"status": "resolved", "csr_post_push_resolve": {"optional": "bad"}})
+            parse_csr_resolve_result(
+                {"status": "resolved", "csr_post_push_resolve": {"optional": "bad"}}
+            )
 
     def test_f017_github_ci_fetches_failed_job_log_while_sibling_pending(self) -> None:
         adapter = GitHubAdapter(log_tail_lines=3)
@@ -785,7 +904,10 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(ci.state, "FAILURE")
         self.assertEqual(ci.failed_checks[0]["job_id"], "999")
         self.assertEqual(ci.failed_checks[0]["log_tail"], "b\nc\nd")
-        self.assertEqual(mock_run.call_args_list[1].args[0], ["gh", "run", "view", "--job", "999", "--log-failed"])
+        self.assertEqual(
+            mock_run.call_args_list[1].args[0],
+            ["gh", "run", "view", "--job", "999", "--log-failed"],
+        )
 
     def test_f019_verifying_and_reviewing_clear_pending_human_decision(self) -> None:
         cfg = _make_repo_cfg(Path("/tmp/demo"))
@@ -796,7 +918,9 @@ class TestAuditRegressions(unittest.TestCase):
             verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
             pending_human_decision="visual note",
         )
-        v_next = machine.on_verifying_step_done(st_v, substep=VerifySubstep.CAPTURE_AND_CHECK_UI, passed=True, repo_cfg=cfg)
+        v_next = machine.on_verifying_step_done(
+            st_v, substep=VerifySubstep.CAPTURE_AND_CHECK_UI, passed=True, repo_cfg=cfg
+        )
         self.assertIsNone(v_next.pending_human_decision)
 
         st_r = RunState(
@@ -808,7 +932,13 @@ class TestAuditRegressions(unittest.TestCase):
         )
         r_fail = machine.on_review_done(
             st_r,
-            CSRReviewOutcome(head_sha="a" * 40, merge_allowed=False, score=2, open_blocking_fps=["fp1"], blocking_count=1),
+            CSRReviewOutcome(
+                head_sha="a" * 40,
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp1"],
+                blocking_count=1,
+            ),
             cfg,
         )
         self.assertEqual(r_fail.state, State.RESOLVING)
@@ -816,7 +946,13 @@ class TestAuditRegressions(unittest.TestCase):
 
         r_pass = machine.on_review_done(
             st_r,
-            CSRReviewOutcome(head_sha="a" * 40, merge_allowed=True, score=5, open_blocking_fps=[], blocking_count=0),
+            CSRReviewOutcome(
+                head_sha="a" * 40,
+                merge_allowed=True,
+                score=5,
+                open_blocking_fps=[],
+                blocking_count=0,
+            ),
             cfg,
         )
         self.assertEqual(r_pass.state, State.CI_WAITING)
@@ -875,7 +1011,9 @@ class TestAuditRegressions(unittest.TestCase):
                 sleep_fn=lambda _: None,
                 clock_fn=lambda: 0.0,
                 sync_skills_script=None,
-                dispatch_agent=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected agent dispatch")),
+                dispatch_agent=lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("unexpected agent dispatch")
+                ),
                 save_state=store.save_state,
             )
 
@@ -889,7 +1027,9 @@ class TestAuditRegressions(unittest.TestCase):
                 branch="factory/reverify-policy",
                 commit_message="feat(demo): initial change",
             )
-            ok, err, logs, esc_code = _run_gates_and_redlines(ctx, repo, "main", base_state, "legacy-gate")
+            ok, err, logs, esc_code = _run_gates_and_redlines(
+                ctx, repo, "main", base_state, "legacy-gate"
+            )
             self.assertTrue(ok, err)
             self.assertEqual(err, "")
             self.assertEqual(logs, [])
@@ -925,7 +1065,9 @@ class TestAuditRegressions(unittest.TestCase):
                 with mock.patch("factory.engine_stages.git_ops.push_branch") as mock_push:
                     out = handle_reverifying(ctx, st)
                 self.assertEqual(out.state, State.REVIEWING, f"origin={origin}")
-                mock_push.assert_called_once_with(repo, "factory/reverify-policy", force_with_lease=expected_force)
+                mock_push.assert_called_once_with(
+                    repo, "factory/reverify-policy", force_with_lease=expected_force
+                )
 
 
 if __name__ == "__main__":

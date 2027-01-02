@@ -69,12 +69,18 @@ class RunnerConfig(SerializableModel):
             _require_non_empty_str(role_name, "RunnerConfig.models key")
             if role_name not in _VALID_MODEL_ROLES:
                 allowed = ", ".join(RUNNER_MODEL_ROLES)
-                raise ValueError(f"RunnerConfig.models[{role_name!r}] is not a supported role (expected one of: {allowed})")
+                raise ValueError(
+                    f"RunnerConfig.models[{role_name!r}] is not a supported role (expected one of: {allowed})"
+                )
             if not isinstance(role_cfg, dict):
-                raise ValueError(f"RunnerConfig.models[{role_name!r}] must be a mapping, got {type(role_cfg).__name__}")
+                raise ValueError(
+                    f"RunnerConfig.models[{role_name!r}] must be a mapping, got {type(role_cfg).__name__}"
+                )
             for key, value in role_cfg.items():
                 if key not in _MODEL_ROLE_FIELDS:
-                    raise ValueError(f"RunnerConfig.models[{role_name!r}] contains unsupported key {key!r}")
+                    raise ValueError(
+                        f"RunnerConfig.models[{role_name!r}] contains unsupported key {key!r}"
+                    )
                 if value is not None:
                     _require_non_empty_str(value, f"RunnerConfig.models[{role_name!r}].{key}")
         if not isinstance(self.stage_overrides, dict):
@@ -82,14 +88,23 @@ class RunnerConfig(SerializableModel):
         for stage_name, override in self.stage_overrides.items():
             _require_non_empty_str(stage_name, "RunnerConfig.stage_overrides key")
             if not isinstance(override, dict):
-                raise ValueError(f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}")
+                raise ValueError(
+                    f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}"
+                )
             for key in ("provider", "model", "thinking"):
                 if key in override and override[key] is not None:
-                    _require_non_empty_str(override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}")
+                    _require_non_empty_str(
+                        override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}"
+                    )
             if "mode" in override and override["mode"] is not None:
-                _require_mode_id(override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode")
+                _require_mode_id(
+                    override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode"
+                )
             if "timeout_sec" in override and override["timeout_sec"] is not None:
-                _require_positive_int(override["timeout_sec"], f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec")
+                _require_positive_int(
+                    override["timeout_sec"],
+                    f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec",
+                )
 
     def resolve_stage(
         self,
@@ -103,9 +118,15 @@ class RunnerConfig(SerializableModel):
         role_name = STAGE_MODEL_ROLES.get(stage_key)
         role_raw = self.models.get(role_name) if role_name else None
         role = role_raw if isinstance(role_raw, dict) else {}
-        run_provider = provider_override.strip() if isinstance(provider_override, str) and provider_override.strip() else None
+        run_provider = (
+            provider_override.strip()
+            if isinstance(provider_override, str) and provider_override.strip()
+            else None
+        )
 
-        provider = str(run_provider or ov.get("provider") or role.get("provider") or self.default_provider)
+        provider = str(
+            run_provider or ov.get("provider") or role.get("provider") or self.default_provider
+        )
         model = ov.get("model") or role.get("model") or self.default_model
         thinking = ov.get("thinking") or role.get("thinking") or self.default_thinking
         mode = ov.get("mode") or self.provider_modes.get(provider)

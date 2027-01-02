@@ -1,7 +1,7 @@
 ---
 title: 轻量化按需 UI 视觉验收与交付
 category: 集成与适配
-summary: 触发条件、视觉 Agent 按影响面取证、内核轻校验、迁移说明与 gist_git PR 嵌图
+summary: 触发条件、视觉 Agent 按影响面取证、内核轻校验、迁移说明与 gh --attach 原生 PR 嵌图（设计图与 UI 截图）
 ---
 
 # 轻量化按需 UI 视觉验收与交付
@@ -25,8 +25,7 @@ summary: 触发条件、视觉 Agent 按影响面取证、内核轻校验、迁�
       },
       "ui_evidence": {
         "path_globs": ["src/ui/**"],
-        "embed_in_pr_body": false,
-        "upload_strategy": "gist_git"
+        "embed_in_pr_body": false
       }
     }
   }
@@ -51,16 +50,16 @@ summary: 触发条件、视觉 Agent 按影响面取证、内核轻校验、迁�
    - `status: "failed"`：将 `defects` / `summary` 记入失败摘要，走既有 `dev_fix_rounds`（初验）或 `local_fix_rounds` / `ci_fix_rounds`（复验）返工；新提交周期使用新的 `ui/<head_sha>/<cycle>` 目录，隔离旧图；
    - `status: "needs_human"`：暂停进入 `WAITING_HUMAN`，人工确认后 `resume` 续接。
 
-## PR 正文嵌图（`gist_git`）
+## PR 正文嵌图（`gh --attach` 原生私密附件）
 
-私有仓默认关闭 `embed_in_pr_body=false`（仅本地视觉验收）。开启 `embed_in_pr_body=true` 且 `upload_strategy="gist_git"` 时：
+所有 PR 图片（设计白板图与 UI 验收截图）统一走 GitHub CLI 原生 `gh pr create/edit --attach` 通道（`https://github.com/user-attachments/assets/...`），私有仓严格受仓库权限保护，无需 Gist 权限或额外外部存储：
 
-- `factory/ui_delivery.py` 将已收集的 PNG 上传至同一 secret Gist 并缓存回执；
-- 使用 `<!-- factory-ui:start -->` / `<!-- factory-ui:end -->` 标记块更新 PR 正文中的 UI 证据段，保留人工手写内容。
+- **设计图区块（默认开启）**：在 `init` / `freeze` 时通过 `--design-diagram <png_path>`（可重复）校验并落盘至 `<run_dir>/design-diagrams/`；首次开 PR 时无论公开仓还是私有仓、无论是否涉 UI，均默认通过 `--attach` 原地替换并写入 `<!-- factory-design-diagrams:start -->` / `<!-- factory-design-diagrams:end -->` 区块。若仅设计图上传失败，内核写告警至 `<run_dir>/logs/pr-attachments.log` 并降级为无设计图继续创建 PR，不阻塞交付。
+- **UI 视觉验证证据区块（按仓配置开启）**：开启 `embed_in_pr_body=true` 时，`factory/ui_delivery.py` 将已批准的 PNG 渲染为 `<!-- factory-ui:start -->` / `<!-- factory-ui:end -->` 标准 Markdown 图片引用并经 `--attach` 原地替换；`REVERIFYING` 复验仅更新 UI 区块并仅附本轮新 UI 截图，完整保留「设计图」区块及人工手写正文；开启 `embed_in_pr_body=true` 时 UI 截图上传失败仍维持失败升级语义。
 
-## 从旧版预采集配置迁移
+## 从旧版预采集或 `gist_git` 配置迁移
 
-若旧的 `~/.config/software-factory/repos.json` 或仓级 `.factory/repo.json` 仍包含 `commands.ui_evidence` 或 `ui_evidence.output_dir`：
+若旧的 `~/.config/software-factory/repos.json`、仓级 `.factory/repo.json` 或历史 `state.json` 仍包含 `commands.ui_evidence`、`ui_evidence.output_dir`、`ui_evidence.upload_strategy` 或 `ui_evidence_gist_id`：
 
-- 工厂**不会执行**遗留的 `commands.ui_evidence`，并会宽容忽略已移除的 `ui_evidence.output_dir` 字段，无需引入兼容开关；
-- 建议从配置中删除 `commands.ui_evidence` 与 `ui_evidence.output_dir`，将取证工具、视口与交互验收规范维护在业务仓 `AGENTS.md` 及仓内验证文档中。
+- 工厂**不会执行**遗留的 `commands.ui_evidence`，并会宽容忽略已移除的 `output_dir`、`upload_strategy` 与 `ui_evidence_gist_id` 字段，无需引入兼容开关；
+- 建议从配置中删除上述过时键，将取证工具、视口与交互验收规范维护在业务仓 `AGENTS.md` 及仓内验证文档中。
