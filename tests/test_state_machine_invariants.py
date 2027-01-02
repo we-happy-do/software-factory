@@ -605,18 +605,21 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(esc3.escalation.code, "NO_PROGRESS")
 
     def test_review_rebase_routes_without_compensation(self) -> None:
-        state = RunState(run_id="r1", repo_name="demo", state=State.REVIEWING, head_sha="old", pr_number=1)
+        state = RunState(
+            run_id="r1", repo_name="demo", state=State.REVIEWING, head_sha="old", pr_number=1
+        )
         for conflict, target, counter in (
             (False, State.REVERIFYING, None),
             (True, State.LOCAL_FIXING, "local_fix_rounds"),
         ):
             with self.subTest(conflict=conflict):
-                nxt = on_merge_behind_rebased(state, repo_cfg=_make_repo_cfg(), conflict=conflict, head_sha="new")
+                nxt = on_merge_behind_rebased(
+                    state, repo_cfg=_make_repo_cfg(), conflict=conflict, head_sha="new"
+                )
                 self.assertEqual(nxt.state, target)
                 self.assertEqual(nxt.reverify_origin, ReverifyOrigin.MERGING_REBASE)
                 self.assertEqual(nxt.budgets.local_fix_rounds, int(conflict))
                 self.assertEqual(nxt.budgets.review_rounds, 0)
-                self.assertIsNone(nxt.pending_conflict_review_compensation)
                 if not counter:
                     continue
                 cfg = _make_repo_cfg(**{"max_" + counter: 0})
@@ -659,17 +662,13 @@ class TestStateMachineInvariants(unittest.TestCase):
 
         # Complete round 1 -> back to MERGING -> Rebase round 2 -> back to MERGING -> Round 3 still allowed
         s = on_reverify_done(rv1, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="t2")
-        s = on_review_done(
-            s, CSRReviewOutcome(head_sha="sha2", merge_allowed=True, score=5), cfg
-        )
+        s = on_review_done(s, CSRReviewOutcome(head_sha="sha2", merge_allowed=True, score=5), cfg)
         s = on_ci_result(s, ci_status=CIStatus(head_sha="sha2", state="SUCCESS"), repo_cfg=cfg)
         self.assertEqual(s.state, State.MERGING)
 
         rv2 = on_merge_behind_rebased(s, repo_cfg=cfg, head_sha="sha3", tree_fp="tree3")
         s2 = on_reverify_done(rv2, passed=True, repo_cfg=cfg, head_sha="sha3", tree_sha="t3")
-        s2 = on_review_done(
-            s2, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg
-        )
+        s2 = on_review_done(s2, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg)
         s2 = on_ci_result(s2, ci_status=CIStatus(head_sha="sha3", state="SUCCESS"), repo_cfg=cfg)
 
         third = on_merge_behind_rebased(s2, repo_cfg=cfg, head_sha="sha4", tree_fp="tree4")
@@ -683,9 +682,15 @@ class TestStateMachineInvariants(unittest.TestCase):
             on_aborted(merged)
 
     def test_resume_cannot_skip_an_inflight_verify_agent(self):
-        state = RunState("run", "repo", State.VERIFYING, worktree_path="/wt", branch="branch",
-                         verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
-                         ui_checkpoint={"stage": "VERIFYING", "closed": False, "phase": "reviewing"})
+        state = RunState(
+            "run",
+            "repo",
+            State.VERIFYING,
+            worktree_path="/wt",
+            branch="branch",
+            verify_substep=VerifySubstep.CAPTURE_AND_CHECK_UI,
+            ui_checkpoint={"stage": "VERIFYING", "closed": False, "phase": "reviewing"},
+        )
         state.active_agent = ActiveAgentRef("A", state.state, state.verify_substep)
         paused = escalate(state, "WORKER_CRASHED", "crash", [])
         with self.assertRaises(ValueError):
@@ -822,7 +827,13 @@ class TestStateMachineInvariants(unittest.TestCase):
 
         # Before PR exists, --reverify routes to VERIFYING(COMMIT_AND_VERIFY)
         esc_pre_pr = escalate(
-            RunState(run_id="r2", repo_name="traceboard", state=State.VERIFYING, worktree_path="/tmp/wt", branch="factory/r2"),
+            RunState(
+                run_id="r2",
+                repo_name="traceboard",
+                state=State.VERIFYING,
+                worktree_path="/tmp/wt",
+                branch="factory/r2",
+            ),
             code="REDLINE_VIOLATION",
             reason="ratchet-baseline.json modified",
             evidence_paths=["tests/arch/ratchet-baseline.json"],
@@ -833,7 +844,12 @@ class TestStateMachineInvariants(unittest.TestCase):
 
         # Even with worktree_path set, --reverify must reject uninitialized workspace / missing branch
         esc_uninit_wt = escalate(
-            RunState(run_id="r2b", repo_name="traceboard", state=State.WORKSPACE_READY, worktree_path="/tmp/wt"),
+            RunState(
+                run_id="r2b",
+                repo_name="traceboard",
+                state=State.WORKSPACE_READY,
+                worktree_path="/tmp/wt",
+            ),
             code="WORKSPACE_SETUP_FAILED",
             reason="branch check failed",
             evidence_paths=[],
@@ -1195,7 +1211,9 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(fix2.state, State.CI_FIXING)
         self.assertEqual(fix2.budgets.ci_fix_rounds, 2)
         rv2 = on_ci_fix_done(fix2, tree_fp="tree3")
-        exhausted = on_reverify_done(rv2, passed=False, repo_cfg=cfg, failure_summary="still broken")
+        exhausted = on_reverify_done(
+            rv2, passed=False, repo_cfg=cfg, failure_summary="still broken"
+        )
         self.assertEqual(exhausted.state, State.ESCALATED)
         assert exhausted.escalation is not None
         self.assertEqual(exhausted.escalation.code, "BUDGET_EXHAUSTED")
@@ -1265,7 +1283,9 @@ class TestStateMachineInvariants(unittest.TestCase):
             reverify_origin=ReverifyOrigin.RESOLVING,
         )
         with self.assertRaises(InvalidTransitionError):
-            on_pr_opened(reverify_state, pr_number=1, pr_url="https://example.com/pr/1", head_sha="sha1")
+            on_pr_opened(
+                reverify_state, pr_number=1, pr_url="https://example.com/pr/1", head_sha="sha1"
+            )
 
     def test_context_pack_tight_budget_never_truncates_required_json_output(self) -> None:
         intake = _make_intake(frozen=True, ui_touched=True)
@@ -1291,7 +1311,9 @@ class TestStateMachineInvariants(unittest.TestCase):
         )
         prefix_part, _, rest = full_brief.partition("## Human Decision")
         _, _, suffix_part = rest.partition("## Required JSON Output")
-        fixed_overhead = len(f"{prefix_part.rstrip()}\n\n## Required JSON Output{suffix_part}".encode())
+        fixed_overhead = len(
+            f"{prefix_part.rstrip()}\n\n## Required JSON Output{suffix_part}".encode()
+        )
 
         for extra in (40, 120, 220, 280):
             tight_max = fixed_overhead + extra
@@ -1367,7 +1389,9 @@ class TestStateMachineInvariants(unittest.TestCase):
         assert waiting_local.escalation is not None
         self.assertEqual(waiting_local.escalation.paused_from_state, State.LOCAL_FIXING)
 
-        resumed_local = apply_resume(waiting_local, cfg, decision_note="Keep API backwards-compatible")
+        resumed_local = apply_resume(
+            waiting_local, cfg, decision_note="Keep API backwards-compatible"
+        )
         self.assertEqual(resumed_local.state, State.LOCAL_FIXING)
         self.assertEqual(resumed_local.pending_human_decision, "Keep API backwards-compatible")
 
@@ -1457,7 +1481,11 @@ class TestStateMachineInvariants(unittest.TestCase):
     def test_review_pass_and_merge_rebase_clear_csr_post_push_resolve_and_approval(self) -> None:
         cfg = _make_repo_cfg()
         st = _make_state_in_reviewing()
-        st.csr_post_push_resolve = {"comments": "c.json", "decisions": "d.json", "resolutions": "r.json"}
+        st.csr_post_push_resolve = {
+            "comments": "c.json",
+            "decisions": "d.json",
+            "resolutions": "r.json",
+        }
         passed = on_review_done(
             st,
             CSRReviewOutcome(head_sha=st.head_sha or "", merge_allowed=True, score=5),
@@ -1723,20 +1751,25 @@ class TestStateMachineInvariants(unittest.TestCase):
         self.assertEqual(re_resumed.state, State.REVIEWING)
         self.assertEqual(re_resumed.extra_budgets.review_rounds, 2)
 
-    def test_conflict_compensation_four_events_cap_and_manual_extra(self) -> None:
-        from factory.review_budget import (
-            build_review_budget_summary,
-            effective_budget_limit,
-            extract_conflict_compensation_events,
-        )
+    def test_merge_conflict_rereview_does_not_auto_compensate_budget(self) -> None:
+        import factory.review_budget as rb
+        from factory.review_budget import build_review_budget_summary, effective_budget_limit
 
-        cfg = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
+        for removed_fn in (
+            "conflict_compensation_dedup_key",
+            "clear_pending_conflict_compensation",
+            "arm_conflict_review_compensation",
+            "settle_conflict_review_compensation",
+            "extract_conflict_compensation_events",
+        ):
+            self.assertFalse(hasattr(rb, removed_fn))
+
+        cfg = _make_repo_cfg(max_review_rounds=3)
         state = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
         state.budgets.review_rounds = 1
 
-        expected_limits = [4, 5, 6, 6]
-        expected_comps = [1, 2, 3, 3]
-        for idx in range(4):
+        # Both remote MERGE_CONFLICT and rebase conflict re-enter REVIEWING without increasing effective limit
+        for idx in range(2):
             cur_sha = f"sha{idx + 1}"
             nxt_sha = f"sha{idx + 2}"
             state = on_review_done(
@@ -1744,38 +1777,20 @@ class TestStateMachineInvariants(unittest.TestCase):
                 CSRReviewOutcome(head_sha=cur_sha, merge_allowed=True, score=5),
                 cfg,
             )
-            self.assertEqual(state.state, State.CI_WAITING)
             state = on_ci_result(
                 state,
                 ci_status=CIStatus(head_sha=cur_sha, state="SUCCESS"),
                 repo_cfg=cfg,
             )
-            self.assertEqual(state.state, State.MERGING)
-
-            if idx % 2 == 0:
-                state = escalate(
-                    state,
-                    "MERGE_CONFLICT",
-                    "Remote PR mergeable=CONFLICTING",
-                    [],
-                    conflict_source="merging_pr_conflict",
-                )
-                expected_source = "merging_pr_conflict"
+            if idx == 0:
+                state = escalate(state, "MERGE_CONFLICT", "Remote PR mergeable=CONFLICTING", [])
                 self.assertEqual(state.state, State.ESCALATED)
-            else:
-                state = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=True)
-                expected_source = "merging_rebase_conflict"
-                self.assertEqual(state.state, State.LOCAL_FIXING)
-
-            self.assertIsNotNone(state.pending_conflict_review_compensation)
-            assert state.pending_conflict_review_compensation is not None
-            self.assertEqual(state.pending_conflict_review_compensation.invalidated_head_sha, cur_sha)
-            self.assertEqual(state.pending_conflict_review_compensation.source, expected_source)
-
-            if state.state == State.ESCALATED:
                 state = apply_resume(state, cfg, reverify=True)
             else:
+                state = on_merge_behind_rebased(state, repo_cfg=cfg, conflict=True)
+                self.assertEqual(state.state, State.LOCAL_FIXING)
                 state = on_local_fix_done(state, tree_fp=f"fix-tree-{idx + 2}")
+
             self.assertEqual(state.state, State.REVERIFYING)
             self.assertEqual(state.reverify_origin, ReverifyOrigin.MERGING_REBASE)
 
@@ -1788,37 +1803,55 @@ class TestStateMachineInvariants(unittest.TestCase):
                 tree_fp=f"tree{idx + 2}",
             )
             self.assertEqual(state.state, State.REVIEWING)
-            self.assertIsNone(state.pending_conflict_review_compensation)
-            self.assertEqual(state.conflict_review_compensations, expected_comps[idx])
+            self.assertFalse(state.last_review_merge_allowed)
             self.assertEqual(
-                effective_budget_limit(state, cfg, "review_rounds", "max_review_rounds"),
-                expected_limits[idx],
+                effective_budget_limit(state, cfg, "review_rounds", "max_review_rounds"), 3
             )
             self.assertEqual(state.extra_budgets.review_rounds, 0)
             self.assertEqual(state.budgets.review_rounds, 1)
+            self.assertNotIn("review_budget_compensated", state.history[-1])
 
-            last_entry = state.history[-1]
-            self.assertEqual(last_entry["event"], "reverify_passed")
-            self.assertEqual(last_entry["invalidated_review_head_sha"], cur_sha)
-            self.assertEqual(last_entry["new_head_sha"], nxt_sha)
-            self.assertEqual(last_entry["review_budget_compensation_reason"], expected_source)
-            if idx < 3:
-                self.assertEqual(last_entry["review_budget_compensated"], 1)
-                self.assertEqual(last_entry["effective_review_limit"], expected_limits[idx])
-            else:
-                self.assertEqual(last_entry["review_budget_compensated"], 0)
-                self.assertEqual(last_entry["review_budget_compensation_skipped_reason"], "cap_reached")
+        # NO_PROGRESS still takes priority over remaining review budget
+        resolving = on_review_done(
+            state,
+            CSRReviewOutcome(
+                head_sha="sha3",
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp-a"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(resolving.state, State.RESOLVING)
+        self.assertEqual(resolving.budgets.review_rounds, 2)
+        rereview = on_resolve_done(
+            resolving,
+            CSRResolveOutcome(status="dismissed_only", modified_working_tree=False),
+            tree_fp="tree3",
+            repo_cfg=cfg,
+        )
+        no_prog = on_review_done(
+            rereview,
+            CSRReviewOutcome(
+                head_sha="sha3",
+                merge_allowed=False,
+                score=2,
+                open_blocking_fps=["fp-a"],
+                blocking_count=1,
+            ),
+            cfg,
+        )
+        self.assertEqual(no_prog.state, State.ESCALATED)
+        assert no_prog.escalation is not None
+        self.assertEqual(no_prog.escalation.code, "NO_PROGRESS")
 
-        events = extract_conflict_compensation_events(state.history)
-        self.assertEqual(len(events), 4)
-        self.assertEqual([e["review_budget_compensated"] for e in events], [1, 1, 1, 0])
-
-        # Exhaust review_rounds to 6/6 -> BUDGET_EXHAUSTED -> resume --extra-rounds 2 -> effective_limit=8
-        state.budgets.review_rounds = 6
+        # Exhausting base max_review_rounds (3/3) triggers BUDGET_EXHAUSTED; manual --extra-rounds increases limit
+        state.budgets.review_rounds = 3
         exhausted = on_review_done(
             state,
             CSRReviewOutcome(
-                head_sha="sha5",
+                head_sha="sha3",
                 merge_allowed=False,
                 score=2,
                 open_blocking_fps=["fp-exhaust"],
@@ -1833,307 +1866,31 @@ class TestStateMachineInvariants(unittest.TestCase):
         resumed = apply_resume(exhausted, cfg, extra_rounds=2)
         self.assertEqual(resumed.state, State.REVIEWING)
         self.assertEqual(resumed.extra_budgets.review_rounds, 2)
-        self.assertEqual(resumed.conflict_review_compensations, 3)
-        self.assertEqual(effective_budget_limit(resumed, cfg, "review_rounds", "max_review_rounds"), 8)
-        summary = build_review_budget_summary(resumed, cfg)
         self.assertEqual(
-            summary,
+            effective_budget_limit(resumed, cfg, "review_rounds", "max_review_rounds"), 5
+        )
+        self.assertEqual(
+            effective_budget_limit(resumed, cfg, "dev_fix_rounds", "max_dev_fix_rounds"),
+            cfg.budgets.max_dev_fix_rounds,
+        )
+        self.assertEqual(
+            effective_budget_limit(resumed, cfg, "local_fix_rounds", "max_local_fix_rounds"),
+            cfg.budgets.max_local_fix_rounds,
+        )
+        self.assertEqual(
+            effective_budget_limit(resumed, cfg, "ci_fix_rounds", "max_ci_fix_rounds"),
+            cfg.budgets.max_ci_fix_rounds,
+        )
+        self.assertEqual(
+            build_review_budget_summary(resumed, cfg),
             {
                 "base_limit": 3,
-                "used": 6,
+                "used": 3,
                 "manual_extra": 2,
-                "conflict_compensated": 3,
-                "compensation_cap": 3,
-                "effective_limit": 8,
+                "effective_limit": 5,
                 "remaining": 2,
-                "pending_compensation": None,
             },
         )
-
-    def test_conflict_compensation_cap_disabled_and_lowered_cap(self) -> None:
-        from factory.review_budget import build_review_budget_summary
-
-        # 1) cap=0 disables grants cleanly
-        cfg_disabled = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=0)
-        s0 = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
-        s0 = on_review_done(s0, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg_disabled)
-        s0 = on_ci_result(s0, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg_disabled)
-        s0 = on_merge_behind_rebased(s0, repo_cfg=cfg_disabled, conflict=True)
-        s0 = on_local_fix_done(s0, tree_fp="tree2")
-        s0 = on_reverify_done(s0, passed=True, repo_cfg=cfg_disabled, head_sha="sha2", tree_sha="t2")
-        self.assertEqual(s0.conflict_review_compensations, 0)
-        self.assertIsNone(s0.pending_conflict_review_compensation)
-        self.assertEqual(s0.history[-1]["review_budget_compensated"], 0)
-        self.assertEqual(s0.history[-1]["review_budget_compensation_skipped_reason"], "disabled")
-
-        # 2) Grant 2 rounds under cap=3, then lower cap to 1 -> no rollback, future grants halt, remaining >= 0
-        cfg3 = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
-        s = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
-        for idx in range(2):
-            cur, nxt = f"sha{idx + 1}", f"sha{idx + 2}"
-            s = on_review_done(s, CSRReviewOutcome(head_sha=cur, merge_allowed=True, score=5), cfg3)
-            s = on_ci_result(s, ci_status=CIStatus(head_sha=cur, state="SUCCESS"), repo_cfg=cfg3)
-            s = on_merge_behind_rebased(s, repo_cfg=cfg3, conflict=True)
-            s = on_local_fix_done(s, tree_fp=f"fix-tree-{idx + 2}")
-            s = on_reverify_done(s, passed=True, repo_cfg=cfg3, head_sha=nxt, tree_sha=f"t{idx + 2}")
-        self.assertEqual(s.conflict_review_compensations, 2)
-
-        cfg1 = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=1)
-        s = on_review_done(s, CSRReviewOutcome(head_sha="sha3", merge_allowed=True, score=5), cfg1)
-        s = on_ci_result(s, ci_status=CIStatus(head_sha="sha3", state="SUCCESS"), repo_cfg=cfg1)
-        s = escalate(s, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
-        s = apply_resume(s, cfg1, reverify=True)
-        s = on_reverify_done(s, passed=True, repo_cfg=cfg1, head_sha="sha4", tree_sha="t4")
-        self.assertEqual(s.conflict_review_compensations, 2)
-        self.assertEqual(s.history[-1]["review_budget_compensated"], 0)
-        self.assertEqual(s.history[-1]["review_budget_compensation_skipped_reason"], "cap_reached")
-
-        s.budgets.review_rounds = 6  # exceeds effective_limit=5
-        summary = build_review_budget_summary(s, cfg1)
-        self.assertEqual(summary["effective_limit"], 5)
-        self.assertEqual(summary["remaining"], 0)
-        s.budgets.review_rounds = 3
-        self.assertEqual(build_review_budget_summary(s, cfg1)["remaining"], 2)
-
-    def test_conflict_compensation_non_qualifying_triggers_never_arm_or_grant(self) -> None:
-        from factory.review_budget import effective_budget_limit
-
-        cfg = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
-
-        # 1) VERIFYING MERGE_CONFLICT does not arm
-        verifying = RunState(
-            run_id="r-v", repo_name="traceboard", state=State.VERIFYING,
-            pr_number=42, head_sha="sha1", last_review_head_sha="sha1", last_review_merge_allowed=True,
-        )
-        esc_v = escalate(verifying, "MERGE_CONFLICT", "pre-verify conflict", [])
-        self.assertIsNone(esc_v.pending_conflict_review_compensation)
-
-        # 2) REVIEWING MERGE_CONFLICT does not arm
-        reviewing = _make_state_in_reviewing(head_sha="sha1")
-        reviewing.last_review_head_sha = "sha1"
-        reviewing.last_review_merge_allowed = True
-        esc_r = escalate(reviewing, "MERGE_CONFLICT", "pre-review conflict", [])
-        self.assertIsNone(esc_r.pending_conflict_review_compensation)
-
-        # 3) MERGING MERGE_CONFLICT with unapproved / mismatched head / missing PR does not arm
-        base_merging = RunState(
-            run_id="r-m", repo_name="traceboard", state=State.MERGING,
-            worktree_path="/tmp/wt", branch="factory/m", pr_number=42,
-            head_sha="sha1", last_review_head_sha="sha1", last_review_merge_allowed=True,
-        )
-        m_unapproved = copy.deepcopy(base_merging)
-        m_unapproved.last_review_merge_allowed = False
-        self.assertIsNone(escalate(m_unapproved, "MERGE_CONFLICT", "c", []).pending_conflict_review_compensation)
-
-        m_mismatch = copy.deepcopy(base_merging)
-        m_mismatch.last_review_head_sha = "sha-old"
-        self.assertIsNone(escalate(m_mismatch, "MERGE_CONFLICT", "c", []).pending_conflict_review_compensation)
-
-        m_no_pr = copy.deepcopy(base_merging)
-        m_no_pr.pr_number = None
-        self.assertIsNone(escalate(m_no_pr, "MERGE_CONFLICT", "c", []).pending_conflict_review_compensation)
-
-        # 4) Ordinary MERGING errors (MERGE_REBASE_FAILED / MERGE_GATE_CI_NOT_GREEN) do not arm
-        self.assertIsNone(escalate(base_merging, "MERGE_REBASE_FAILED", "err", []).pending_conflict_review_compensation)
-        self.assertIsNone(escalate(base_merging, "MERGE_GATE_CI_NOT_GREEN", "ci", []).pending_conflict_review_compensation)
-
-        # 5) Conflict-free BEHIND auto-rebase -> REVERIFYING -> REVIEWING grants 0
-        rv_clean = on_merge_behind_rebased(base_merging, repo_cfg=cfg, head_sha="sha-rebased", tree_fp="t2", conflict=False)
-        self.assertIsNone(rv_clean.pending_conflict_review_compensation)
-        back_clean = on_reverify_done(rv_clean, passed=True, repo_cfg=cfg, head_sha="sha-new", tree_sha="t2")
-        self.assertEqual(back_clean.conflict_review_compensations, 0)
-        self.assertNotIn("review_budget_compensated", back_clean.history[-1])
-
-        # 6) RESOLVING -> REVERIFYING -> REVIEWING and CI_FIXING -> REVERIFYING -> REVIEWING grant 0
-        resolving = RunState(run_id="r-res", repo_name="traceboard", state=State.RESOLVING, pr_number=42, last_stage_tree_fp="t1")
-        rv_res = on_resolve_done(resolving, CSRResolveOutcome(status="resolved", modified_working_tree=True), tree_fp="t2", repo_cfg=cfg)
-        back_res = on_reverify_done(rv_res, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
-        self.assertEqual(back_res.conflict_review_compensations, 0)
-
-        ci_fix = RunState(run_id="r-ci", repo_name="traceboard", state=State.CI_FIXING, pr_number=42, last_stage_tree_fp="t1")
-        rv_ci = on_ci_fix_done(ci_fix, tree_fp="t2")
-        back_ci = on_reverify_done(rv_ci, passed=True, repo_cfg=cfg, head_sha="sha3", tree_sha="gt3")
-        self.assertEqual(back_ci.conflict_review_compensations, 0)
-
-        # 7) Other 4 budgets are completely unaffected by conflict_review_compensations
-        s_comp = copy.deepcopy(base_merging)
-        s_comp.conflict_review_compensations = 3
-        self.assertEqual(effective_budget_limit(s_comp, cfg, "review_rounds", "max_review_rounds"), 6)
-        self.assertEqual(effective_budget_limit(s_comp, cfg, "dev_fix_rounds", "max_dev_fix_rounds"), cfg.budgets.max_dev_fix_rounds)
-        self.assertEqual(effective_budget_limit(s_comp, cfg, "local_fix_rounds", "max_local_fix_rounds"), cfg.budgets.max_local_fix_rounds)
-        self.assertEqual(effective_budget_limit(s_comp, cfg, "ci_fix_rounds", "max_ci_fix_rounds"), cfg.budgets.max_ci_fix_rounds)
-
-    def test_conflict_compensation_retry_queue_park_and_idempotent_dedup(self) -> None:
-        from factory.queue_scheduler import activate_queued_resume, park_resumed_in_queue
-        from factory.review_budget import (
-            arm_conflict_review_compensation,
-            settle_conflict_review_compensation,
-        )
-
-        cfg = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
-        s = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
-        s = on_review_done(s, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg)
-        s = on_ci_result(s, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
-
-        # MERGING MERGE_CONFLICT arms pending without granting yet
-        paused = escalate(s, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
-        self.assertEqual(paused.conflict_review_compensations, 0)
-        self.assertIsNotNone(paused.pending_conflict_review_compensation)
-
-        # resume --reverify -> park in QUEUED -> crash in QUEUED -> resume -> park -> activate
-        resumed = apply_resume(paused, cfg, reverify=True)
-        self.assertEqual(resumed.conflict_review_compensations, 0)
-        self.assertIsNotNone(resumed.pending_conflict_review_compensation)
-
-        parked = park_resumed_in_queue(paused, resumed, queued_at="2026-12-29T01:00:00Z", block_reason="REPO_BUSY")
-        self.assertEqual(parked.state, State.QUEUED)
-        self.assertEqual(parked.conflict_review_compensations, 0)
-        self.assertIsNotNone(parked.pending_conflict_review_compensation)
-
-        crashed_q = escalate(parked, "WORKER_CRASHED", "worker died in queue", [])
-        self.assertIsNotNone(crashed_q.pending_conflict_review_compensation)
-        resumed_from_q = apply_resume(crashed_q, cfg)
-        self.assertEqual(resumed_from_q.state, State.REVERIFYING)
-        self.assertEqual(resumed_from_q.reverify_origin, ReverifyOrigin.MERGING_REBASE)
-        self.assertIsNotNone(resumed_from_q.pending_conflict_review_compensation)
-
-        parked2 = park_resumed_in_queue(crashed_q, resumed_from_q, queued_at="2026-12-29T01:05:00Z", block_reason="REPO_BUSY")
-        rv = activate_queued_resume(parked2)
-        self.assertEqual(rv.state, State.REVERIFYING)
-        self.assertEqual(rv.conflict_review_compensations, 0)
-        self.assertIsNotNone(rv.pending_conflict_review_compensation)
-
-        # Verify failure (budget=0), GIT_PUSH_FAILED, WORKER_CRASHED preserve pending and grant 0
-        cfg_no_local = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3, max_local_fix_rounds=0)
-        for fail_step in ("verify", "push", "crash"):
-            if fail_step == "verify":
-                failed = on_reverify_done(rv, passed=False, repo_cfg=cfg_no_local, failure_summary="test failed")
-                self.assertEqual(failed.escalation.code, "BUDGET_EXHAUSTED")
-            elif fail_step == "push":
-                failed = escalate(rv, "GIT_PUSH_FAILED", "push rejected", [])
-            else:
-                failed = escalate(rv, "WORKER_CRASHED", "crashed during reverify", [])
-            self.assertEqual(failed.conflict_review_compensations, 0)
-            self.assertIsNotNone(failed.pending_conflict_review_compensation)
-            rv = apply_resume(failed, cfg)
-            self.assertEqual(rv.state, State.REVERIFYING)
-            self.assertEqual(rv.reverify_origin, ReverifyOrigin.MERGING_REBASE)
-            self.assertIsNotNone(rv.pending_conflict_review_compensation)
-
-        # Succeeding with new HEAD grants +1 exactly once and records dedup key
-        done = on_reverify_done(rv, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
-        self.assertEqual(done.conflict_review_compensations, 1)
-        self.assertIsNone(done.pending_conflict_review_compensation)
-        self.assertIn("pr:42:head:sha1", done.compensated_review_keys)
-
-        # Duplicate arm or settle for same (pr_number=42, head=sha1) is a no-op
-        dup_merging = copy.deepcopy(s)
-        dup_merging.compensated_review_keys = list(done.compensated_review_keys)
-        dup_merging.conflict_review_compensations = done.conflict_review_compensations
-        self.assertIsNone(arm_conflict_review_compensation(dup_merging))
-
-        dup_rv = copy.deepcopy(rv)
-        dup_rv.compensated_review_keys = list(done.compensated_review_keys)
-        dup_rv.conflict_review_compensations = done.conflict_review_compensations
-        delta, meta = settle_conflict_review_compensation(dup_rv, repo_cfg=cfg, new_head_sha="sha3")
-        self.assertEqual(delta, 0)
-        self.assertEqual(dup_rv.conflict_review_compensations, 1)
-        self.assertEqual(meta["review_budget_compensation_skipped_reason"], "duplicate_conflict_head")
-
-    def test_conflict_compensation_clears_pending_on_unchanged_head_and_unrelated_paths(self) -> None:
-        cfg = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
-        base = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
-        base = on_review_done(base, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg)
-        base = on_ci_result(base, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
-        paused = escalate(base, "MERGE_CONFLICT", "conflict", [], conflict_source="merging_rebase_conflict")
-        self.assertIsNotNone(paused.pending_conflict_review_compensation)
-
-        # 1) Unchanged HEAD clears pending and does not leak to later RESOLVING -> REVERIFYING
-        rv_same = apply_resume(paused, cfg, reverify=True)
-        done_same = on_reverify_done(rv_same, passed=True, repo_cfg=cfg, head_sha="sha1", tree_sha="gt1")
-        self.assertEqual(done_same.conflict_review_compensations, 0)
-        self.assertIsNone(done_same.pending_conflict_review_compensation)
-        self.assertEqual(done_same.history[-1]["review_budget_compensation_skipped_reason"], "head_unchanged")
-
-        after_fail = on_review_done(
-            done_same,
-            CSRReviewOutcome(head_sha="sha1", merge_allowed=False, score=2, open_blocking_fps=["fp1"], blocking_count=1),
-            cfg,
-        )
-        rv_res = on_resolve_done(
-            after_fail,
-            CSRResolveOutcome(status="resolved", modified_working_tree=True),
-            tree_fp="tree-res",
-            repo_cfg=cfg,
-        )
-        done_res = on_reverify_done(rv_res, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
-        self.assertEqual(done_res.conflict_review_compensations, 0)
-
-        # 2) Empty HEAD clears pending with skipped_reason="empty_head"
-        rv_empty = apply_resume(paused, cfg, reverify=True)
-        done_empty = on_reverify_done(rv_empty, passed=True, repo_cfg=cfg, head_sha="", tree_sha="gt1")
-        self.assertEqual(done_empty.conflict_review_compensations, 0)
-        self.assertIsNone(done_empty.pending_conflict_review_compensation)
-        self.assertEqual(done_empty.history[-1]["review_budget_compensation_skipped_reason"], "empty_head")
-
-        # 3) Plain resume (reverify=False) -> target=MERGING clears pending, so clean BEHIND rebase grants 0
-        back_merging = apply_resume(paused, cfg, reverify=False)
-        self.assertEqual(back_merging.state, State.MERGING)
-        self.assertIsNone(back_merging.pending_conflict_review_compensation)
-        rv_clean = on_merge_behind_rebased(back_merging, repo_cfg=cfg, head_sha="sha2", tree_fp="t2", conflict=False)
-        done_clean = on_reverify_done(rv_clean, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
-        self.assertEqual(done_clean.conflict_review_compensations, 0)
-
-        # 4) on_aborted and on_merged clear pending
-        aborted = on_aborted(paused, reason="user abort")
-        self.assertIsNone(aborted.pending_conflict_review_compensation)
-        merging_with_pending = copy.deepcopy(base)
-        merging_with_pending.pending_conflict_review_compensation = copy.deepcopy(paused.pending_conflict_review_compensation)
-        merged = on_merged(merging_with_pending, merge_commit_sha="msha")
-        self.assertIsNone(merged.pending_conflict_review_compensation)
-
-    def test_conflict_compensation_preserves_no_progress_invalidates_approval_and_isolates_manual_extra(self) -> None:
-        cfg = _make_repo_cfg(max_review_rounds=3, max_conflict_review_compensations=3)
-        s = _make_state_in_reviewing(head_sha="sha1", tree_fp="tree1")
-        s.budgets.review_rounds = 2
-        s = on_review_done(s, CSRReviewOutcome(head_sha="sha1", merge_allowed=True, score=5), cfg)
-        s = on_ci_result(s, ci_status=CIStatus(head_sha="sha1", state="SUCCESS"), repo_cfg=cfg)
-        s = on_merge_behind_rebased(s, repo_cfg=cfg, conflict=True)
-        s = on_local_fix_done(s, tree_fp="tree2")
-        s = on_reverify_done(s, passed=True, repo_cfg=cfg, head_sha="sha2", tree_sha="gt2")
-
-        # 1) Stale approval from sha1 is invalidated on re-entering REVIEWING
-        self.assertEqual(s.state, State.REVIEWING)
-        self.assertEqual(s.conflict_review_compensations, 1)
-        self.assertFalse(s.last_review_merge_allowed)
-
-        # 2) NO_PROGRESS still takes priority even with compensated remaining budget (used=2, effective_limit=4)
-        resolving = on_review_done(
-            s,
-            CSRReviewOutcome(head_sha="sha2", merge_allowed=False, score=2, open_blocking_fps=["fp-a"], blocking_count=1),
-            cfg,
-        )
-        self.assertEqual(resolving.state, State.RESOLVING)
-        self.assertEqual(resolving.budgets.review_rounds, 3)
-        rereview = on_resolve_done(
-            resolving,
-            CSRResolveOutcome(status="dismissed_only", modified_working_tree=False),
-            tree_fp="tree1",
-            repo_cfg=cfg,
-        )
-        no_prog = on_review_done(
-            rereview,
-            CSRReviewOutcome(head_sha="sha2", merge_allowed=False, score=2, open_blocking_fps=["fp-a"], blocking_count=1),
-            cfg,
-        )
-        self.assertEqual(no_prog.state, State.ESCALATED)
-        assert no_prog.escalation is not None
-        self.assertEqual(no_prog.escalation.code, "NO_PROGRESS")
-
-        # 3) Manual extra_rounds mutates only extra_budgets.review_rounds, never conflict_review_compensations
-        resumed = apply_resume(no_prog, cfg, extra_rounds=1)
-        self.assertEqual(resumed.extra_budgets.review_rounds, 1)
-        self.assertEqual(resumed.conflict_review_compensations, 1)
 
 
 if __name__ == "__main__":

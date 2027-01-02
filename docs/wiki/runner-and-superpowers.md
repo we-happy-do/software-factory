@@ -134,7 +134,7 @@ summary: 会话总览与项目视图、文本定位、Paseo 主仓归组、工�
 
 - `origin_agent_id`（不可变发起归属）与 `caller_agent_id`（可选回调目标）的捕获、保留与覆写规则见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#5-resume-语义与并发安全)。
 
-前台以简体中文只读汇报，按 `status --run` 的 `progress.summary`、`progress.tables` 与 `progress.limits_source` 同口径原样展示两张表：进度表 `| 环节 | 当前进展 |` 与四项额度表 `| 轮次额度 | 已用 / 有效上限 |`（固定列全 `开发返工`、`审查返工`、`本地修复`、`CI 修复`，含零消耗项与人工追加/已结算冲突补偿，受 1500 字符限制）。关键步骤通知覆盖持久化状态转换，`WAITING_HUMAN`/`ESCALATED` 须先只读核查证据再等人工决策，`PROGRESS`/`PR_OPENED`/`MERGED` 汇报后无需拍板；故障不改交付结果，日志见 `<run_dir>/logs/notify.log`。完整开 PR 前/后双表样例、认领去重与轮次计算细节见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#6-交付熔断报告与-paseo-异步回调通知)。变基只记入进度表。沿用审查时，变基后复验通过即进入远端 CI。
+前台以简体中文只读汇报，按 `status --run` 的 `progress.summary`、`progress.tables` 与 `progress.limits_source` 同口径原样展示两张表：进度表 `| 环节 | 当前进展 |` 与四项额度表 `| 轮次额度 | 已用 / 有效上限 |`（固定列全 `开发返工`、`审查返工`、`本地修复`、`CI 修复`，含零消耗项与人工追加，人工追加为 0 时隐藏该行，受 1500 字符限制）。关键步骤通知覆盖持久化状态转换，`WAITING_HUMAN`/`ESCALATED` 须先只读核查证据再等人工决策，`PROGRESS`/`PR_OPENED`/`MERGED` 汇报后无需拍板；故障不改交付结果，日志见 `<run_dir>/logs/notify.log`。完整开 PR 前/后双表样例、认领去重与轮次计算细节见 [状态机、预算熔断与合入终检](./state-machine-and-gates.md#6-交付熔断报告与-paseo-异步回调通知)。变基只记入进度表。沿用审查时，变基后复验通过即进入远端 CI。
 
 ### 工作区引导与环境诊断
 

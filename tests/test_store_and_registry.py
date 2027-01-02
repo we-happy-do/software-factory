@@ -20,7 +20,6 @@ from factory.models import (
     EscalationInfo,
     IntakeSource,
     IntakeSpec,
-    PendingConflictReviewCompensation,
     QueueConfig,
     RepoConfig,
     RunState,
@@ -89,9 +88,13 @@ def _init_git_repo(repo_dir: Path) -> None:
             "GIT_COMMITTER_EMAIL": "test@example.com",
         }
     )
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=repo_dir, env=env, check=True, capture_output=True
+    )
     (repo_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "add", "README.md"], cwd=repo_dir, env=env, check=True, capture_output=True
+    )
     subprocess.run(
         ["git", "commit", "-m", "chore: initial commit"],
         cwd=repo_dir,
@@ -366,12 +369,16 @@ class TestStoreAndLocking(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(status.stdout.strip(), "A  .gitignore" if repo_path == partial else "")
+                self.assertEqual(
+                    status.stdout.strip(), "A  .gitignore" if repo_path == partial else ""
+                )
 
             # Full external coverage needs no managed block.
             ignored_repo = tmp_path / "ignored-repo"
             _init_git_repo(ignored_repo)
-            (ignored_repo / ".gitignore").write_text(".factory/\n.csr/\n.worktrees/\n", encoding="utf-8")
+            (ignored_repo / ".gitignore").write_text(
+                ".factory/\n.csr/\n.worktrees/\n", encoding="utf-8"
+            )
             self.assertFalse(ensure_factory_excluded(ignored_repo))
 
             ignored_exclude = ignored_repo / ".git" / "info" / "exclude"
@@ -388,13 +395,19 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
 
             def load(ui):
                 repo = {"root": tmp, "ui_evidence": ui}
-                user.write_text(json.dumps({"version": 1, "repos": {"demo": repo}}), encoding="utf-8")
+                user.write_text(
+                    json.dumps({"version": 1, "repos": {"demo": repo}}), encoding="utf-8"
+                )
                 return load_repo_config("demo", user_config_path=user).ui_evidence
 
             for ui in (
-                {"protocol_version": True}, {"protocol_version": "1"}, {"supports_retake": 1},
-                {"embed_in_pr_body": "false"}, {"path_globs": ["x", " "]},
-                {"path_globs": [1]}, {"path_globs": "x"},
+                {"protocol_version": True},
+                {"protocol_version": "1"},
+                {"supports_retake": 1},
+                {"embed_in_pr_body": "false"},
+                {"path_globs": ["x", " "]},
+                {"path_globs": [1]},
+                {"path_globs": "x"},
             ):
                 with self.subTest(ui=ui), self.assertRaises(ConfigError):
                     load(ui)
@@ -642,7 +655,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
             intake = _sample_intake(target_repo)
             store = RunStore(tmp_path / "run-resolve")
 
-            def _resolve(cfg: RepoConfig, stage_key: str) -> tuple[str, str | None, str | None, str | None, int]:
+            def _resolve(
+                cfg: RepoConfig, stage_key: str
+            ) -> tuple[str, str | None, str | None, str | None, int]:
                 engine = FactoryEngine(store, cfg, mock.MagicMock(), mock.MagicMock())
                 return engine._resolve_runner_params(intake, stage_key)
 
@@ -656,7 +671,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                 self.assertEqual(layer1_cfg.runner.stage_timeout_sec, 1800)
                 self.assertEqual(layer1_cfg.budgets.max_review_rounds, 2)
                 self.assertEqual(layer1_cfg.runner.default_thinking, "medium")
-                self.assertEqual(layer1_cfg.runner.stage_overrides["implementing"], {"timeout_sec": 5400})
+                self.assertEqual(
+                    layer1_cfg.runner.stage_overrides["implementing"], {"timeout_sec": 5400}
+                )
 
                 _, _, impl_thinking, _, impl_timeout = _resolve(layer1_cfg, "implementing")
                 self.assertEqual(impl_timeout, 5400)
@@ -809,7 +826,11 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 for bad_stage_timeout in (0, -1, True, False, "5400", 1.5):
-                    with self.subTest(layer=2, field="stage_overrides.implementing.timeout_sec", bad=bad_stage_timeout):
+                    with self.subTest(
+                        layer=2,
+                        field="stage_overrides.implementing.timeout_sec",
+                        bad=bad_stage_timeout,
+                    ):
                         if repo_override_path.exists():
                             repo_override_path.unlink()
                         user_cfg_path.write_text(
@@ -835,7 +856,11 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                                 example_config_path=EXAMPLE_CONFIG_PATH,
                             )
 
-                    with self.subTest(layer=3, field="stage_overrides.implementing.timeout_sec", bad=bad_stage_timeout):
+                    with self.subTest(
+                        layer=3,
+                        field="stage_overrides.implementing.timeout_sec",
+                        bad=bad_stage_timeout,
+                    ):
                         user_cfg_path.write_text(json.dumps(base_user_cfg), encoding="utf-8")
                         repo_override_path.write_text(
                             json.dumps(
@@ -1001,161 +1026,54 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             example_config_path=EXAMPLE_CONFIG_PATH,
                         )
 
-    def test_three_layer_merge_and_invalid_conflict_compensation_config(self) -> None:
+    def test_three_layer_merge_and_store_ignore_legacy_conflict_compensation_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             target_repo = tmp_path / "demo-repo"
             target_repo.mkdir()
-            nonexistent = tmp_path / "nonexistent-repos.json"
             user_cfg_path = tmp_path / "user-repos.json"
             repo_override_dir = target_repo / ".factory"
             repo_override_dir.mkdir()
             repo_override_path = repo_override_dir / "repo.json"
 
-            # 1. Old example/user config omitting max_conflict_review_compensations falls back to 3
-            old_example_path = tmp_path / "old-example.json"
-            old_example_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "defaults": {"budgets": {"max_review_rounds": 3}},
-                        "repos": {"demo": {"root": str(target_repo)}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with mock.patch.dict(os.environ, {"HOME": tmp}):
-                old_default_cfg = load_repo_config(
-                    "demo",
-                    user_config_path=nonexistent,
-                    example_config_path=old_example_path,
-                )
-                real_default_cfg = load_repo_config(
-                    "software-factory",
-                    user_config_path=nonexistent,
-                    example_config_path=EXAMPLE_CONFIG_PATH,
-                )
-            self.assertEqual(old_default_cfg.budgets.max_conflict_review_compensations, 3)
-            self.assertEqual(real_default_cfg.budgets.max_conflict_review_compensations, 3)
-
-            # 2. User config setting defaults.budgets.max_conflict_review_compensations = 0 disables it;
-            #    repo .factory/repo.json overriding budgets.max_conflict_review_compensations = 5 wins.
-            user_cfg_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "defaults": {"budgets": {"max_conflict_review_compensations": 0}},
-                        "repos": {"demo": {"root": str(target_repo)}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            disabled_cfg = load_repo_config(
-                "demo",
-                user_config_path=user_cfg_path,
-                example_config_path=EXAMPLE_CONFIG_PATH,
-            )
-            self.assertEqual(disabled_cfg.budgets.max_conflict_review_compensations, 0)
-
-            repo_override_path.write_text(
-                json.dumps({"budgets": {"max_conflict_review_compensations": 5}}),
-                encoding="utf-8",
-            )
-            repo_override_cfg = load_repo_config(
-                "demo",
-                user_config_path=user_cfg_path,
-                example_config_path=EXAMPLE_CONFIG_PATH,
-            )
-            self.assertEqual(repo_override_cfg.budgets.max_conflict_review_compensations, 5)
-
-            # 3. Invalid values across all 3 config scopes raise ConfigError
-            invalid_values: tuple[object, ...] = (-1, True, "2", 1.5, None)
-            for bad in invalid_values:
-                with self.subTest(scope="defaults.budgets", bad=bad):
-                    if repo_override_path.exists():
-                        repo_override_path.unlink()
+            # 1. Legacy max_conflict_review_compensations across all 3 config scopes is smoothly ignored
+            for legacy_val in (3, 0, -1, "3", None):
+                with self.subTest(legacy_val=legacy_val):
                     user_cfg_path.write_text(
                         json.dumps(
                             {
                                 "version": 1,
-                                "defaults": {"budgets": {"max_conflict_review_compensations": bad}},
-                                "repos": {"demo": {"root": str(target_repo)}},
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(ConfigError):
-                        load_repo_config(
-                            "demo",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-
-                with self.subTest(scope="repos.demo.budgets", bad=bad):
-                    if repo_override_path.exists():
-                        repo_override_path.unlink()
-                    user_cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "version": 1,
+                                "defaults": {
+                                    "budgets": {
+                                        "max_review_rounds": 4,
+                                        "max_conflict_review_compensations": legacy_val,
+                                    }
+                                },
                                 "repos": {
                                     "demo": {
                                         "root": str(target_repo),
-                                        "budgets": {"max_conflict_review_compensations": bad},
+                                        "budgets": {
+                                            "max_conflict_review_compensations": legacy_val
+                                        },
                                     }
                                 },
                             }
                         ),
                         encoding="utf-8",
                     )
-                    with self.assertRaises(ConfigError):
-                        load_repo_config(
-                            "demo",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
-
-                with self.subTest(scope="repo.json", bad=bad):
-                    user_cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "version": 1,
-                                "repos": {"demo": {"root": str(target_repo)}},
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
                     repo_override_path.write_text(
-                        json.dumps({"budgets": {"max_conflict_review_compensations": bad}}),
+                        json.dumps({"budgets": {"max_conflict_review_compensations": legacy_val}}),
                         encoding="utf-8",
                     )
-                    with self.assertRaises(ConfigError):
-                        load_repo_config(
-                            "demo",
-                            user_config_path=user_cfg_path,
-                            example_config_path=EXAMPLE_CONFIG_PATH,
-                        )
+                    cfg = load_repo_config(
+                        "demo",
+                        user_config_path=user_cfg_path,
+                        example_config_path=EXAMPLE_CONFIG_PATH,
+                    )
+                    self.assertEqual(cfg.budgets.max_review_rounds, 4)
+                    self.assertFalse(hasattr(cfg.budgets, "max_conflict_review_compensations"))
 
-            # 4. RunStore persists compensation state losslessly and loads legacy JSON safely
-            run_dir = tmp_path / "run-comp"
-            store = RunStore(run_dir)
-            store.ensure_layout()
-            state = RunState(
-                run_id="run-comp-1",
-                repo_name="demo",
-                state=State.ESCALATED,
-                conflict_review_compensations=2,
-                pending_conflict_review_compensation=PendingConflictReviewCompensation(
-                    pr_number=42,
-                    invalidated_head_sha="sha-old-42",
-                    source="merging_pr_conflict",
-                ),
-                compensated_review_keys=["pr:42:head:sha-a", "pr:42:head:sha-b"],
-            )
-            store.save_state(state)
-            loaded = store.load_state()
-            self.assertEqual(loaded, state)
-
+            # 2. RunStore loads legacy state.json containing removed compensation fields safely
             legacy_run_dir = tmp_path / "run-legacy"
             legacy_store = RunStore(legacy_run_dir)
             legacy_store.ensure_layout()
@@ -1165,24 +1083,42 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                         "run_id": "run-legacy-1",
                         "repo_name": "demo",
                         "state": "ESCALATED",
+                        "conflict_review_compensations": 2,
+                        "pending_conflict_review_compensation": {
+                            "pr_number": 42,
+                            "invalidated_head_sha": "sha-old-42",
+                            "source": "merging_pr_conflict",
+                        },
+                        "compensated_review_keys": ["pr:42:head:sha-a", "pr:42:head:sha-b"],
                         "history": [
-                            {"from": "MERGING", "to": "ESCALATED", "event": "escalate", "code": "MERGE_CONFLICT"}
+                            {
+                                "from": "MERGING",
+                                "to": "ESCALATED",
+                                "event": "escalate",
+                                "code": "MERGE_CONFLICT",
+                            }
                         ],
                     }
                 ),
                 encoding="utf-8",
             )
             legacy_loaded = legacy_store.load_state()
-            self.assertEqual(legacy_loaded.conflict_review_compensations, 0)
-            self.assertIsNone(legacy_loaded.pending_conflict_review_compensation)
-            self.assertEqual(legacy_loaded.compensated_review_keys, [])
+            self.assertEqual(legacy_loaded.run_id, "run-legacy-1")
+            self.assertEqual(legacy_loaded.state, State.ESCALATED)
+            self.assertFalse(hasattr(legacy_loaded, "conflict_review_compensations"))
+            self.assertFalse(hasattr(legacy_loaded, "pending_conflict_review_compensation"))
+            self.assertFalse(hasattr(legacy_loaded, "compensated_review_keys"))
 
     def test_legacy_event_layers(self) -> None:
         from factory import machine, progress
 
-        state = machine.start_planning(RunState(
-            run_id="test", repo_name="demo", state=State.WORKSPACE_READY,
-        ))
+        state = machine.start_planning(
+            RunState(
+                run_id="test",
+                repo_name="demo",
+                state=State.WORKSPACE_READY,
+            )
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             user_path = root / "repos.json"
@@ -1213,7 +1149,8 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             user["repos"]["demo"].update(payload)
                         user_bytes = json.dumps(user, indent=2).encode()
                         override_bytes = json.dumps(
-                            payload if layer == "repo_override" else {}, indent=2,
+                            payload if layer == "repo_override" else {},
+                            indent=2,
                         ).encode()
                         user_path.write_bytes(user_bytes)
                         override.write_bytes(override_bytes)
@@ -1223,7 +1160,9 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                         else:
                             cfg = load_repo_config("demo", user_path, EXAMPLE_CONFIG_PATH)
                             self.assertEqual(
-                                cfg.paseo_notify_events, events if events is not None
+                                cfg.paseo_notify_events,
+                                events
+                                if events is not None
                                 else ["WAITING_HUMAN", "ESCALATED", "MERGED"],
                             )
                             self.assertEqual(progress.select_event(state, cfg), expected)
@@ -1280,7 +1219,12 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                         "version": 1,
                         "defaults": {
                             "notifications": {
-                                "paseo_events": ["WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED"]
+                                "paseo_events": [
+                                    "WAITING_HUMAN",
+                                    "ESCALATED",
+                                    "MERGED",
+                                    "PR_OPENED",
+                                ]
                             }
                         },
                         "repos": {"demo": {"root": str(target_repo)}},
@@ -1668,9 +1612,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                         )
 
             # Invalid defaults.queue in user config must also fail closed in load_all_repo_configs
-            (target_repo / ".factory" / "repo.json").write_text(
-                json.dumps({}), encoding="utf-8"
-            )
+            (target_repo / ".factory" / "repo.json").write_text(json.dumps({}), encoding="utf-8")
             user_cfg_path.write_text(
                 json.dumps(
                     {
@@ -1788,6 +1730,7 @@ class TestRepoRegistryAndEnvTemplates(unittest.TestCase):
                             example_config_path=EXAMPLE_CONFIG_PATH,
                         )
 
+
 class TestCmdRunnerAndNotify(unittest.TestCase):
     def test_run_logged_command_redirects_full_output_and_returns_tail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1797,7 +1740,7 @@ class TestCmdRunnerAndNotify(unittest.TestCase):
             script = (
                 "import os, sys\n"
                 "for i in range(1, 101):\n"
-                "    print(f'line-{i:03d}:{os.environ.get(\"FACTORY_TEST_ENV\", \"\")}')\n"
+                '    print(f\'line-{i:03d}:{os.environ.get("FACTORY_TEST_ENV", "")}\')\n'
                 "sys.exit(7)\n"
             )
             res = run_logged_command(
@@ -1989,8 +1932,12 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             # Duplicate run_id across repo-a and repo-b -> reported in ambiguous_ids
             dup_a = repo_a / ".factory" / "runs" / "dup-run"
             dup_b = repo_b / ".factory" / "runs" / "dup-run"
-            RunStore(dup_a).save_state(RunState(run_id="dup-run", repo_name="repo-a", state=State.QUEUED))
-            RunStore(dup_b).save_state(RunState(run_id="dup-run", repo_name="repo-b", state=State.QUEUED))
+            RunStore(dup_a).save_state(
+                RunState(run_id="dup-run", repo_name="repo-a", state=State.QUEUED)
+            )
+            RunStore(dup_b).save_state(
+                RunState(run_id="dup-run", repo_name="repo-b", state=State.QUEUED)
+            )
 
             with qstore.acquire_scheduler_lock():
                 snapshots, ambiguous_ids = qstore.discover_runs(repo_configs)
@@ -2060,21 +2007,45 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
 
             # Create bare remote, clone main_repo and peer_repo
             bare_remote = tmp_path / "origin.git"
-            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "init", "--bare", "-b", "main", str(bare_remote)],
+                check=True,
+                capture_output=True,
+            )
 
             seed_repo = tmp_path / "seed"
             _init_git_repo(seed_repo)
-            subprocess.run(["git", "remote", "add", "origin", str(bare_remote)], cwd=seed_repo, check=True, capture_output=True)
-            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", str(bare_remote)],
+                cwd=seed_repo,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "push", "-u", "origin", "main"],
+                cwd=seed_repo,
+                check=True,
+                capture_output=True,
+            )
 
             main_repo = tmp_path / "main-clone"
             peer_repo = tmp_path / "peer-clone"
-            subprocess.run(["git", "clone", str(bare_remote), str(main_repo)], check=True, capture_output=True)
-            subprocess.run(["git", "clone", str(bare_remote), str(peer_repo)], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "clone", str(bare_remote), str(main_repo)], check=True, capture_output=True
+            )
+            subprocess.run(
+                ["git", "clone", str(bare_remote), str(peer_repo)], check=True, capture_output=True
+            )
 
             # Peer pushes a new commit to origin/main
             (peer_repo / "CHANGELOG.md").write_text("v1\n", encoding="utf-8")
-            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=peer_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "CHANGELOG.md"],
+                cwd=peer_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["git", "commit", "-m", "feat: peer commit"],
                 cwd=peer_repo,
@@ -2082,7 +2053,9 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
-            subprocess.run(["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True
+            )
             expected_sha = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
                 cwd=peer_repo,
@@ -2116,11 +2089,18 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             dirty_file.unlink()
 
             # 3. Checked out on feature branch (not base_branch) -> skipped
-            subprocess.run(["git", "checkout", "-b", "feat/other"], cwd=main_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "checkout", "-b", "feat/other"],
+                cwd=main_repo,
+                check=True,
+                capture_output=True,
+            )
             ok_branch, msg_branch = fast_forward_main_repo(main_repo, "main")
             self.assertFalse(ok_branch)
             self.assertTrue(msg_branch.startswith("skipped: current branch"), msg_branch)
-            subprocess.run(["git", "checkout", "main"], cwd=main_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "checkout", "main"], cwd=main_repo, check=True, capture_output=True
+            )
 
             # 4. Repo with no origin remote -> skipped
             no_origin = tmp_path / "no-origin"
@@ -2131,7 +2111,13 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
 
             # 5. Diverged local branch where --ff-only fails -> returns (False, ...) without raising and logs detail
             (main_repo / "local-only.txt").write_text("local\n", encoding="utf-8")
-            subprocess.run(["git", "add", "local-only.txt"], cwd=main_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "local-only.txt"],
+                cwd=main_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["git", "commit", "-m", "chore: local diverge"],
                 cwd=main_repo,
@@ -2140,7 +2126,13 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
                 capture_output=True,
             )
             (peer_repo / "remote-only.txt").write_text("remote\n", encoding="utf-8")
-            subprocess.run(["git", "add", "remote-only.txt"], cwd=peer_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "remote-only.txt"],
+                cwd=peer_repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["git", "commit", "-m", "chore: remote diverge"],
                 cwd=peer_repo,
@@ -2148,7 +2140,9 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
-            subprocess.run(["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "push", "origin", "main"], cwd=peer_repo, check=True, capture_output=True
+            )
 
             fail_log = tmp_path / "logs" / "ff-fail.log"
             ok_div, msg_div = fast_forward_main_repo(main_repo, "main", log_path=fail_log)
@@ -2212,7 +2206,17 @@ class TestQueueStoreAndFastForward(unittest.TestCase):
             wt_a = repo_a / ".worktrees" / "factory-run-main"
             wt_a.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
-                ["git", "-C", str(repo_a), "worktree", "add", "-b", "factory/feat-a", str(wt_a), "main"],
+                [
+                    "git",
+                    "-C",
+                    str(repo_a),
+                    "worktree",
+                    "add",
+                    "-b",
+                    "factory/feat-a",
+                    str(wt_a),
+                    "main",
+                ],
                 check=True,
                 capture_output=True,
             )

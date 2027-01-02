@@ -182,16 +182,18 @@ print(child.pid, flush=True)
 sys.stdin.readline()
 child.wait()
 """
-        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True) as parent:
+        with subprocess.Popen(
+            [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        ) as parent:
             try:
-                self.assertTrue(_wait_for_pid_exit(int(parent.stdout.readline()), timeout_sec=.3))
+                self.assertTrue(_wait_for_pid_exit(int(parent.stdout.readline()), timeout_sec=0.3))
             finally:
                 parent.communicate("\n", timeout=3)
 
     def test_cli_init_freeze_status_outputs_compact_json(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp, mock.patch.dict(
-            os.environ, FACTORY_QUEUE_DIR=str(Path(tmp) / "queue")
+        with (
+            tempfile.TemporaryDirectory(prefix="sf-cli-init-") as tmp,
+            mock.patch.dict(os.environ, FACTORY_QUEUE_DIR=str(Path(tmp) / "queue")),
         ):
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "demo-repo")
@@ -302,7 +304,14 @@ child.wait()
             self.assertTrue(st_run["ok"])
             self.assertEqual(st_run["run_id"], out["run_id"])
             self.assertEqual(st_run["state"], State.DESIGN_FROZEN.value)
-            for key in ("pr_url", "head_sha", "budgets", "escalation", "active_agent", "updated_at"):
+            for key in (
+                "pr_url",
+                "head_sha",
+                "budgets",
+                "escalation",
+                "active_agent",
+                "updated_at",
+            ):
                 self.assertIn(key, st_run)
 
             rc, st_repo, _ = _invoke_cli(["status", "--repo", str(repo_dir)])
@@ -521,7 +530,10 @@ child.wait()
             try:
                 with (
                     mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(tmp_path / "queue")}),
-                    mock.patch("factory.cli.queue_relay.on_worker_exit", return_value={"auto_pull": None, "dispatched": []}),
+                    mock.patch(
+                        "factory.cli.queue_relay.on_worker_exit",
+                        return_value={"auto_pull": None, "dispatched": []},
+                    ),
                 ):
                     rc, ab_out, _ = _invoke_cli(
                         ["abort", "--run", str(run_dir), "--reason", "operator cancelled"]
@@ -590,9 +602,15 @@ child.wait()
             assert isinstance(checks, list)
             check_names = {c["name"] for c in checks}
             self.assertTrue(
-                {"python", "git", "config", "gh_auth", "paseo_daemon", "paseo_config", "csr_home"}.issubset(
-                    check_names
-                )
+                {
+                    "python",
+                    "git",
+                    "config",
+                    "gh_auth",
+                    "paseo_daemon",
+                    "paseo_config",
+                    "csr_home",
+                }.issubset(check_names)
             )
             ok_by_name = {c["name"]: c for c in checks}
             self.assertTrue(ok_by_name["paseo_config"]["ok"])
@@ -610,7 +628,9 @@ child.wait()
             register_runner("paseo", lambda **_: runner_cfg_fail)
             try:
                 with mock.patch("factory.cli.subprocess.run", return_value=fake_git):
-                    rc_cfg_fail, out_cfg_fail, _ = _invoke_cli(["doctor", "--config", str(cfg_path)])
+                    rc_cfg_fail, out_cfg_fail, _ = _invoke_cli(
+                        ["doctor", "--config", str(cfg_path)]
+                    )
             finally:
                 unregister_scm_adapter("github")
                 unregister_runner("paseo")
@@ -641,7 +661,10 @@ child.wait()
             register_scm_adapter("github", lambda **_: scm_fail)
             register_runner("paseo", lambda **_: runner_fail)
             try:
-                with mock.patch("factory.cli.subprocess.run", return_value=fake_git), mock.patch("factory.doctor.shutil.which", return_value=None):
+                with (
+                    mock.patch("factory.cli.subprocess.run", return_value=fake_git),
+                    mock.patch("factory.doctor.shutil.which", return_value=None),
+                ):
                     rc_fail, out_fail, _ = _invoke_cli(["doctor", "--config", str(bad_cfg_path)])
             finally:
                 unregister_scm_adapter("github")
@@ -689,7 +712,15 @@ child.wait()
             design_v2.write_text("# Overwrite Attempt\n", encoding="utf-8")
 
             rc, init_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Freeze immutability", "--design-file", str(design_v1)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Freeze immutability",
+                    "--design-file",
+                    str(design_v1),
+                ]
             )
             self.assertEqual(rc, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
@@ -713,7 +744,15 @@ child.wait()
             design_src = tmp_path / "design.md"
             design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             rc, init_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Lock guard", "--design-file", str(design_src)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Lock guard",
+                    "--design-file",
+                    str(design_src),
+                ]
             )
             self.assertEqual(rc, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
@@ -744,10 +783,14 @@ child.wait()
                     os.environ,
                     {"FACTORY_TEST_STUB_MODE": "1", "FACTORY_QUEUE_DIR": str(tmp_path / "queue")},
                 ):
-                    rc_ab, out_ab, _ = _invoke_cli(["abort", "--run", str(run_dir), "--reason", "stale pid check"])
+                    rc_ab, out_ab, _ = _invoke_cli(
+                        ["abort", "--run", str(run_dir), "--reason", "stale pid check"]
+                    )
                 self.assertEqual(rc_ab, 0, out_ab)
                 self.assertIsNone(out_ab["terminated_pid"])
-                self.assertIsNone(unrelated.poll(), "Unrelated process must not be signaled by stale worker.pid")
+                self.assertIsNone(
+                    unrelated.poll(), "Unrelated process must not be signaled by stale worker.pid"
+                )
             finally:
                 if unrelated.poll() is None:
                     unrelated.kill()
@@ -765,13 +808,19 @@ child.wait()
                     json.dumps(
                         {
                             "run_id": bad_id,
-                            "target_repo": {"name": "sec-repo", "root": str(repo_dir), "base_branch": "main"},
+                            "target_repo": {
+                                "name": "sec-repo",
+                                "root": str(repo_dir),
+                                "base_branch": "main",
+                            },
                             "title": f"Bad {label}",
                         }
                     ),
                     encoding="utf-8",
                 )
-                rc, out, _ = _invoke_cli(["init", "--intake", str(intake_file), "--config", str(config)])
+                rc, out, _ = _invoke_cli(
+                    ["init", "--intake", str(intake_file), "--config", str(config)]
+                )
                 self.assertNotEqual(rc, 0, out)
                 self.assertFalse(out["ok"])
                 self.assertEqual(out["error_code"], "INVALID_RUN_ID")
@@ -785,13 +834,19 @@ child.wait()
                     {
                         "run_id": "bad-source-run",
                         "source": {"type": "unknown_bot"},
-                        "target_repo": {"name": "sec-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "target_repo": {
+                            "name": "sec-repo",
+                            "root": str(repo_dir),
+                            "base_branch": "main",
+                        },
                         "title": "Bad source",
                     }
                 ),
                 encoding="utf-8",
             )
-            rc_t, out_t, _ = _invoke_cli(["init", "--intake", str(bad_source_intake), "--config", str(config)])
+            rc_t, out_t, _ = _invoke_cli(
+                ["init", "--intake", str(bad_source_intake), "--config", str(config)]
+            )
             self.assertNotEqual(rc_t, 0)
             self.assertFalse(out_t["ok"])
             self.assertFalse((repo_dir / ".factory" / "runs" / "bad-source-run").exists())
@@ -805,7 +860,8 @@ child.wait()
                     "Missing wt",
                     "--use-existing-worktree",
                     str(tmp_path / "no-such-wt"),
-                    "--config", str(config),
+                    "--config",
+                    str(config),
                 ]
             )
             self.assertNotEqual(rc_wt, 0)
@@ -818,7 +874,15 @@ child.wait()
             repo_dir = _init_git_repo(tmp_path / "legacy-tier-repo")
 
             rc_flag, _out_flag, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Removed flag", "--risk-tier", "tier_a"]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Removed flag",
+                    "--risk-tier",
+                    "tier_a",
+                ]
             )
             self.assertNotEqual(rc_flag, 0)
 
@@ -827,7 +891,11 @@ child.wait()
                 json.dumps(
                     {
                         "run_id": "legacy-tier-run",
-                        "target_repo": {"name": "legacy-tier-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "target_repo": {
+                            "name": "legacy-tier-repo",
+                            "root": str(repo_dir),
+                            "base_branch": "main",
+                        },
                         "title": "Legacy tier intake",
                         "risk_tier": "tier_b",
                     }
@@ -849,7 +917,15 @@ child.wait()
             design_src = tmp_path / "design.md"
             design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
             rc, init_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Sync script test", "--design-file", str(design_src)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Sync script test",
+                    "--design-file",
+                    str(design_src),
+                ]
             )
             self.assertEqual(rc, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
@@ -871,7 +947,11 @@ child.wait()
                 def run_until_pause(self) -> RunState:
                     return frozen_state
 
-            env_clean = {k: v for k, v in os.environ.items() if k not in {"FACTORY_TEST_STUB_MODE", "FACTORY_SYNC_SKILLS_SCRIPT"}}
+            env_clean = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"FACTORY_TEST_STUB_MODE", "FACTORY_SYNC_SKILLS_SCRIPT"}
+            }
             env_clean["HOME"] = str(fake_home)
             env_clean["FACTORY_QUEUE_DIR"] = str(tmp_path / "queue")
             register_runner("paseo", lambda **_: _RecordingAbortRunner())
@@ -880,7 +960,10 @@ child.wait()
                 with (
                     mock.patch.dict(os.environ, env_clean, clear=True),
                     mock.patch("factory.cli.FactoryEngine", _FakeEngine),
-                    mock.patch("factory.cli.queue_relay.on_worker_exit", return_value={"auto_pull": None, "dispatched": []}),
+                    mock.patch(
+                        "factory.cli.queue_relay.on_worker_exit",
+                        return_value={"auto_pull": None, "dispatched": []},
+                    ),
                 ):
                     rc_run, out_run, _ = _invoke_cli(["run", "--run", str(run_dir)])
             finally:
@@ -900,10 +983,23 @@ child.wait()
             "docs/wiki/state-machine-and-gates.md",
         )
         required = (
-            "PROGRESS", "| 环节 | 当前进展 |", "| 轮次额度 | 已用 / 有效上限 |",
-            "开发返工", "审查返工", "本地修复", "CI 修复", "变基",
-            "heartbeat_interval_sec", "设为 `0`", "HEARTBEAT",
-            "只读", "关键步骤", "WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED",
+            "PROGRESS",
+            "| 环节 | 当前进展 |",
+            "| 轮次额度 | 已用 / 有效上限 |",
+            "开发返工",
+            "审查返工",
+            "本地修复",
+            "CI 修复",
+            "变基",
+            "heartbeat_interval_sec",
+            "设为 `0`",
+            "HEARTBEAT",
+            "只读",
+            "关键步骤",
+            "WAITING_HUMAN",
+            "ESCALATED",
+            "MERGED",
+            "PR_OPENED",
         )
         for document in documents:
             text = (repo_root / document).read_text(encoding="utf-8")
@@ -1143,7 +1239,11 @@ child.wait()
                     {
                         "schema_version": 1,
                         "run_id": "prefrozen-empty",
-                        "target_repo": {"name": "guard-repo", "root": str(repo_dir), "base_branch": "main"},
+                        "target_repo": {
+                            "name": "guard-repo",
+                            "root": str(repo_dir),
+                            "base_branch": "main",
+                        },
                         "title": "Pre-frozen empty",
                         "design": {
                             "spec_path": str(comment_only),
@@ -1199,8 +1299,12 @@ child.wait()
             clean_env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
 
             # 1. init with PASEO_AGENT_ID="  agt-env-1  " -> trimmed origin_agent_id & default caller_agent_id
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "  agt-env-1  "}, clear=True):
-                rc, out, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Env capture"])
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "  agt-env-1  "}, clear=True
+            ):
+                rc, out, _ = _invoke_cli(
+                    ["init", "--repo", str(repo_dir), "--title", "Env capture"]
+                )
             self.assertEqual(rc, 0, out)
             self.assertEqual(out.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out.get("caller_agent_id"), "agt-env-1")
@@ -1217,7 +1321,9 @@ child.wait()
 
             # 2. init with whitespace PASEO_AGENT_ID="   " -> treated as unset (None)
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
-                rc_ws, out_ws, _ = _invoke_cli(["init", "--repo", str(repo_dir), "--title", "Whitespace env"])
+                rc_ws, out_ws, _ = _invoke_cli(
+                    ["init", "--repo", str(repo_dir), "--title", "Whitespace env"]
+                )
             self.assertEqual(rc_ws, 0, out_ws)
             self.assertIsNone(out_ws.get("origin_agent_id"))
             self.assertIsNone(out_ws.get("caller_agent_id"))
@@ -1250,9 +1356,19 @@ child.wait()
                 self.assertEqual(un_state.caller_agent_id, "agt-notify-only")
 
             # 3. init with PASEO_AGENT_ID + --notify-agent agt-explicit -> only caller_agent_id changes
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True
+            ):
                 rc_exp, out_exp, _ = _invoke_cli(
-                    ["init", "--repo", str(repo_dir), "--title", "Explicit agent", "--notify-agent", "agt-explicit"]
+                    [
+                        "init",
+                        "--repo",
+                        str(repo_dir),
+                        "--title",
+                        "Explicit agent",
+                        "--notify-agent",
+                        "agt-explicit",
+                    ]
                 )
             self.assertEqual(rc_exp, 0, out_exp)
             self.assertEqual(out_exp.get("origin_agent_id"), "agt-env-1")
@@ -1262,7 +1378,9 @@ child.wait()
             self.assertEqual(exp_state.caller_agent_id, "agt-explicit")
 
             # 4. init with PASEO_AGENT_ID + --no-notify-agent -> caller_agent_id None, origin_agent_id intact
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True):
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-1"}, clear=True
+            ):
                 rc_no, out_no, _ = _invoke_cli(
                     ["init", "--repo", str(repo_dir), "--title", "No notify", "--no-notify-agent"]
                 )
@@ -1289,7 +1407,15 @@ child.wait()
             blank_repo = _init_git_repo(tmp_path / "blank-arg-repo", configure=False)
             with mock.patch.dict(os.environ, clean_env, clear=True):
                 rc_blk, out_blk, _ = _invoke_cli(
-                    ["init", "--repo", str(blank_repo), "--title", "Blank agent", "--notify-agent", "   "]
+                    [
+                        "init",
+                        "--repo",
+                        str(blank_repo),
+                        "--title",
+                        "Blank agent",
+                        "--notify-agent",
+                        "   ",
+                    ]
                 )
             self.assertEqual(rc_blk, 2, out_blk)
             self.assertFalse(out_blk["ok"])
@@ -1328,7 +1454,9 @@ child.wait()
 
             # 7a. resume with another PASEO_AGENT_ID="agt-env-2" -> preserves caller_agent_id & origin_agent_id
             _pause_run()
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-2"}, clear=True):
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-2"}, clear=True
+            ):
                 rc_r1, out_r1, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go"])
             self.assertEqual(rc_r1, 0, out_r1)
             self.assertEqual(out_r1.get("origin_agent_id"), "agt-env-1")
@@ -1340,7 +1468,9 @@ child.wait()
             # 7b. resume with PASEO_AGENT_ID unset -> preserves "agt-env-1"
             _pause_run()
             with mock.patch.dict(os.environ, clean_env, clear=True):
-                rc_r2, out_r2, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go unset"])
+                rc_r2, out_r2, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "go unset"]
+                )
             self.assertEqual(rc_r2, 0, out_r2)
             self.assertEqual(out_r2.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out_r2.get("caller_agent_id"), "agt-env-1")
@@ -1349,7 +1479,9 @@ child.wait()
             # 7c. resume with whitespace PASEO_AGENT_ID="   " -> preserves "agt-env-1"
             _pause_run()
             with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "   "}, clear=True):
-                rc_r2b, out_r2b, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "go ws"])
+                rc_r2b, out_r2b, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "go ws"]
+                )
             self.assertEqual(rc_r2b, 0, out_r2b)
             self.assertEqual(out_r2b.get("origin_agent_id"), "agt-env-1")
             self.assertEqual(out_r2b.get("caller_agent_id"), "agt-env-1")
@@ -1357,9 +1489,19 @@ child.wait()
 
             # 7d. resume with --notify-agent agt-manual -> overwrites caller_agent_id only, origin unchanged
             _pause_run()
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True
+            ):
                 rc_r3, out_r3, _ = _invoke_cli(
-                    ["resume", "--run", str(run_dir), "--note", "manual", "--notify-agent", "agt-manual"]
+                    [
+                        "resume",
+                        "--run",
+                        str(run_dir),
+                        "--note",
+                        "manual",
+                        "--notify-agent",
+                        "agt-manual",
+                    ]
                 )
             self.assertEqual(rc_r3, 0, out_r3)
             self.assertEqual(out_r3.get("origin_agent_id"), "agt-env-1")
@@ -1370,7 +1512,9 @@ child.wait()
 
             # 7e. resume with --no-notify-agent (even when PASEO_AGENT_ID="agt-env-3") -> clears caller only
             _pause_run()
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True):
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-3"}, clear=True
+            ):
                 rc_r4, out_r4, _ = _invoke_cli(
                     ["resume", "--run", str(run_dir), "--note", "clear", "--no-notify-agent"]
                 )
@@ -1383,8 +1527,12 @@ child.wait()
 
             # 7e-2. resume when caller_agent_id is None (disabled) from another PASEO_AGENT_ID -> stays None
             _pause_run()
-            with mock.patch.dict(os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-4"}, clear=True):
-                rc_r4b, out_r4b, _ = _invoke_cli(["resume", "--run", str(run_dir), "--note", "stay disabled"])
+            with mock.patch.dict(
+                os.environ, {**clean_env, "PASEO_AGENT_ID": "agt-env-4"}, clear=True
+            ):
+                rc_r4b, out_r4b, _ = _invoke_cli(
+                    ["resume", "--run", str(run_dir), "--note", "stay disabled"]
+                )
             self.assertEqual(rc_r4b, 0, out_r4b)
             self.assertEqual(out_r4b.get("origin_agent_id"), "agt-env-1")
             self.assertIsNone(out_r4b.get("caller_agent_id"))
@@ -1421,7 +1569,15 @@ child.wait()
             design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
 
             rc_init, init_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Supervisor abort test", "--design-file", str(design_src)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Supervisor abort test",
+                    "--design-file",
+                    str(design_src),
+                ]
             )
             self.assertEqual(rc_init, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
@@ -1464,25 +1620,35 @@ child.wait()
                 while time.monotonic() < deadline:
                     if sup_proc.poll() is not None:
                         out_s, err_s = sup_proc.communicate(timeout=2)
-                        self.fail(f"Supervisor exited early rc={sup_proc.returncode}: stdout={out_s!r} stderr={err_s!r}")
+                        self.fail(
+                            f"Supervisor exited early rc={sup_proc.returncode}: stdout={out_s!r} stderr={err_s!r}"
+                        )
                     if sup_pid_file.is_file() and worker_pid_file.is_file():
                         locked, lock_pid = store.probe_lock()
                         if locked and lock_pid is not None:
                             worker_pid = lock_pid
                             break
                     time.sleep(0.05)
-                self.assertIsNotNone(worker_pid, "Timed out waiting for supervisor.pid, worker.pid, and worker.lock")
+                self.assertIsNotNone(
+                    worker_pid, "Timed out waiting for supervisor.pid, worker.pid, and worker.lock"
+                )
                 assert worker_pid is not None
 
                 with mock.patch.dict(os.environ, {"FACTORY_TEST_STUB_MODE": "1"}):
-                    rc_ab, ab_out, _ = _invoke_cli(["abort", "--run", str(run_dir), "--reason", "user cancel"])
+                    rc_ab, ab_out, _ = _invoke_cli(
+                        ["abort", "--run", str(run_dir), "--reason", "user cancel"]
+                    )
                 self.assertEqual(rc_ab, 0, ab_out)
                 self.assertTrue(ab_out["ok"])
                 self.assertEqual(ab_out["state"], State.ABORTED.value)
                 self.assertIsNotNone(ab_out["terminated_pid"])
 
-                self.assertTrue(_wait_for_pid_exit(sup_proc.pid, timeout_sec=5.0), "Supervisor did not exit")
-                self.assertTrue(_wait_for_pid_exit(worker_pid, timeout_sec=5.0), "Worker did not exit")
+                self.assertTrue(
+                    _wait_for_pid_exit(sup_proc.pid, timeout_sec=5.0), "Supervisor did not exit"
+                )
+                self.assertTrue(
+                    _wait_for_pid_exit(worker_pid, timeout_sec=5.0), "Worker did not exit"
+                )
                 final_state = store.load_state()
                 self.assertEqual(final_state.state, State.ABORTED)
                 self.assertFalse((run_dir / "escalation-report.md").exists())
@@ -1505,7 +1671,15 @@ child.wait()
             design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
 
             rc_init, init_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Stale supervisor pid", "--design-file", str(design_src)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Stale supervisor pid",
+                    "--design-file",
+                    str(design_src),
+                ]
             )
             self.assertEqual(rc_init, 0, init_out)
             run_dir = Path(str(init_out["run_dir"]))
@@ -1525,8 +1699,13 @@ child.wait()
                 self.assertEqual(rc_ab, 0, ab_out)
                 self.assertTrue(ab_out["ok"])
                 self.assertIsNone(ab_out["terminated_pid"])
-                self.assertIsNone(unrelated.poll(), "Unrelated process must not be signaled by stale supervisor.pid")
-                self.assertFalse(sup_pid_file.exists(), "Stale supervisor.pid should be cleaned up on abort")
+                self.assertIsNone(
+                    unrelated.poll(),
+                    "Unrelated process must not be signaled by stale supervisor.pid",
+                )
+                self.assertFalse(
+                    sup_pid_file.exists(), "Stale supervisor.pid should be cleaned up on abort"
+                )
             finally:
                 if unrelated.poll() is None:
                     unrelated.kill()
@@ -1578,7 +1757,15 @@ child.wait()
 
             # 2. Fresh DESIGN_FROZEN run (never launched, no PID files)
             rc_fresh, fresh_out, _ = _invoke_cli(
-                ["init", "--repo", str(repo_dir), "--title", "Fresh frozen run", "--design-file", str(design_src)]
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Fresh frozen run",
+                    "--design-file",
+                    str(design_src),
+                ]
             )
             self.assertEqual(rc_fresh, 0, fresh_out)
             fresh_dir = Path(str(fresh_out["run_dir"]))
@@ -1720,9 +1907,18 @@ child.wait()
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_git_repo(Path(tmp) / "demo")
             cfg = Path(tmp) / "repos.json"
-            cfg.write_text(json.dumps({"version": 1, "repos": {"demo": {
-                "root": str(repo), "budgets": {"max_review_rounds": 7}}}}), encoding="utf-8")
-            rc, init, _ = _invoke_cli(["init", "--repo", str(repo), "--title", "任务", "--config", str(cfg)])
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "repos": {"demo": {"root": str(repo), "budgets": {"max_review_rounds": 7}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc, init, _ = _invoke_cli(
+                ["init", "--repo", str(repo), "--title", "任务", "--config", str(cfg)]
+            )
             self.assertEqual(rc, 0, init)
             root = Path(str(init["run_dir"]))
             store = RunStore(root)
@@ -1744,8 +1940,13 @@ child.wait()
             self.assertEqual(out["budgets"]["review_rounds"], 0)
             self.assertEqual(out["progress"]["limits_source"], "config")
             self.assertIn("| 审查返工 | 0 / 8 |", out["progress"]["tables"])
-            msg = render_paseo_callback_message("PROGRESS", store.load_intake(), st, root,
-                                                repo_cfg=load_repo_config(repo, user_config_path=cfg))
+            msg = render_paseo_callback_message(
+                "PROGRESS",
+                store.load_intake(),
+                st,
+                root,
+                repo_cfg=load_repo_config(repo, user_config_path=cfg),
+            )
             self.assertIn(out["progress"]["tables"], msg)
             legacy = RunStore(Path(tmp) / "old")
             legacy.run_dir.mkdir()
@@ -1754,9 +1955,9 @@ child.wait()
             self.assertEqual(rc, 0, old)
             self.assertEqual(old["progress"]["limits_source"], "defaults")
 
-    def test_status_run_reports_review_budget_breakdown_custom_config_and_legacy_compat(self) -> None:
-        from factory.models import PendingConflictReviewCompensation
-
+    def test_status_run_reports_review_budget_breakdown_custom_config_and_legacy_compat(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="sf-cli-status-rb-") as tmp:
             tmp_path = Path(tmp)
             repo_dir = _init_git_repo(tmp_path / "rb-repo")
@@ -1771,7 +1972,6 @@ child.wait()
                         "defaults": {
                             "budgets": {
                                 "max_review_rounds": 4,
-                                "max_conflict_review_compensations": 2,
                             }
                         },
                         "repos": {
@@ -1803,12 +2003,6 @@ child.wait()
             st.pr_number = 42
             st.budgets.review_rounds = 2
             st.extra_budgets.review_rounds = 1
-            st.conflict_review_compensations = 2
-            st.pending_conflict_review_compensation = PendingConflictReviewCompensation(
-                pr_number=42,
-                invalidated_head_sha="sha-old-42",
-                source="merging_pr_conflict",
-            )
             store.save_state(st)
 
             # 1. Custom config breakdown + existing keys preserved + compact stdout <= 30 lines
@@ -1818,7 +2012,18 @@ child.wait()
             self.assertEqual(rc_st, 0, st_run)
             self.assertLessEqual(len(raw_st.splitlines()), 30)
             self.assertEqual(st_run["budgets"]["review_rounds"], 2)
-            for key in ("ok", "run_id", "repo", "state", "pr_url", "head_sha", "budgets", "escalation", "active_agent", "updated_at"):
+            for key in (
+                "ok",
+                "run_id",
+                "repo",
+                "state",
+                "pr_url",
+                "head_sha",
+                "budgets",
+                "escalation",
+                "active_agent",
+                "updated_at",
+            ):
                 self.assertIn(key, st_run)
             self.assertEqual(
                 st_run["review_budget"],
@@ -1826,34 +2031,33 @@ child.wait()
                     "base_limit": 4,
                     "used": 2,
                     "manual_extra": 1,
-                    "conflict_compensated": 2,
-                    "compensation_cap": 2,
-                    "effective_limit": 7,
-                    "remaining": 5,
-                    "pending_compensation": {
-                        "pr_number": 42,
-                        "invalidated_head_sha": "sha-old-42",
-                        "source": "merging_pr_conflict",
-                    },
+                    "effective_limit": 5,
+                    "remaining": 3,
                 },
             )
 
-            # 2. Legacy state.json missing the 3 new fields (with past MERGE_CONFLICT in history)
+            # 2. Legacy state.json containing removed conflict compensation fields loads cleanly
             legacy_run_dir = repo_dir / ".factory" / "runs" / "legacy-run-01"
             legacy_run_dir.mkdir(parents=True, exist_ok=True)
             raw_legacy = st.to_dict()
             raw_legacy["run_id"] = "legacy-run-01"
             raw_legacy["budgets"]["review_rounds"] = 1
             raw_legacy["extra_budgets"]["review_rounds"] = 0
+            raw_legacy["conflict_review_compensations"] = 2
+            raw_legacy["pending_conflict_review_compensation"] = {
+                "pr_number": 42,
+                "invalidated_head_sha": "sha-old-42",
+                "source": "merging_pr_conflict",
+            }
+            raw_legacy["compensated_review_keys"] = ["pr:42:head:sha-old-42"]
             raw_legacy["history"] = [
-                {"from": "MERGING", "to": "ESCALATED", "event": "escalated", "code": "MERGE_CONFLICT"}
+                {
+                    "from": "MERGING",
+                    "to": "ESCALATED",
+                    "event": "escalated",
+                    "code": "MERGE_CONFLICT",
+                }
             ]
-            for new_key in (
-                "conflict_review_compensations",
-                "pending_conflict_review_compensation",
-                "compensated_review_keys",
-            ):
-                raw_legacy.pop(new_key, None)
             (legacy_run_dir / "state.json").write_text(
                 json.dumps(raw_legacy, indent=2), encoding="utf-8"
             )
@@ -1861,20 +2065,26 @@ child.wait()
                 ["status", "--run", str(legacy_run_dir), "--config", str(custom_cfg)]
             )
             self.assertEqual(rc_leg, 0, leg_out)
-            rb_leg = leg_out["review_budget"]
-            self.assertEqual(rb_leg["conflict_compensated"], 0)
-            self.assertIsNone(rb_leg["pending_compensation"])
-            self.assertEqual(rb_leg["effective_limit"], rb_leg["base_limit"])
-            self.assertEqual(rb_leg["base_limit"], 4)
+            self.assertEqual(
+                leg_out["review_budget"],
+                {
+                    "base_limit": 4,
+                    "used": 1,
+                    "manual_extra": 0,
+                    "effective_limit": 4,
+                    "remaining": 3,
+                },
+            )
 
-            # 3. Invalid config (max_conflict_review_compensations = -1) -> non-zero exit & CONFIGERROR
-            bad_cfg = tmp_path / "repos-bad.json"
-            bad_cfg.write_text(
+            # 3. Legacy config with max_conflict_review_compensations (even invalid value) is ignored smoothly
+            legacy_cfg = tmp_path / "repos-legacy.json"
+            legacy_cfg.write_text(
                 json.dumps(
                     {
                         "version": 1,
                         "defaults": {
                             "budgets": {
+                                "max_review_rounds": 4,
                                 "max_conflict_review_compensations": -1,
                             }
                         },
@@ -1885,12 +2095,11 @@ child.wait()
                 ),
                 encoding="utf-8",
             )
-            rc_bad, bad_out, _ = _invoke_cli(
-                ["status", "--run", str(run_dir), "--config", str(bad_cfg)]
+            rc_legacy_cfg, legacy_cfg_out, _ = _invoke_cli(
+                ["status", "--run", str(run_dir), "--config", str(legacy_cfg)]
             )
-            self.assertNotEqual(rc_bad, 0)
-            self.assertFalse(bad_out["ok"])
-            self.assertEqual(bad_out["error_code"], "CONFIGERROR")
+            self.assertEqual(rc_legacy_cfg, 0, legacy_cfg_out)
+            self.assertEqual(legacy_cfg_out["review_budget"]["effective_limit"], 5)
 
 
 if __name__ == "__main__":

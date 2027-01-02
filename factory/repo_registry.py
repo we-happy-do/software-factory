@@ -39,7 +39,9 @@ _WILDCARD_CHARS = frozenset({"*", "?", "["})
 
 def _is_safe_env_template_basename(basename: str) -> bool:
     lower = basename.lower()
-    if lower.startswith(".env.") and any(lower.endswith(sfx) for sfx in _SAFE_ENV_TEMPLATE_SUFFIXES):
+    if lower.startswith(".env.") and any(
+        lower.endswith(sfx) for sfx in _SAFE_ENV_TEMPLATE_SUFFIXES
+    ):
         return True
     return any(lower.endswith(f".env{sfx}") for sfx in _SAFE_ENV_TEMPLATE_SUFFIXES)
 
@@ -58,7 +60,9 @@ def _matches_forbidden_glob(norm_path: str, parts: list[str], pattern: str) -> b
         return True
     if pat.startswith("**/"):
         sub = pat[3:]
-        if fnmatch.fnmatchcase(norm_path, sub) or fnmatch.fnmatchcase(norm_path.lower(), sub.lower()):
+        if fnmatch.fnmatchcase(norm_path, sub) or fnmatch.fnmatchcase(
+            norm_path.lower(), sub.lower()
+        ):
             return True
         if fnmatch.fnmatchcase(basename, sub) or fnmatch.fnmatchcase(basename.lower(), sub.lower()):
             return True
@@ -250,7 +254,8 @@ def _resolve_repo_entry(
 def list_registered_repo_names(
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
-    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
+    *,
+    reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> list[str]:
     """Return only names available for lookup in the active registry."""
     return sorted(_load_merged_layers(user_config_path, example_config_path, reader=reader)[1])
@@ -259,9 +264,14 @@ def list_registered_repo_names(
 def _load_merged_layers(
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
-    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
+    *,
+    reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    example_path = Path(example_config_path) if example_config_path is not None else DEFAULT_EXAMPLE_CONFIG_PATH
+    example_path = (
+        Path(example_config_path)
+        if example_config_path is not None
+        else DEFAULT_EXAMPLE_CONFIG_PATH
+    )
     user_path = Path(user_config_path) if user_config_path is not None else DEFAULT_USER_CONFIG_PATH
 
     example_raw = reader(example_path, required=True)
@@ -273,9 +283,7 @@ def _load_merged_layers(
     if merged_defaults.get("paseo_notify_events") == list(DEFAULT_PASEO_NOTIFY_EVENTS):
         del merged_defaults["paseo_notify_events"]
     if user_raw.get("defaults"):
-        merged_defaults = _deep_merge(
-            merged_defaults, _normalize_repo_layer(user_raw["defaults"])
-        )
+        merged_defaults = _deep_merge(merged_defaults, _normalize_repo_layer(user_raw["defaults"]))
 
     active = user_raw if user_raw or user_path.is_file() else example_raw
     registered = active.get("repos") or {}
@@ -301,11 +309,14 @@ def _build_repo_config(
     repo_root: Path | None,
     merged_defaults: dict[str, Any],
     defaults_queue: QueueConfig,
-    *, reader: Callable[..., dict[str, Any]] = _read_json_config,
+    *,
+    reader: Callable[..., dict[str, Any]] = _read_json_config,
 ) -> RepoConfig:
     merged = _deep_merge(merged_defaults, repo_entry)
 
-    if repo_root and (repo_override_raw := reader(repo_root / ".factory" / "repo.json", required=False)):
+    if repo_root and (
+        repo_override_raw := reader(repo_root / ".factory" / "repo.json", required=False)
+    ):
         merged = _deep_merge(merged, _normalize_repo_layer(repo_override_raw))
     merged["name"] = str(merged.get("name") or repo_name)
     merged["root"] = str(Path(str(merged.get("root") or repo_root or ".")).expanduser().resolve())
@@ -317,7 +328,6 @@ def _build_repo_config(
     try:
         cfg = RepoConfig.from_dict(merged)
         cfg.runner.validate()
-        cfg.budgets.validate()
         if cfg.ui_evidence is not None:
             cfg.ui_evidence.validate()
     except (ValueError, TypeError, KeyError) as exc:
@@ -330,7 +340,9 @@ def _build_repo_config(
         raise ConfigError(f"Unsupported merge_method {cfg.merge_method!r} for {cfg.name!r}")
     for ev in cfg.paseo_notify_events:
         if ev not in VALID_PASEO_NOTIFY_EVENTS:
-            raise ConfigError(f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}")
+            raise ConfigError(
+                f"Unsupported notifications.paseo_events value {ev!r} for {cfg.name!r}"
+            )
     if not isinstance(cfg.sync_caller_title, bool):
         raise ConfigError(
             f"Invalid notifications.sync_caller_title for {cfg.name!r}: "
@@ -370,7 +382,9 @@ def load_repo_config(
     repo_name_or_root: str | Path,
     user_config_path: Path | None = None,
     example_config_path: Path | None = None,
-    *, reader: Callable[..., dict[str, Any]] = _read_json_config, require_commands: bool = False,
+    *,
+    reader: Callable[..., dict[str, Any]] = _read_json_config,
+    require_commands: bool = False,
 ) -> RepoConfig:
     """Load and validate a RepoConfig via 3-layer deep merge.
 
@@ -381,11 +395,19 @@ def load_repo_config(
     """
     merged_defaults, merged_repos = _load_merged_layers(
         user_config_path=user_config_path,
-        example_config_path=example_config_path, reader=reader,
+        example_config_path=example_config_path,
+        reader=reader,
     )
     defaults_queue = _parse_defaults_queue(merged_defaults)
     repo_name, repo_entry, repo_root = _resolve_repo_entry(repo_name_or_root, merged_repos)
-    cfg = _build_repo_config(repo_name, repo_entry or {"root": str(repo_root)}, repo_root, merged_defaults, defaults_queue, reader=reader)
+    cfg = _build_repo_config(
+        repo_name,
+        repo_entry or {"root": str(repo_root)},
+        repo_root,
+        merged_defaults,
+        defaults_queue,
+        reader=reader,
+    )
     if repo_entry is None and not cfg.commands.get("verify"):
         if check := cfg.commands.get("check"):
             cfg.commands["verify"] = check.copy()

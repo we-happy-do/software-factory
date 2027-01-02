@@ -22,7 +22,6 @@ from factory.models import (
     IntakeOverrides,
     IntakeSource,
     IntakeSpec,
-    PendingConflictReviewCompensation,
     PRSnapshot,
     QueueConfig,
     RepoConfig,
@@ -123,7 +122,10 @@ class _DummySCM:
     ) -> tuple[str, list[UploadedAsset]]:
         return (
             gist_id or "gist-123",
-            [UploadedAsset(filename=p.name, raw_url=f"https://gist.example/{p.name}") for p in png_paths],
+            [
+                UploadedAsset(filename=p.name, raw_url=f"https://gist.example/{p.name}")
+                for p in png_paths
+            ],
         )
 
     def merge_pr(
@@ -237,8 +239,15 @@ class TestModelsAndProtocols(unittest.TestCase):
         from factory.models import PaseoWorkspace, PendingDispatch
 
         state.paseo_workspace = PaseoWorkspace(
-            "r", "key", "/main", "/wt", "🏭 Test", project_id="P", workspace_id="W",
-            receipt_id="W", agent_ids=["A"],
+            "r",
+            "key",
+            "/main",
+            "/wt",
+            "🏭 Test",
+            project_id="P",
+            workspace_id="W",
+            receipt_id="W",
+            agent_ids=["A"],
         )
         state.pending_dispatch = PendingDispatch(
             "token", State.VERIFYING, VerifySubstep.CAPTURE_AND_CHECK_UI, 2, "codex", "/result"
@@ -409,7 +418,9 @@ class TestModelsAndProtocols(unittest.TestCase):
         self.assertEqual(restored.state, State.QUEUED)
         self.assertEqual(restored.depends_on, ["20261229-005000-parent"])
         self.assertEqual(restored.queued_at, "2026-12-29T01:05:00+08:00")
-        self.assertEqual(restored.queue_block_reason, "dependency 20261229-005000-parent not merged")
+        self.assertEqual(
+            restored.queue_block_reason, "dependency 20261229-005000-parent not merged"
+        )
         self.assertIs(restored.resume_target_state, State.REVIEWING)
 
         # Backward compatibility: older state.json omitting queue fields
@@ -482,7 +493,9 @@ class TestModelsAndProtocols(unittest.TestCase):
             running_count=1,
             queued_count=2,
             blocked_count=1,
-            running=[{"run_id": "r-active", "repo": "web-app-b", "state": "IMPLEMENTING", "weight": 1}],
+            running=[
+                {"run_id": "r-active", "repo": "web-app-b", "state": "IMPLEMENTING", "weight": 1}
+            ],
             queued=[item, eligible_item],
             paused_or_failed_blockers=[paused_blocker],
         )
@@ -581,7 +594,9 @@ class TestModelsAndProtocols(unittest.TestCase):
                 merge_state_status="BEHIND",
             ),
             CIStatus(head_sha="abc123", state="FAILURE", failed_checks=[{"name": "ci"}]),
-            UploadedAsset(filename="home.png", raw_url="https://gist.githubusercontent.com/x/home.png"),
+            UploadedAsset(
+                filename="home.png", raw_url="https://gist.githubusercontent.com/x/home.png"
+            ),
             AgentLaunchSpec(
                 cwd="/tmp/wt",
                 prompt="hello",
@@ -786,7 +801,9 @@ class TestModelsAndProtocols(unittest.TestCase):
     def test_paseo_notify_models_and_legacy_state_compat(self) -> None:
         self.assertEqual(
             VALID_PASEO_NOTIFY_EVENTS,
-            frozenset({"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED", "HEARTBEAT", "PROGRESS"}),
+            frozenset(
+                {"WAITING_HUMAN", "ESCALATED", "MERGED", "PR_OPENED", "HEARTBEAT", "PROGRESS"}
+            ),
         )
         cfg = RepoConfig(name="demo", root="/tmp/demo")
         self.assertEqual(
@@ -943,40 +960,47 @@ class TestModelsAndProtocols(unittest.TestCase):
             status,
         )
 
-    def test_budgets_config_conflict_compensation_validation(self) -> None:
-        self.assertEqual(BudgetsConfig().max_conflict_review_compensations, 3)
-        self.assertEqual(BudgetsConfig.from_dict({}).max_conflict_review_compensations, 3)
-        self.assertEqual(
-            BudgetsConfig.from_dict({"max_conflict_review_compensations": 0}).max_conflict_review_compensations,
-            0,
-        )
-        for bad in (-1, -5, True, False, "3", 1.5, None):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                BudgetsConfig.from_dict({"max_conflict_review_compensations": bad})
+    def test_budgets_config_ignores_legacy_conflict_compensation_field(self) -> None:
+        self.assertFalse(hasattr(BudgetsConfig(), "max_conflict_review_compensations"))
+        for legacy_val in (3, 0, -1, True, "3", None):
+            with self.subTest(legacy_val=legacy_val):
+                cfg = BudgetsConfig.from_dict(
+                    {"max_review_rounds": 4, "max_conflict_review_compensations": legacy_val}
+                )
+                self.assertEqual(cfg.max_review_rounds, 4)
+                self.assertNotIn("max_conflict_review_compensations", cfg.to_dict())
 
-    def test_run_state_legacy_deserialization_defaults_compensation_fields(self) -> None:
+    def test_run_state_ignores_legacy_conflict_compensation_fields(self) -> None:
         legacy = {
             "run_id": "run-legacy",
             "repo_name": "software-factory",
             "state": "ESCALATED",
+            "conflict_review_compensations": 2,
+            "pending_conflict_review_compensation": {
+                "pr_number": 12,
+                "invalidated_head_sha": "sha-old",
+                "source": "merging_pr_conflict",
+            },
+            "compensated_review_keys": ["pr:12:head:sha-a", "pr:12:head:sha-b"],
             "history": [
-                {"from": "MERGING", "to": "ESCALATED", "event": "escalate", "code": "MERGE_CONFLICT"}
+                {
+                    "from": "MERGING",
+                    "to": "ESCALATED",
+                    "event": "escalate",
+                    "code": "MERGE_CONFLICT",
+                }
             ],
         }
         loaded = RunState.from_dict(legacy)
-        self.assertEqual(loaded.conflict_review_compensations, 0)
-        self.assertIsNone(loaded.pending_conflict_review_compensation)
-        self.assertEqual(loaded.compensated_review_keys, [])
-
-        loaded.conflict_review_compensations = 2
-        loaded.pending_conflict_review_compensation = PendingConflictReviewCompensation(
-            pr_number=12, invalidated_head_sha="sha-old", source="merging_pr_conflict"
-        )
-        loaded.compensated_review_keys = ["pr:12:head:sha-a", "pr:12:head:sha-b"]
-        rt = RunState.from_dict(loaded.to_dict())
-        self.assertEqual(rt.conflict_review_compensations, 2)
-        self.assertEqual(rt.pending_conflict_review_compensation, loaded.pending_conflict_review_compensation)
-        self.assertEqual(rt.compensated_review_keys, ["pr:12:head:sha-a", "pr:12:head:sha-b"])
+        self.assertEqual(loaded.run_id, "run-legacy")
+        self.assertEqual(loaded.state, State.ESCALATED)
+        for removed in (
+            "conflict_review_compensations",
+            "pending_conflict_review_compensation",
+            "compensated_review_keys",
+        ):
+            self.assertFalse(hasattr(loaded, removed))
+            self.assertNotIn(removed, loaded.to_dict())
 
 
 if __name__ == "__main__":
