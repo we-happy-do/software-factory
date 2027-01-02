@@ -69,12 +69,18 @@ class RunnerConfig(SerializableModel):
             _require_non_empty_str(role_name, "RunnerConfig.models key")
             if role_name not in _VALID_MODEL_ROLES:
                 allowed = ", ".join(RUNNER_MODEL_ROLES)
-                raise ValueError(f"RunnerConfig.models[{role_name!r}] is not a supported role (expected one of: {allowed})")
+                raise ValueError(
+                    f"RunnerConfig.models[{role_name!r}] is not a supported role (expected one of: {allowed})"
+                )
             if not isinstance(role_cfg, dict):
-                raise ValueError(f"RunnerConfig.models[{role_name!r}] must be a mapping, got {type(role_cfg).__name__}")
+                raise ValueError(
+                    f"RunnerConfig.models[{role_name!r}] must be a mapping, got {type(role_cfg).__name__}"
+                )
             for key, value in role_cfg.items():
                 if key not in _MODEL_ROLE_FIELDS:
-                    raise ValueError(f"RunnerConfig.models[{role_name!r}] contains unsupported key {key!r}")
+                    raise ValueError(
+                        f"RunnerConfig.models[{role_name!r}] contains unsupported key {key!r}"
+                    )
                 if value is not None:
                     _require_non_empty_str(value, f"RunnerConfig.models[{role_name!r}].{key}")
         if not isinstance(self.stage_overrides, dict):
@@ -82,14 +88,23 @@ class RunnerConfig(SerializableModel):
         for stage_name, override in self.stage_overrides.items():
             _require_non_empty_str(stage_name, "RunnerConfig.stage_overrides key")
             if not isinstance(override, dict):
-                raise ValueError(f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}")
+                raise ValueError(
+                    f"RunnerConfig.stage_overrides[{stage_name!r}] must be a mapping, got {type(override).__name__}"
+                )
             for key in ("provider", "model", "thinking"):
                 if key in override and override[key] is not None:
-                    _require_non_empty_str(override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}")
+                    _require_non_empty_str(
+                        override[key], f"RunnerConfig.stage_overrides[{stage_name!r}].{key}"
+                    )
             if "mode" in override and override["mode"] is not None:
-                _require_mode_id(override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode")
+                _require_mode_id(
+                    override["mode"], f"RunnerConfig.stage_overrides[{stage_name!r}].mode"
+                )
             if "timeout_sec" in override and override["timeout_sec"] is not None:
-                _require_positive_int(override["timeout_sec"], f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec")
+                _require_positive_int(
+                    override["timeout_sec"],
+                    f"RunnerConfig.stage_overrides[{stage_name!r}].timeout_sec",
+                )
 
     def resolve_stage(
         self,
@@ -103,9 +118,15 @@ class RunnerConfig(SerializableModel):
         role_name = STAGE_MODEL_ROLES.get(stage_key)
         role_raw = self.models.get(role_name) if role_name else None
         role = role_raw if isinstance(role_raw, dict) else {}
-        run_provider = provider_override.strip() if isinstance(provider_override, str) and provider_override.strip() else None
+        run_provider = (
+            provider_override.strip()
+            if isinstance(provider_override, str) and provider_override.strip()
+            else None
+        )
 
-        provider = str(run_provider or ov.get("provider") or role.get("provider") or self.default_provider)
+        provider = str(
+            run_provider or ov.get("provider") or role.get("provider") or self.default_provider
+        )
         model = ov.get("model") or role.get("model") or self.default_model
         thinking = ov.get("thinking") or role.get("thinking") or self.default_thinking
         mode = ov.get("mode") or self.provider_modes.get(provider)
@@ -138,3 +159,95 @@ class RunnerConfig(SerializableModel):
         cfg = super().from_dict(data)
         cfg.validate()
         return cfg
+
+
+@dataclass
+class StageResult(SerializableModel):
+    status: str
+    summary: str = ""
+    commit_message: str | None = None
+    modified_working_tree: bool = False
+    csr_run_dir: str | None = None
+    final_json_path: str | None = None
+    publish_json_path: str | None = None
+    triage_report_path: str | None = None
+    csr_post_push_resolve: dict[str, Any] | None = None
+    artifacts: list[str] = field(default_factory=list)
+    defects: list[str] = field(default_factory=list)
+    needs_human_reason: str | None = None
+    ui_scope: dict[str, Any] | None = None
+
+
+@dataclass
+class CSRReviewOutcome(SerializableModel):
+    head_sha: str
+    merge_allowed: bool
+    score: int | None = None
+    open_blocking_fps: list[str] = field(default_factory=list)
+    open_blocking_details: list[dict[str, Any]] = field(default_factory=list)
+    blocking_count: int = 0
+    csr_run_dir: str = ""
+    final_json_path: str = ""
+    publish_json_path: str | None = None
+    summary: str = ""
+
+
+@dataclass
+class CSRResolveOutcome(SerializableModel):
+    status: str
+    modified_working_tree: bool = False
+    triage_report_path: str | None = None
+    csr_post_push_resolve: dict[str, Any] | None = None
+    summary: str = ""
+
+
+@dataclass
+class PRSnapshot(SerializableModel):
+    number: int
+    url: str
+    state: str
+    head_sha: str
+    head_branch: str = ""
+    base_branch: str = "main"
+    is_draft: bool = False
+    mergeable: str = "UNKNOWN"
+    merge_state_status: str = "UNKNOWN"
+    title: str = ""
+    body: str = ""
+
+
+@dataclass
+class CIStatus(SerializableModel):
+    head_sha: str
+    state: str
+    total_checks: int = 0
+    passed_checks: int = 0
+    failed_checks: list[dict[str, Any]] = field(default_factory=list)
+    pending_checks: list[str] = field(default_factory=list)
+    summary: str = ""
+    observed_head_sha: str | None = None
+    observed_at: str | None = None
+
+
+@dataclass
+class AgentLaunchSpec(SerializableModel):
+    cwd: str
+    prompt: str
+    title: str
+    provider: str
+    model: str | None = None
+    thinking: str | None = None
+    mode: str | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    timeout_sec: int = 1800
+    origin_agent_id: str | None = None
+    workspace_id: str | None = None
+
+
+@dataclass
+class AgentStatus(SerializableModel):
+    agent_id: str
+    status: str
+    exit_code: int | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+    observed_at: str | None = None

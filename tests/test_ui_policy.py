@@ -20,8 +20,13 @@ class TestUIPolicy(unittest.TestCase):
     def setUp(self):
         self.cfg = RepoConfig("demo", ".")
         self.intake = IntakeSpec(
-            "run", "2026-12-29", IntakeSource(), TargetRepoRef("demo", "."),
-            "title", "summary", DesignRef("design.md"),
+            "run",
+            "2026-12-29",
+            IntakeSource(),
+            TargetRepoRef("demo", "."),
+            "title",
+            "summary",
+            DesignRef("design.md"),
         )
 
     def test_explicit_and_no_rules_skip_git_even_without_command(self):
@@ -30,12 +35,17 @@ class TestUIPolicy(unittest.TestCase):
                 self.cfg.ui_evidence = ui
                 for explicit in (True, False):
                     self.intake.ui_touched = explicit
-                    self.assertEqual(policy.ui_required(Path(tmp), "main", self.intake, self.cfg), explicit)
+                    self.assertEqual(
+                        policy.ui_required(Path(tmp), "main", self.intake, self.cfg), explicit
+                    )
 
     def test_git_trigger_includes_deletions_and_both_rename_paths(self):
         for action, glob, expected in (
-            ("add", "ui/**", True), ("delete", "README.*", True),
-            ("move", "README.*", True), ("move", "ui/**", True), ("move", "lib/**", False),
+            ("add", "ui/**", True),
+            ("delete", "README.*", True),
+            ("move", "README.*", True),
+            ("move", "ui/**", True),
+            ("move", "lib/**", False),
         ):
             with self.subTest(action=action, glob=glob), tempfile.TemporaryDirectory() as tmp:
                 _, wt = _init_repo_with_origin(Path(tmp))
@@ -49,17 +59,15 @@ class TestUIPolicy(unittest.TestCase):
                 self.cfg.ui_evidence = UIEvidenceConfig(path_globs=[glob])
                 self.assertEqual(policy.ui_required(wt, "main", self.intake, self.cfg), expected)
 
-    def test_lightweight_capability_only_checks_embed_upload_strategy(self):
-        # Neither protocol_version nor commands.ui_evidence is required anymore (Agent can capture on demand).
+    def test_lightweight_capability_only_checks_embed_in_pr_body(self):
+        # Neither protocol_version nor upload_strategy is required anymore (uses gh --attach).
         for ui in (None, UIEvidenceConfig(), UIEvidenceConfig(protocol_version=2)):
             self.cfg.ui_evidence = ui
             self.assertIsNone(policy.ui_capability_error(self.cfg))
             self.assertFalse(policy.ui_publishable(self.cfg))
 
-        ui = self.cfg.ui_evidence = UIEvidenceConfig(embed_in_pr_body=True, upload_strategy="unknown")
-        self.assertIsNotNone(policy.ui_capability_error(self.cfg))
-        self.assertFalse(policy.ui_publishable(self.cfg))
-
-        ui.upload_strategy = "gist_git"
+        self.cfg.ui_evidence = UIEvidenceConfig.from_dict(
+            {"embed_in_pr_body": True, "upload_strategy": "gist_git"}
+        )
         self.assertIsNone(policy.ui_capability_error(self.cfg))
         self.assertTrue(policy.ui_publishable(self.cfg))

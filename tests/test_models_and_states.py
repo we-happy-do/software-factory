@@ -30,7 +30,6 @@ from factory.models import (
     StageResult,
     TargetRepoRef,
     UIEvidenceConfig,
-    UploadedAsset,
 )
 from factory.queue_models import (
     DependencyBlocker,
@@ -91,7 +90,12 @@ class _DummySCM:
         head_branch: str,
         title: str,
         body: str,
+        *,
+        expected_pr: PRSnapshot | None = None,
+        create_only: bool = False,
+        attachments: tuple[Path, ...] = (),
     ) -> PRSnapshot:
+        del expected_pr, create_only, attachments
         return PRSnapshot(
             number=1,
             url="https://github.com/example/repo/pull/1",
@@ -113,20 +117,6 @@ class _DummySCM:
 
     def get_ci_status(self, repo_root: Path, pr_number: int, head_sha: str) -> CIStatus:
         return CIStatus(head_sha=head_sha, state="SUCCESS", total_checks=1, passed_checks=1)
-
-    def upload_evidence(
-        self,
-        png_paths: list[Path],
-        gist_id: str | None = None,
-        description: str = "",
-    ) -> tuple[str, list[UploadedAsset]]:
-        return (
-            gist_id or "gist-123",
-            [
-                UploadedAsset(filename=p.name, raw_url=f"https://gist.example/{p.name}")
-                for p in png_paths
-            ],
-        )
 
     def merge_pr(
         self,
@@ -359,7 +349,6 @@ class TestModelsAndProtocols(unittest.TestCase):
             last_verified_head_sha="deadbeef01",
             last_verified_tree_sha="cafebabe01",
             last_stage_tree_fp="treefp01",
-            ui_evidence_gist_id="gist987654",
             last_review_head_sha="deadbeef01",
             last_review_blocking_fps=["fp:p0:a", "fp:p1:b"],
             last_review_merge_allowed=False,
@@ -594,9 +583,6 @@ class TestModelsAndProtocols(unittest.TestCase):
                 merge_state_status="BEHIND",
             ),
             CIStatus(head_sha="abc123", state="FAILURE", failed_checks=[{"name": "ci"}]),
-            UploadedAsset(
-                filename="home.png", raw_url="https://gist.githubusercontent.com/x/home.png"
-            ),
             AgentLaunchSpec(
                 cwd="/tmp/wt",
                 prompt="hello",
@@ -632,6 +618,35 @@ class TestModelsAndProtocols(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             RunState.from_dict({"run_id": "r1", "repo_name": "tb", "state": "NOT_A_STATE"})
+
+    def test_design_ref_diagram_paths_and_legacy_compat(self) -> None:
+        # New field round-trips cleanly
+        ref = DesignRef(
+            spec_path="design.md", frozen=True, diagram_paths=["design-diagrams/01-board.png"]
+        )
+        restored = DesignRef.from_dict(json.loads(json.dumps(ref.to_dict())))
+        self.assertEqual(restored.diagram_paths, ["design-diagrams/01-board.png"])
+
+        # Legacy intake without diagram_paths defaults to empty list
+        legacy = DesignRef.from_dict({"spec_path": "design.md", "frozen": False})
+        self.assertEqual(legacy.diagram_paths, [])
+
+    def test_ui_evidence_and_run_state_ignore_legacy_gist_fields(self) -> None:
+        ui = UIEvidenceConfig.from_dict(
+            {"path_globs": ["src/**"], "embed_in_pr_body": True, "upload_strategy": "gist_git"}
+        )
+        self.assertTrue(ui.embed_in_pr_body)
+        self.assertNotIn("upload_strategy", ui.to_dict())
+
+        st = RunState.from_dict(
+            {
+                "run_id": "r-legacy",
+                "repo_name": "demo",
+                "state": "REVIEWING",
+                "ui_evidence_gist_id": "gist987654",
+            }
+        )
+        self.assertNotIn("ui_evidence_gist_id", st.to_dict())
 
         with self.assertRaises(ValueError):
             RunState.from_dict({"run_id": "r1", "repo_name": "tb", "schema_version": True})

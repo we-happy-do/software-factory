@@ -68,6 +68,7 @@ software-factory init \
 
 3. **按需可选参数（勿盲目启用）**：
    - `--after <run_id_or_dir>`（可重复）：**仅当下游确实依赖上游的具体产物、代码变更或接口契约时使用**，且须在 `design.md` 或投递说明中写明依赖项；严禁因同批次、同仓库或人工错峰串联。仅上游进入 `MERGED` 后自动解锁。
+   - `--design-diagram <path/to/board.png>`（可重复，支持 `init` 与 `freeze`）：将设计阶段生成的白板 PNG 一并校验并落盘至 `<run_dir>/design-diagrams/`；后台开 PR 时无论公开仓还是私有仓，均自动通过 `gh --attach` 原生附件附进 PR 正文（附件可见性随仓库权限：私有仓仅仓内成员可读，公开仓 PR 正文公开可读，勿在公开仓附内部敏感资料；`freeze` 显式传入会替换此前登记列表，未传则沿用 `init` 列表）。
    - `--ui-touched`（触发视觉取证与巡检）、`--use-existing-worktree`（复用外部干净特性分支 worktree，合入/中止不删除）、`--intake`（导入 `IntakeSpec v1` JSON）、`--config`。
    - `--management-mode`（`conversation` / `project`）与 `--archive-agent-on-done` / `--no-archive-agent-on-done`：初始化时固定，仅用户要求时覆盖，后续恢复不改写。
    - `--notify-agent` / `--no-notify-agent`：仅覆写或禁用回调目标 `caller_agent_id`，绝不改变 `init` 捕获并锁定的不可变发起会话 `origin_agent_id`。
@@ -79,12 +80,13 @@ software-factory init \
 请求冻结前，**必须提醒用户并确认是否先运行 `factory-simplify`**。步骤一已取得明确答复时不重复询问，尚未确认时须按步骤一的纯文本选项格式补问并等待答复。用户选择需要时，先完成只读减法审查，再进入冻结确认；用户明确跳过时，直接进入冻结确认。
 
 1. 请求冻结时，用大白话讲清方案解决什么问题、影响哪些范围、改完有什么效果、不做什么、怎么验收。严禁在对话里堆砌变量名、函数名和内部实现细节，技术细节留在 `<run_dir>/design.md`。**必须等待用户明确批准**后才能冻结，未经批准严禁启动后台。已有明确批准且方案未变时，直接沿用该批准；方案变更后须重新获批。审查结论 LGTM 不代表用户批准。
-   - **冻结前必附图**。方案涉及流程、架构变化或前后对比时，必须按 [factory-whiteboard](../factory-whiteboard/SKILL.md) 绘制手绘白板图，在请求冻结前的汇报中内联展示高清 PNG。仅单点文案或参数微调可豁免。
-2. 获批后依次执行 `freeze` 与 `run --detach`：
+   - **冻结前必附图**。方案涉及流程、架构变化或前后对比时，必须按 [factory-whiteboard](../factory-whiteboard/SKILL.md) 绘制手绘白板图，在请求冻结前的汇报中内联展示高清 PNG，并在 `init` 或 `freeze` 时通过 `--design-diagram <png_path>`（可重复）一并交接给任务，确保后台开 PR 时通过 `gh --attach` 附进 PR 正文（附件可见性随仓库权限：私有仓受仓库权限保护，公开仓公开可读）。仅单点文案或参数微调可豁免。
+2. 获批后依次执行 `freeze` 与 `run --detach`（若已绘制白板图且 `init` 未传入，则在 `freeze` 时补充 `--design-diagram`）：
 
 ```bash
 software-factory freeze \
-  --run <run_dir> --design-file <run_dir>/design.md --frozen-by human
+  --run <run_dir> --design-file <run_dir>/design.md \
+  --design-diagram <path/to/board.png> --frozen-by human
 software-factory run \
   --run <run_dir> --detach
 ```

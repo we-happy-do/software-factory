@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -35,12 +35,10 @@ from factory.models import (
     RunState,
     TargetRepoRef,
     UIEvidenceConfig,
-    UploadedAsset,
 )
 from factory.reporting import render_delivery_report
 from factory.runner.base import RunnerError
 from factory.scm.base import SCMError
-from factory.scm.github import EvidenceUploadError
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.store import RunStore
 from tests import ui_fixtures
@@ -163,14 +161,13 @@ class StubSCM:
         self.ci_success_seen = False
         self.behind_wait_for_ci_success = False
         self.pr_status_hook: Callable[[PRSnapshot, int], PRSnapshot] | None = None
-        self.gist_uploads: list[tuple[str | None, list[str]]] = []
+        self.attachment_calls: list[list[Path]] = []
         self.ci_queue: list[Callable[[str], CIStatus]] = []
         self.behind_once_hook: Callable[[], None] | None = None
-        self.upload_error_once: Exception | None = None
+        self.attach_error_once: Exception | None = None
         self.merged_calls: list[tuple[int, str, bool]] = []
         self._next_pr = 100
-        self._gist_seq = 0
-        self._gist_commit_seq = 0
+        self._asset_seq = 0
 
     def _remote_branch_sha(self, branch: str) -> str:
         return _git(self.origin_bare, "rev-parse", f"refs/heads/{branch}")
@@ -192,6 +189,7 @@ class StubSCM:
         *,
         expected_pr: PRSnapshot | None = None,
         create_only: bool = False,
+        attachments: Sequence[Path] = (),
     ) -> PRSnapshot:
         del repo_root
         head_sha = self._remote_branch_sha(head_branch)
@@ -200,6 +198,18 @@ class StubSCM:
             raise SCMError("分支已出现新 PR，请重试", code="PR_UPDATE_FAILED")
         if expected_pr is not None and existing != expected_pr:
             raise SCMError("Original PR unavailable", code="PR_UPDATE_FAILED")
+        att_list = [Path(p).resolve() for p in attachments]
+        if att_list and self.attach_error_once is not None:
+            err = self.attach_error_once
+            self.attach_error_once = None
+            raise err
+        if att_list:
+            self.attachment_calls.append(att_list)
+        rendered_body = body
+        for p in att_list:
+            self._asset_seq += 1
+            url = f"https://github.com/user-attachments/assets/stub-{self._asset_seq:04d}-{p.name}"
+            rendered_body = rendered_body.replace(str(p), url)
         if existing is not None:
             self.pr_update_calls += 1
             updated = PRSnapshot(
@@ -213,7 +223,7 @@ class StubSCM:
                 mergeable="MERGEABLE",
                 merge_state_status="CLEAN",
                 title=title,
-                body=body,
+                body=rendered_body,
             )
             self.prs[existing.number] = updated
             return updated
@@ -232,7 +242,7 @@ class StubSCM:
             mergeable="MERGEABLE",
             merge_state_status="CLEAN",
             title=title,
-            body=body,
+            body=rendered_body,
         )
         self.prs[num] = pr
         return pr
@@ -296,34 +306,6 @@ class StubSCM:
         if ci.state.strip().upper() == "SUCCESS":
             self.ci_success_seen = True
         return ci
-
-    def upload_evidence(
-        self,
-        png_paths: list[Path],
-        gist_id: str | None = None,
-        description: str = "",
-    ) -> tuple[str, list[UploadedAsset]]:
-        del description
-        if self.upload_error_once is not None:
-            err = self.upload_error_once
-            self.upload_error_once = None
-            raise err
-        self.gist_uploads.append((gist_id, [p.name for p in png_paths]))
-        if not gist_id:
-            self._gist_seq += 1
-            gist_id = f"gist-{self._gist_seq:04d}"
-        self._gist_commit_seq += 1
-        sha = f"{self._gist_commit_seq:040x}"
-        assets = [
-            UploadedAsset(
-                filename=p.name,
-                raw_url=f"https://gist.githubusercontent.com/tester/{gist_id}/raw/{sha}/{p.name}",
-                commit_sha=sha,
-                gist_id=gist_id,
-            )
-            for p in png_paths
-        ]
-        return gist_id, assets
 
     def merge_pr(
         self,
@@ -452,7 +434,6 @@ def _make_repo_cfg(target_repo: Path, csr_home: Path, *, ui: bool = True) -> Rep
             protocol_version=1,
             path_globs=["src/ui/**"],
             embed_in_pr_body=True,
-            upload_strategy="gist_git",
         )
         if ui
         else None,
@@ -675,13 +656,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertGreaterEqual(len(sleeps), 1)
             self.assertIsNotNone(final_state.pr_number)
             pr = scm.prs[final_state.pr_number]
-            self.assertIn("<img ", pr.body)
-            self.assertIn(final_state.ui_evidence_gist_id, pr.body)
-            # Same Gist reused on REVERIFYING (PR_OPENING + resolve REVERIFYING + rebase REVERIFYING)
-            self.assertEqual(len(scm.gist_uploads), 3)
-            self.assertIsNone(scm.gist_uploads[0][0])
-            self.assertEqual(scm.gist_uploads[1][0], final_state.ui_evidence_gist_id)
-            self.assertEqual(scm.gist_uploads[2][0], final_state.ui_evidence_gist_id)
+            self.assertIn("https://github.com/user-attachments/assets/", pr.body)
+            self.assertIn("<!-- factory-ui:start -->", pr.body)
+            # Attached via gh --attach on PR_OPENING + resolve REVERIFYING + rebase REVERIFYING
+            self.assertEqual(len(scm.attachment_calls), 3)
             # Append-only commits relative to main (implement + resolve; rebase reverify adds 0)
             self.assertEqual(push_force_flags, [False, False, True])
             self.assertEqual(len(scm.merged_calls), 1)
@@ -988,10 +966,8 @@ class TestFactoryEngineE2E(unittest.TestCase):
                 title="Old title",
                 body="Old body",
             )
-            # First upload fails AFTER creating gist_id -> must persist ui_evidence_gist_id before escalating
-            scm.upload_error_once = EvidenceUploadError(
-                "git push to gist failed", gist_id="persisted-gist-77"
-            )
+            # First PR update with --attach fails -> escalates cleanly without losing PR #77
+            scm.attach_error_once = SCMError("gh pr edit --attach failed", code="PR_UPDATE_FAILED")
 
             state.state = State.VERIFYING
             state.verify_substep = VerifySubstep.CAPTURE_AND_CHECK_UI
@@ -1021,12 +997,12 @@ class TestFactoryEngineE2E(unittest.TestCase):
             runner = StubRunner(handle_agent)
             engine = FactoryEngine(store, repo_cfg, runner, scm, sleep_fn=lambda _: None)
 
-            # First run fails on gist push, persisting gist_id
+            # First run fails on gh --attach update, escalating cleanly
             esc = engine.run_until_pause()
             self.assertEqual(esc.state, State.ESCALATED)
-            self.assertEqual(esc.ui_evidence_gist_id, "persisted-gist-77")
+            self.assertEqual(esc.escalation.code, "PR_UPDATE_FAILED")
 
-            # Resume re-enters PR_OPENING, reuses persisted gist_id AND existing PR #77
+            # Resume re-enters PR_OPENING and updates existing PR #77 with --attach
             resumed = apply_resume(esc, repo_cfg)
             store.save_state(resumed)
             final_state = engine.run_until_pause()
@@ -1035,10 +1011,10 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(final_state.pr_number, 77)
             self.assertEqual(scm.pr_create_calls, 0)
             self.assertEqual(scm.pr_update_calls, 1)
-            self.assertEqual(scm.gist_uploads[0][0], "persisted-gist-77")
-            self.assertIn("<img ", scm.prs[77].body)
+            self.assertIn("https://github.com/user-attachments/assets/", scm.prs[77].body)
             self.assertTrue(scm.prs[77].body.startswith("Old body"))
-            self.assertEqual(len(scm.gist_uploads[0][1]), 1)
+            self.assertEqual(len(scm.attachment_calls), 1)
+            self.assertEqual(len(scm.attachment_calls[0]), 1)
 
     def test_timeout_runner_error_and_abort_cleanup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-e2e-ctrl-") as td:
@@ -3966,6 +3942,191 @@ class TestFactoryEngineE2E(unittest.TestCase):
             out = engine_reuse._dispatch_stage_agent(intake, state, State.IMPLEMENTING, None, 1)
             self.assertIsInstance(out, tuple)
             self.assertEqual(runner_reuse.launches, [])
+
+    def test_e2e_design_diagrams_and_ui_coexist_and_reverify_preserves_design_section(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-dual-attach-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=True)
+            store, intake, _ = _seed_frozen_run(
+                target_repo, run_id="20270102-dual-attach", ui_touched=True
+            )
+            diag_dir = store.run_dir / "design-diagrams"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            diag_png = diag_dir / "01-arch.png"
+            diag_png.write_bytes(ui_fixtures.png(1))
+            intake.design.diagram_paths = ["design-diagrams/01-arch.png"]
+            store.save_intake(intake)
+
+            scm = StubSCM(origin_bare)
+            review_calls = 0
+            visual_calls = 0
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                nonlocal review_calls, visual_calls
+                del aid
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "implementing":
+                    (wt / "src" / "ui" / "panel.tsx").write_text(
+                        "export const p = 1;\n", encoding="utf-8"
+                    )
+                    return {
+                        "status": "completed",
+                        "modified_working_tree": True,
+                        "commit_message": "feat(ui): panel",
+                    }
+                if stage == "verifying_visual":
+                    visual_calls += 1
+                    return ui_fixtures.visual_result(
+                        spec.prompt, filename=f"shot-r{visual_calls}.png", pixel=visual_calls
+                    )
+                if stage == "reviewing":
+                    review_calls += 1
+                    head = current_head_sha(wt)
+                    csr_dir = res_p.parent / f"csr-r{review_calls}"
+                    if review_calls == 1:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=False, blocking_fps=["fp:p1:1"]
+                        )
+                    else:
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=head, merge_allowed=True
+                        )
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                    }
+                if stage == "resolving":
+                    (wt / "src" / "ui" / "panel.tsx").write_text(
+                        "export const p = 2;\n", encoding="utf-8"
+                    )
+                    return {"status": "resolved", "modified_working_tree": True}
+                raise AssertionError(f"Unexpected stage {stage}")
+
+            final_state = FactoryEngine(
+                store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None
+            ).run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED, final_state.escalation)
+            assert final_state.pr_number is not None
+            pr = scm.prs[final_state.pr_number]
+            # Both sections coexist in final PR body
+            self.assertIn("<!-- factory-design-diagrams:start -->", pr.body)
+            self.assertIn("01-arch.png", pr.body)
+            self.assertIn("<!-- factory-ui:start -->", pr.body)
+            # First attach (PR_OPENING): design diagram + UI screenshot (2 files)
+            # Second attach (REVERIFYING): ONLY new UI screenshot (1 file), design diagram not re-uploaded
+            self.assertEqual(len(scm.attachment_calls), 2)
+            self.assertEqual(
+                [p.name for p in scm.attachment_calls[0]], ["01-arch.png", "shot-r1.png"]
+            )
+            self.assertEqual([p.name for p in scm.attachment_calls[1]], ["shot-r2.png"])
+            self.assertIn("shot-r2.png", pr.body)
+            self.assertNotIn("shot-r1.png", pr.body)
+
+    def test_e2e_design_diagram_only_attach_failure_degrades_without_blocking_delivery(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-diag-degrade-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, _ = _seed_frozen_run(
+                target_repo, run_id="20270102-diag-degrade", ui_touched=False
+            )
+            diag_dir = store.run_dir / "design-diagrams"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            (diag_dir / "01-flow.png").write_bytes(ui_fixtures.png(1))
+            intake.design.diagram_paths = ["design-diagrams/01-flow.png"]
+            store.save_intake(intake)
+
+            scm = StubSCM(origin_bare)
+            scm.attach_error_once = SCMError("unknown flag: --attach", code="PR_CREATE_FAILED")
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                del aid
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "implementing":
+                    (wt / "src" / "logic.py").write_text("X = 1\n", encoding="utf-8")
+                    return {
+                        "status": "completed",
+                        "modified_working_tree": True,
+                        "commit_message": "feat(core): logic",
+                    }
+                if stage == "reviewing":
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(
+                        csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                    )
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                    }
+                raise AssertionError(f"Unexpected stage {stage}")
+
+            final_state = FactoryEngine(
+                store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None
+            ).run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED)
+            assert final_state.pr_number is not None
+            pr = scm.prs[final_state.pr_number]
+            self.assertNotIn("<!-- factory-design-diagrams:start -->", pr.body)
+            log_file = store.logs_dir / "pr-attachments.log"
+            self.assertTrue(log_file.is_file())
+            self.assertIn("unknown flag: --attach", log_file.read_text(encoding="utf-8"))
+
+    def test_e2e_non_ui_run_attaches_design_diagrams_by_default(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-e2e-diag-ok-") as td:
+            tmp = Path(td)
+            origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+            repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+            store, intake, _ = _seed_frozen_run(
+                target_repo, run_id="20270102-diag-ok", ui_touched=False
+            )
+            diag_dir = store.run_dir / "design-diagrams"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            (diag_dir / "01-flow.png").write_bytes(ui_fixtures.png(1))
+            intake.design.diagram_paths = ["design-diagrams/01-flow.png"]
+            store.save_intake(intake)
+
+            scm = StubSCM(origin_bare)
+
+            def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                del aid
+                wt = Path(spec.cwd)
+                stage = spec.labels["factory_stage"]
+                if stage == "implementing":
+                    (wt / "src" / "logic.py").write_text("X = 2\n", encoding="utf-8")
+                    return {
+                        "status": "completed",
+                        "modified_working_tree": True,
+                        "commit_message": "feat(core): flow",
+                    }
+                if stage == "reviewing":
+                    csr_dir = res_p.parent / "csr-r1"
+                    _, final_p = _write_csr_artifacts(
+                        csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                    )
+                    return {
+                        "status": "completed",
+                        "csr_run_dir": str(csr_dir),
+                        "final_json_path": str(final_p),
+                    }
+                raise AssertionError(f"Unexpected stage {stage}")
+
+            final_state = FactoryEngine(
+                store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None
+            ).run_until_pause()
+            self.assertEqual(final_state.state, State.MERGED, final_state.escalation)
+            assert final_state.pr_number is not None
+            pr = scm.prs[final_state.pr_number]
+            self.assertIn("<!-- factory-design-diagrams:start -->", pr.body)
+            self.assertIn("https://github.com/user-attachments/assets/", pr.body)
+            self.assertEqual(len(scm.attachment_calls), 1)
+            self.assertEqual([p.name for p in scm.attachment_calls[0]], ["01-flow.png"])
 
 
 if __name__ == "__main__":

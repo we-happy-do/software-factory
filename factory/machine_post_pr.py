@@ -27,7 +27,6 @@ def on_pr_opened(
     pr_number: int,
     pr_url: str,
     head_sha: str,
-    ui_evidence_gist_id: str | None = None,
 ) -> RunState:
     _require_state(state, State.PR_OPENING, "on_pr_opened")
     if pr_number <= 0 or not pr_url.strip() or not head_sha.strip():
@@ -35,8 +34,6 @@ def on_pr_opened(
     nxt = _transition(state, State.REVIEWING, "pr_opened", pr_number=pr_number)
     nxt.pr_number, nxt.pr_url, nxt.head_sha = pr_number, pr_url.strip(), head_sha.strip()
     nxt.pending_ui_pr_number = None
-    if ui_evidence_gist_id is not None:
-        nxt.ui_evidence_gist_id = ui_evidence_gist_id
     return nxt
 
 

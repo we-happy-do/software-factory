@@ -168,7 +168,6 @@ class RunState(SerializableModel):
     last_verified_head_sha: str | None = None
     last_verified_tree_sha: str | None = None
     last_stage_tree_fp: str | None = None
-    ui_evidence_gist_id: str | None = None
     ui_snapshot: dict[str, str] = field(default_factory=dict)
     last_review_head_sha: str | None = None
     last_review_blocking_fps: list[str] = field(default_factory=list)
@@ -342,14 +341,6 @@ class CIStatus(SerializableModel):
     summary: str = ""
     observed_head_sha: str | None = None
     observed_at: str | None = None
-
-
-@dataclass
-class UploadedAsset(SerializableModel):
-    filename: str
-    raw_url: str
-    commit_sha: str = ""
-    gist_id: str = ""
 
 
 @dataclass

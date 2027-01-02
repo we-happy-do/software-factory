@@ -9,7 +9,7 @@
 - **前台冻结**：与人类对齐需求并冻结 `design.md` 与 `intake.json`，一键脱手交给后台。
 - **后台顶层编排**：按 15 个活跃态（含 `QUEUED`）+ 4 个挂起/终态的确定性状态机运行，每个 LLM 阶段通过可插拔 `AgentRunner`（默认本机 `Paseo`）拉起全新顶层 Agent 会话，上下文物理清零且支持嵌套派发 Superpowers 与 `code-swarm-review`（CSR）子代理。
 - **跨仓 DAG 队列、同仓串行合入与零守护进程接力**：支持 `--after <run_id>` 声明前置依赖、全局并发权重配额（`max_concurrent_runs=6`）、同规范仓库双并发（`max_concurrent_runs_per_repo=2`）、并发组全程互斥（`concurrency_group`）、同仓 `MERGING` 严格单并发串行、前置 `MERGED` 后自动 `git pull --ff-only` 与退出自动接力拉起。
-- **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、UI 截图 `gist_git` 证据上传、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
+- **工程防线闭环**：内置工作区依赖引导、确定性追加提交（主干由 GitHub Squash + CI PR 标题校验兜底）、`verify-pass-tree` 印章、`gh --attach` 原生私密 PR 附图（设计白板图 + UI 验收截图）、CSR 两阶段收敛与 6 项 fail-closed 合入终检。
 
 核心包 `factory/` 采用 L0–L4 五层单向 DAG，详见 [AGENTS.md](./AGENTS.md) 与 [docs/wiki/index.md](./docs/wiki/index.md)。
 
@@ -18,7 +18,7 @@
 ### 环境要求
 
 - Python 3.10+（零第三方运行时依赖）
-- `git`、`gh` CLI（GitHub 适配与 Gist 证据推送）、`paseo` CLI（顶层 Agent 运行器）
+- `git`、`gh` CLI（v2.99.0+，GitHub PR 与 `--attach` 原生附件上传）、`paseo` CLI（顶层 Agent 运行器）
 - 可选：`ruff`（本地与 CI 静态 lint）
 
 ### 使用全局命令交付单仓任务

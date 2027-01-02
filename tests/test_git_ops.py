@@ -1,9 +1,8 @@
-"""Tests for L1 factory.git_ops (worktree, squash, rebase, redlines, seal, gist)."""
+"""Tests for L1 factory.git_ops (worktree, squash, rebase, redlines, seal)."""
 
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import tempfile
 import unittest
@@ -19,7 +18,6 @@ from factory.git_ops import (
     WorkspaceResult,
     _run_git_bytes,
     changed_files_from_base,
-    check_git_credential_for_host,
     check_verify_stamp,
     cleanup_worktree,
     commit_changes,
@@ -28,7 +26,6 @@ from factory.git_ops import (
     delete_merged_branch,
     prepare_worktree,
     push_branch,
-    push_files_to_gist_repo,
     rebase_onto_base,
     scan_redlines,
     working_tree_fingerprint,
@@ -96,7 +93,7 @@ class TestGitOps(unittest.TestCase):
             sync_script.write_text(
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
-                "echo \"$*\" > \"${2}/.synced_skills_marker\"\n",
+                'echo "$*" > "${2}/.synced_skills_marker"\n',
                 encoding="utf-8",
             )
             os.chmod(sync_script, 0o755)
@@ -120,7 +117,9 @@ class TestGitOps(unittest.TestCase):
             self.assertTrue((res.worktree_path / "setup.ok").is_file())
             self.assertTrue((res.worktree_path / ".synced_skills_marker").is_file())
             self.assertTrue((log_dir / "workspace-setup-1.log").is_file())
-            self.assertEqual(_git(res.worktree_path, "rev-parse", "--abbrev-ref", "HEAD"), "factory/add-feature")
+            self.assertEqual(
+                _git(res.worktree_path, "rev-parse", "--abbrev-ref", "HEAD"), "factory/add-feature"
+            )
 
             # .factory/ artifacts must not dirty git status
             factory_probe = res.worktree_path / ".factory" / "probe.txt"
@@ -435,7 +434,10 @@ class TestGitOps(unittest.TestCase):
                 forbidden_globs=forbidden_globs,
             )
             self.assertTrue(
-                any(v.kind == "forbidden_path" and ".env.local" in v.paths for v in violations_staged)
+                any(
+                    v.kind == "forbidden_path" and ".env.local" in v.paths
+                    for v in violations_staged
+                )
             )
             _git(wt, "rm", "-f", ".env.local")
 
@@ -597,60 +599,6 @@ class TestGitOps(unittest.TestCase):
             ok_fresh, _ = check_verify_stamp(wt)
             self.assertTrue(ok_fresh)
 
-    def test_push_files_to_gist_repo_and_cleans_tempdir_on_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            gist_remote = tmp / "gist-remote.git"
-            gist_remote.mkdir()
-            _git(gist_remote, "init", "--bare", "--initial-branch=main")
-
-            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01binary-payload\xff\x00"
-            png_file = tmp / "evidence-01.png"
-            png_file.write_bytes(png_bytes)
-
-            commit_sha = push_files_to_gist_repo(
-                str(gist_remote),
-                [png_file],
-                "chore(evidence): upload screenshots",
-            )
-            self.assertRegex(commit_sha, re.compile(r"^[0-9a-f]{40}$"))
-
-            # Verify binary-identical file arrived in bare gist repo
-            verify_clone = tmp / "verify-clone"
-            subprocess.run(
-                ["git", "clone", str(gist_remote), str(verify_clone)],
-                check=True,
-                capture_output=True,
-            )
-            self.assertEqual((verify_clone / "evidence-01.png").read_bytes(), png_bytes)
-            self.assertEqual(_git(verify_clone, "rev-parse", "HEAD"), commit_sha)
-
-            # Bad remote URL raises GitError and cleans up temp directory in finally
-            created_dirs: list[Path] = []
-            real_mkdtemp = tempfile.mkdtemp
-
-            def _spy_mkdtemp(
-                suffix: str | None = None,
-                prefix: str | None = None,
-                dir: str | None = None,
-            ) -> str:
-                path_str = real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
-                created_dirs.append(Path(path_str))
-                return path_str
-
-            with (
-                mock.patch("factory.git_ops.tempfile.mkdtemp", side_effect=_spy_mkdtemp),
-                self.assertRaises(GitError),
-            ):
-                push_files_to_gist_repo(
-                    str(tmp / "nonexistent-gist-remote.git"),
-                    [png_file],
-                    "chore: should fail",
-                )
-
-            self.assertEqual(len(created_dirs), 1)
-            self.assertFalse(created_dirs[0].exists())
-
     def test_prepare_existing_worktree_rejects_detached_base_and_dirty(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -705,7 +653,7 @@ class TestGitOps(unittest.TestCase):
             # Idempotent best-effort call when already deleted
             delete_merged_branch(repo, ws.branch)
 
-    def test_run_git_bytes_timeout_and_check_git_credential_for_host(self) -> None:
+    def test_run_git_bytes_timeout(self) -> None:
         with (
             mock.patch(
                 "factory.git_ops.subprocess.run",
@@ -715,58 +663,6 @@ class TestGitOps(unittest.TestCase):
         ):
             _run_git_bytes(None, ["status"], timeout_sec=5)
         self.assertIn("timed out", str(ctx_to.exception))
-
-        # Credential probe: success
-        with mock.patch(
-            "factory.repo_identity.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                args=["git", "credential", "fill"],
-                returncode=0,
-                stdout=b"protocol=https\nhost=gist.github.com\nusername=alice\npassword=gho_secret\n",
-                stderr=b"",
-            ),
-        ) as mock_run:
-            ok, msg = check_git_credential_for_host("gist.github.com")
-            self.assertTrue(ok, msg)
-            self.assertEqual(mock_run.call_args.kwargs["input"], b"protocol=https\nhost=gist.github.com\n\n")
-            self.assertEqual(mock_run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
-
-        # Credential probe: missing password -> False
-        with mock.patch(
-            "factory.repo_identity.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                args=["git", "credential", "fill"],
-                returncode=0,
-                stdout=b"protocol=https\nhost=gist.github.com\nusername=alice\n",
-                stderr=b"",
-            ),
-        ):
-            ok, msg = check_git_credential_for_host("gist.github.com")
-            self.assertFalse(ok)
-            self.assertIn("gh auth setup-git", msg)
-
-        # Credential probe: non-zero rc -> False
-        with mock.patch(
-            "factory.repo_identity.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                args=["git", "credential", "fill"],
-                returncode=128,
-                stdout=b"",
-                stderr=b"terminal prompts disabled",
-            ),
-        ):
-            ok, msg = check_git_credential_for_host("gist.github.com")
-            self.assertFalse(ok)
-            self.assertIn("gh auth setup-git", msg)
-
-        # Credential probe: timeout -> False
-        with mock.patch(
-            "factory.repo_identity.subprocess.run",
-            side_effect=subprocess.TimeoutExpired(cmd=["git", "credential", "fill"], timeout=10),
-        ):
-            ok, msg = check_git_credential_for_host("gist.github.com")
-            self.assertFalse(ok)
-            self.assertIn("timed out", msg)
 
     def test_clean_subprocess_env_strips_only_software_factory_root(self) -> None:
         sf_root = Path(cmd_runner.__file__).resolve().parents[1]
@@ -921,12 +817,6 @@ class TestGitOps(unittest.TestCase):
             self.assertEqual(env_git["PYTHONPATH"], "/opt/keep")
             self.assertEqual(env_git["GIT_TERMINAL_PROMPT"], "0")
 
-            ok, msg = check_git_credential_for_host("github.com")
-            self.assertTrue(ok, msg)
-            env_cred = mock_run.call_args.kwargs["env"]
-            self.assertEqual(env_cred["PYTHONPATH"], "/opt/keep")
-            self.assertEqual(env_cred["GIT_TERMINAL_PROMPT"], "0")
-
     def test_repo_identity_unifies_main_symlink_and_worktree_and_handles_non_git(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -1011,7 +901,9 @@ class TestGitOps(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 fetch_and_check_base_included(wt, "nonexistent-branch")
 
-    def test_restricted_fetch_refspec_updates_remote_tracking_base_for_check_and_rebase(self) -> None:
+    def test_restricted_fetch_refspec_updates_remote_tracking_base_for_check_and_rebase(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             origin, repo = _init_repo_with_origin(tmp)
@@ -1022,7 +914,13 @@ class TestGitOps(unittest.TestCase):
             commit_changes(wt, "main", "feat: add feature")
 
             # Restrict remote.origin.fetch so it does NOT cover refs/heads/main (simulates single-branch/narrow fetch)
-            _git(wt, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/unrelated:refs/remotes/origin/unrelated")
+            _git(
+                wt,
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/unrelated:refs/remotes/origin/unrelated",
+            )
 
             # Peer pushes a new commit to origin/main
             peer = tmp / "peer"
@@ -1104,7 +1002,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                             if case == "timeout":
                                 raise subprocess.TimeoutExpired(cmd, 60)
                             error = "403 Repository is disabled" if case == "403" else tls
-                            return subprocess.CompletedProcess(cmd, 128, stderr=error if kwargs.get("text") else error.encode())
+                            return subprocess.CompletedProcess(
+                                cmd, 128, stderr=error if kwargs.get("text") else error.encode()
+                            )
                     return real_run(cmd, **kwargs)
 
                 with (
@@ -1113,7 +1013,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                     mock.patch("factory.repo_identity.time.sleep", sleeps.append),
                 ):
                     if case == "git_ops":
-                        proc = _run_git_bytes(repo, ["ls-remote", "--heads", "origin", "refs/heads/main"])
+                        proc = _run_git_bytes(
+                            repo, ["ls-remote", "--heads", "origin", "refs/heads/main"]
+                        )
                         self.assertIn(b"refs/heads/main", proc.stdout)
                     elif case == "recover":
                         self.assertTrue(_remote_branch_exists(repo, "main"))
@@ -1122,11 +1024,20 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                             _remote_branch_exists(repo, "main")
                         detail = str(caught.exception)
                         self.assertNotIn("secret", detail)
-                        self.assertIn({"exhaust": "https://***@example.com", "timeout": "timed out", "403": "403"}[case], detail)
+                        self.assertIn(
+                            {
+                                "exhaust": "https://***@example.com",
+                                "timeout": "timed out",
+                                "403": "403",
+                            }[case],
+                            detail,
+                        )
                     self.assertEqual(attempts, 1 + len(delays))
                     self.assertEqual(sleeps, delays)
 
-    def test_run_git_network_with_retry_retries_up_to_two_times_and_stops_on_non_transient(self) -> None:
+    def test_run_git_network_with_retry_retries_up_to_two_times_and_stops_on_non_transient(
+        self,
+    ) -> None:
         from factory.repo_identity import run_git_network_with_retry
 
         # Succeeds on 3rd attempt (after 2 retries) with injected sleep_fn
@@ -1143,7 +1054,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                     stdout="",
                     stderr="fatal: TLS connect error: unexpected eof while reading\n",
                 )
-            return subprocess.CompletedProcess(args=["git", "fetch"], returncode=0, stdout="", stderr="")
+            return subprocess.CompletedProcess(
+                args=["git", "fetch"], returncode=0, stdout="", stderr=""
+            )
 
         proc = run_git_network_with_retry(_flaky_ok, sleep_fn=sleeps.append)
         self.assertEqual(proc.returncode, 0)
@@ -1188,7 +1101,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
         self.assertEqual(calls_non_net, 1)
         self.assertEqual(sleeps_non_net, [])
 
-    def test_fetch_and_check_base_included_retries_transient_eof_and_aborts_on_auth_error(self) -> None:
+    def test_fetch_and_check_base_included_retries_transient_eof_and_aborts_on_auth_error(
+        self,
+    ) -> None:
         from factory import repo_identity
 
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -1201,7 +1116,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             fetch_calls = 0
             sleeps: list[float] = []
 
-            def _flaky_run_git(cwd: Path, args: Sequence[str], *, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
+            def _flaky_run_git(
+                cwd: Path, args: Sequence[str], *, timeout_sec: int = 30
+            ) -> subprocess.CompletedProcess[str]:
                 nonlocal fetch_calls
                 if args and args[0] == "fetch":
                     fetch_calls += 1
@@ -1231,7 +1148,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             auth_calls = 0
             auth_sleeps: list[float] = []
 
-            def _auth_fail(cwd: Path, args: Sequence[str], *, timeout_sec: int = 30) -> subprocess.CompletedProcess[str]:
+            def _auth_fail(
+                cwd: Path, args: Sequence[str], *, timeout_sec: int = 30
+            ) -> subprocess.CompletedProcess[str]:
                 nonlocal auth_calls
                 if args and args[0] == "fetch":
                     auth_calls += 1
@@ -1370,7 +1289,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             self.assertEqual(base_fetch_calls, 2)
             self.assertEqual(base_sleeps, [1.0])
 
-    def test_fast_forward_main_repo_retries_transient_eof_and_aborts_on_non_network_error(self) -> None:
+    def test_fast_forward_main_repo_retries_transient_eof_and_aborts_on_non_network_error(
+        self,
+    ) -> None:
         from factory import queue_store, repo_identity
 
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -1381,7 +1302,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             pull_calls = 0
             sleeps: list[float] = []
 
-            def _flaky_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+            def _flaky_pull(
+                repo_root: Path, args: list[str], timeout_sec: int
+            ) -> subprocess.CompletedProcess[str]:
                 nonlocal pull_calls
                 if args and args[0] == "pull":
                     pull_calls += 1
@@ -1409,7 +1332,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             non_net_calls = 0
             non_net_sleeps: list[float] = []
 
-            def _non_net_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+            def _non_net_pull(
+                repo_root: Path, args: list[str], timeout_sec: int
+            ) -> subprocess.CompletedProcess[str]:
                 nonlocal non_net_calls
                 if args and args[0] == "pull":
                     non_net_calls += 1
@@ -1423,7 +1348,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(queue_store, "_run_git", side_effect=_non_net_pull),
-                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=non_net_sleeps.append)),
+                mock.patch.object(
+                    repo_identity, "time", SimpleNamespace(sleep=non_net_sleeps.append)
+                ),
             ):
                 ok_fail, detail_fail = queue_store.fast_forward_main_repo(repo, "main")
             self.assertFalse(ok_fail)
@@ -1483,7 +1410,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
             pull_calls = 0
             sleeps: list[float] = []
 
-            def _flaky_pull(repo_root: Path, args: list[str], timeout_sec: int) -> subprocess.CompletedProcess[str]:
+            def _flaky_pull(
+                repo_root: Path, args: list[str], timeout_sec: int
+            ) -> subprocess.CompletedProcess[str]:
                 nonlocal pull_calls
                 if args and args[0] == "pull":
                     pull_calls += 1
@@ -1502,7 +1431,9 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
 
             with (
                 mock.patch.object(queue_store, "_run_git", side_effect=_flaky_pull),
-                mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=_switch_branch_on_sleep)),
+                mock.patch.object(
+                    repo_identity, "time", SimpleNamespace(sleep=_switch_branch_on_sleep)
+                ),
             ):
                 ok, detail = queue_store.fast_forward_main_repo(repo, "main")
             self.assertFalse(ok)

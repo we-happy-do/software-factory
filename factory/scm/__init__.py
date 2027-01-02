@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from factory.scm.base import SCMAdapter, SCMError
-from factory.scm.github import EvidenceUploadError, GitHubAdapter
+from factory.scm.github import GitHubAdapter
 
 SCMFactory = Callable[..., SCMAdapter]
 
@@ -37,7 +37,6 @@ def create_scm_adapter(kind: str = "github", **kwargs: Any) -> SCMAdapter:
 
 
 __all__ = [
-    "EvidenceUploadError",
     "GitHubAdapter",
     "SCMAdapter",
     "SCMError",

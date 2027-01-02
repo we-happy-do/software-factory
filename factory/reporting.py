@@ -110,7 +110,6 @@ def render_delivery_report(
         f"- **PR**: `#{state.pr_number}` ({state.pr_url or ''})",
         f"- **HEAD SHA**: `{state.head_sha or ''}`",
         f"- **Merge Commit SHA**: `{merge_sha}`",
-        f"- **UI Evidence Gist**: `{state.ui_evidence_gist_id or 'none'}`",
         "",
         "## 预算消耗统计",
         f"- `dev_fix_rounds`: {state.budgets.dev_fix_rounds}",

@@ -11,6 +11,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -58,9 +59,15 @@ class StageContext:
     phase_locks: PhaseLockManager | None = None
 
 
-def dispatch_round(state: RunState, stage: State, substep: VerifySubstep | None, fallback: int) -> int:
+def dispatch_round(
+    state: RunState, stage: State, substep: VerifySubstep | None, fallback: int
+) -> int:
     active, pending = state.active_agent, state.pending_dispatch
-    if active and (active.state, active.substep) == (stage, substep) and 0 < active.round_num <= fallback:
+    if (
+        active
+        and (active.state, active.substep) == (stage, substep)
+        and 0 < active.round_num <= fallback
+    ):
         return active.round_num
     if pending and (pending.stage, pending.substep) == (stage, substep):
         return pending.round_num
@@ -111,30 +118,38 @@ def ui_required(wt: Path, base: str, intake: IntakeSpec, cfg: RepoConfig) -> boo
 
 
 def ui_capability_error(cfg: RepoConfig) -> str | None:
-    ui = cfg.ui_evidence
-    if ui is not None and ui.embed_in_pr_body and ui.upload_strategy != "gist_git":
-        return "UI 嵌入仅支持 ui_evidence.upload_strategy=gist_git"
+    del cfg
     return None
 
 
 def ui_publishable(cfg: RepoConfig) -> bool:
     ui = cfg.ui_evidence
-    return ui is not None and ui.embed_in_pr_body is True and ui_capability_error(cfg) is None
+    return ui is not None and ui.embed_in_pr_body is True
 
 
 def scan_redlines_err(wt: Path, base: str, cfg: RepoConfig, state: RunState) -> str | None:
     hits = git_ops.scan_redlines(
-        wt, base, ratchet_paths=cfg.ratchet_paths, forbidden_globs=cfg.forbidden_path_globs,
+        wt,
+        base,
+        ratchet_paths=cfg.ratchet_paths,
+        forbidden_globs=cfg.forbidden_path_globs,
         allowed_ratchet_fingerprint=state.allowed_ratchet_fingerprint,
     )
     if not hits:
         return None
-    return "Redline violation: " + "; ".join(f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits)
+    return "Redline violation: " + "; ".join(
+        f"{v.kind}({', '.join(v.paths)}; fp={v.fingerprint[:12]})" for v in hits
+    )
 
 
 def run_cmd(
-    ctx: StageContext, wt: Path, key: str, log_name: str, *,
-    state: RunState | None = None, env_overrides: dict[str, str] | None = None,
+    ctx: StageContext,
+    wt: Path,
+    key: str,
+    log_name: str,
+    *,
+    state: RunState | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str, str | None]:
     del state
     cmd = ctx.repo_cfg.commands.get(key)
@@ -147,11 +162,16 @@ def run_cmd(
         return False, f"Failed loading env template before {key}: {exc}", None
     env.update(env_overrides or {})
     res = run_logged_command(
-        list(cmd), wt, ctx.store.logs_dir / log_name, env_overrides=env,
+        list(cmd),
+        wt,
+        ctx.store.logs_dir / log_name,
+        env_overrides=env,
         timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
-    return (True, "", str(res.log_path)) if res.returncode == 0 else (
-        False, f"{key} failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
+    return (
+        (True, "", str(res.log_path))
+        if res.returncode == 0
+        else (False, f"{key} failed (rc={res.returncode}):\n{res.tail}", str(res.log_path))
     )
 
 
@@ -166,7 +186,9 @@ def run_gates_and_redlines(
         if not ok:
             return False, err, logs, None
     redline_err = scan_redlines_err(wt, base, ctx.repo_cfg, state)
-    return (False, redline_err, logs, "REDLINE_VIOLATION") if redline_err else (True, "", logs, None)
+    return (
+        (False, redline_err, logs, "REDLINE_VIOLATION") if redline_err else (True, "", logs, None)
+    )
 
 
 def _redact_url_credentials(text: str) -> str:
@@ -197,10 +219,18 @@ def _has_embedded_http_credentials(url: str) -> bool:
 def _remote_branch_exists(wt: Path, branch: str) -> bool:
     """Return True if any `origin` push target publishes `refs/heads/<branch>`; raise GitError on failure."""
     env = clean_subprocess_env(overrides={"GIT_TERMINAL_PROMPT": "0"}, cwd=wt)
-    remote = subprocess.run(
-        ["git", "-C", str(wt), "remote", "get-url", "--push", "--all", "origin"],
-        capture_output=True, text=True, env=env, check=False, timeout=30,
-    )
+
+    def _git(*args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(wt), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=timeout,
+        )
+
+    remote = _git("remote", "get-url", "--push", "--all", "origin")
     if remote.returncode != 0:
         return False
     targets = list(dict.fromkeys(ln.strip() for ln in remote.stdout.splitlines() if ln.strip()))
@@ -214,10 +244,7 @@ def _remote_branch_exists(wt: Path, branch: str) -> bool:
                 "use a Git credential helper instead"
             )
         try:
-            resolved = subprocess.run(
-                ["git", "-C", str(wt), "ls-remote", "--get-url", target],
-                capture_output=True, text=True, env=env, check=False, timeout=30,
-            )
+            resolved = _git("ls-remote", "--get-url", target)
         except subprocess.TimeoutExpired as exc:
             raise git_ops.GitError(
                 f"git ls-remote --get-url for origin push target #{idx} timed out after 30s"
@@ -228,10 +255,7 @@ def _remote_branch_exists(wt: Path, branch: str) -> bool:
             )
         try:
             proc = run_git_network_with_retry(
-                lambda target=target: subprocess.run(
-                    ["git", "-C", str(wt), "ls-remote", "--heads", target, ref],
-                    capture_output=True, text=True, env=env, check=False, timeout=60,
-                )
+                partial(_git, "ls-remote", "--heads", target, ref, timeout=60)
             )
         except subprocess.TimeoutExpired as exc:
             raise git_ops.GitError(
@@ -242,7 +266,9 @@ def _remote_branch_exists(wt: Path, branch: str) -> bool:
             raise git_ops.GitError(
                 f"git ls-remote --heads origin push target #{idx} {ref} failed (rc={proc.returncode}): {detail}"
             )
-        if any(len(parts := ln.split()) >= 2 and parts[-1] == ref for ln in proc.stdout.splitlines()):
+        if any(
+            len(parts := ln.split()) >= 2 and parts[-1] == ref for ln in proc.stdout.splitlines()
+        ):
             return True
     return False
 
@@ -263,7 +289,9 @@ def commit_and_verify(
     redline_err = scan_redlines_err(wt, base, ctx.repo_cfg, state)
     if redline_err:
         return False, "", redline_err, [], "REDLINE_VIOLATION"
-    commit_msg = machine.validate_commit_message(state.commit_message, ctx.repo_cfg.name, ctx.intake.title)
+    commit_msg = machine.validate_commit_message(
+        state.commit_message, ctx.repo_cfg.name, ctx.intake.title
+    )
     try:
         git_ops.commit_changes(wt, base, commit_msg)
     except git_ops.GitError as exc:
@@ -293,7 +321,9 @@ def commit_and_verify(
                 log_p = ctx.store.write_log(rlog, str(exc))
                 return False, commit_msg, str(exc), [str(log_p)], "PRE_VERIFY_REBASE_FAILED"
             if not rebased_ok:
-                if state.budgets.dev_fix_rounds < rb.effective_budget_limit(state, ctx.repo_cfg, "dev_fix_rounds", "max_dev_fix_rounds"):
+                if state.budgets.dev_fix_rounds < rb.effective_budget_limit(
+                    state, ctx.repo_cfg, "dev_fix_rounds", "max_dev_fix_rounds"
+                ):
                     try:
                         target_sha, conflicted = git_ops.prepare_conflict_worktree(wt, base)
                     except git_ops.GitError as exc:
@@ -330,21 +360,32 @@ def commit_and_verify(
     return ok, commit_msg, err, ([log_p] if log_p else []), None
 
 
-def render_pr_body(intake: IntakeSpec, state: RunState, section: str) -> str:
+def render_pr_body(
+    intake: IntakeSpec, state: RunState, section: str = "", *, design_section: str = ""
+) -> str:
     criteria = "\n".join(f"- {item}" for item in intake.acceptance_criteria) or "- 见冻结设计文档"
     lines = [
-        "## Summary", intake.summary or intake.title, "",
-        "## Acceptance Criteria", criteria, "",
+        "## Summary",
+        intake.summary or intake.title,
+        "",
+        "## Acceptance Criteria",
+        criteria,
+        "",
         "## Factory Metadata",
-        f"- Run ID: `{intake.run_id}`", f"- Branch: `{state.branch or ''}`",
+        f"- Run ID: `{intake.run_id}`",
+        f"- Branch: `{state.branch or ''}`",
     ]
+    if design_section:
+        lines.extend(["", design_section])
     if section:
         lines.extend(["", section])
     return "\n".join(lines).rstrip() + "\n"
 
 
 def git_stdout(wt: Path, *args: str) -> tuple[int, str]:
-    proc = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        ["git", "-C", str(wt), *args], capture_output=True, text=True, check=False
+    )
     return proc.returncode, proc.stdout.strip()
 
 
@@ -352,9 +393,13 @@ def run_csr_resolve_comments(
     ctx: StageContext, wt: Path, payload: dict[str, Any], tag: str, *, state: RunState | None = None
 ) -> tuple[bool, str, str | None]:
     comments = payload.get("comments") or payload.get("comments_path")
-    decisions = payload.get("decisions") or payload.get("decisions_path") or payload.get("triage_path")
+    decisions = (
+        payload.get("decisions") or payload.get("decisions_path") or payload.get("triage_path")
+    )
     resolutions = payload.get("resolutions") or payload.get("resolutions_path")
-    if not (isinstance(comments, str) and isinstance(decisions, str) and isinstance(resolutions, str)):
+    if not (
+        isinstance(comments, str) and isinstance(decisions, str) and isinstance(resolutions, str)
+    ):
         return False, f"Invalid csr_post_push_resolve payload keys: {sorted(payload)}", None
     home = Path(ctx.repo_cfg.csr_home).expanduser().resolve()
     env = {}
@@ -366,8 +411,16 @@ def run_csr_resolve_comments(
     else:
         return False, f"Missing CSR home {home} and code-swarm-review on PATH", None
     cmd = [
-        *command, "resolve-comments", "--comments", comments,
-        "--decisions", decisions, "--resolutions", resolutions, "--repo-root", str(wt),
+        *command,
+        "resolve-comments",
+        "--comments",
+        comments,
+        "--decisions",
+        decisions,
+        "--resolutions",
+        resolutions,
+        "--repo-root",
+        str(wt),
     ]
     for flag, key in (("--provider", "provider"), ("--out", "out")):
         val = payload.get(key)
@@ -375,11 +428,20 @@ def run_csr_resolve_comments(
             cmd.extend([flag, val.strip()])
     del state
     res = run_logged_command(
-        cmd, wt, ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
-        env_overrides=env, timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
+        cmd,
+        wt,
+        ctx.store.logs_dir / f"{tag}-csr-resolve-comments.log",
+        env_overrides=env,
+        timeout_sec=ctx.repo_cfg.runner.stage_timeout_sec,
     )
-    return (True, "", str(res.log_path)) if res.returncode == 0 else (
-        False, f"CSR resolve-comments failed (rc={res.returncode}):\n{res.tail}", str(res.log_path)
+    return (
+        (True, "", str(res.log_path))
+        if res.returncode == 0
+        else (
+            False,
+            f"CSR resolve-comments failed (rc={res.returncode}):\n{res.tail}",
+            str(res.log_path),
+        )
     )
 
 
@@ -428,4 +490,7 @@ def check_pr_before_review(
 
 
 def pr_has_conflicts(pr: PRSnapshot) -> bool:
-    return pr.mergeable.strip().upper() == "CONFLICTING" or pr.merge_state_status.strip().upper() == "DIRTY"
+    return (
+        pr.mergeable.strip().upper() == "CONFLICTING"
+        or pr.merge_state_status.strip().upper() == "DIRTY"
+    )

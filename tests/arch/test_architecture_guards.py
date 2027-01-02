@@ -42,6 +42,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.phase_locks": "L1",
     "factory.paseo_locks": "L1",
     "factory.git_ops": "L1",
+    "factory.git_redlines": "L1",
     "factory.cmd_runner": "L1",
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
@@ -62,6 +63,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.runner.paseo_payloads": "L3",
     "factory.scm": "L3",
     "factory.scm.github": "L3",
+    "factory.scm.github_helpers": "L3",
     # L4: Background orchestration loop, stage execution & CLI entrypoint
     "factory.engine": "L4",
     "factory.overview": "L4",
@@ -82,6 +84,7 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.queue_relay": "L4",
     "factory.queue_relay_helpers": "L4",
     "factory.cli": "L4",
+    "factory.cli_intake": "L4",
     "factory.cli_parser": "L4",
     "factory.cli_stubs": "L4",
 }

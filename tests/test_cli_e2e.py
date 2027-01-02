@@ -132,10 +132,10 @@ class _HealthySCMStub:
     def __init__(self, *, ok: bool = True, detail: str = "gh authenticated") -> None:
         self.ok = ok
         self.detail = detail
-        self.require_gist_calls: list[bool] = []
+        self.auth_calls = 0
 
-    def check_auth_health(self, require_gist_push: bool = False) -> tuple[bool, str]:
-        self.require_gist_calls.append(require_gist_push)
+    def check_auth_health(self) -> tuple[bool, str]:
+        self.auth_calls += 1
         return self.ok, self.detail
 
 
@@ -595,7 +595,7 @@ child.wait()
 
             self.assertEqual(rc, 0, out)
             self.assertTrue(out["ok"])
-            self.assertEqual(scm_ok.require_gist_calls, [False, True])
+            self.assertEqual(scm_ok.auth_calls, 2)
             self.assertEqual(runner_ok.called, 2)
             checks = out["checks"]
             self.assertIsInstance(checks, list)
@@ -2100,6 +2100,170 @@ child.wait()
             )
             self.assertEqual(rc_legacy_cfg, 0, legacy_cfg_out)
             self.assertEqual(legacy_cfg_out["review_budget"]["effective_limit"], 5)
+
+    def test_init_and_freeze_design_diagrams_stage_replace_and_reject_invalid_png(self) -> None:
+        png_1 = b"\x89PNG\r\n\x1a\nboard-one"
+        png_2 = b"\x89PNG\r\n\x1a\nboard-two"
+        png_3 = b"\x89PNG\r\n\x1a\nboard-three"
+        with tempfile.TemporaryDirectory(prefix="sf-cli-diagrams-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "diag-repo")
+            cfg = tmp_path / "repos.json"
+            cfg.write_text(
+                json.dumps({"version": 1, "repos": {"diag-repo": {"root": str(repo_dir)}}}),
+                encoding="utf-8",
+            )
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+            img_a = tmp_path / "arch board.png"
+            img_b = tmp_path / "sub" / "arch board.png"
+            img_b.parent.mkdir()
+            img_c = tmp_path / "final.png"
+            bad_png = tmp_path / "not-a-png.png"
+            img_a.write_bytes(png_1)
+            img_b.write_bytes(png_2)
+            img_c.write_bytes(png_3)
+            bad_png.write_bytes(b"NOT_A_PNG_HEADER")
+
+            # 1. Invalid PNG on init fails cleanly without creating dirty run_dir
+            rc_bad_init, out_bad_init, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Bad diagram",
+                    "--design-file",
+                    str(design_src),
+                    "--design-diagram",
+                    str(bad_png),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertNotEqual(rc_bad_init, 0)
+            self.assertFalse(out_bad_init["ok"])
+            runs_root = repo_dir / ".factory" / "runs"
+            self.assertFalse(runs_root.exists() and any(runs_root.iterdir()))
+
+            # 2. Missing diagram file on init fails cleanly
+            rc_miss, out_miss, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Missing diagram",
+                    "--design-file",
+                    str(design_src),
+                    "--design-diagram",
+                    str(tmp_path / "nope.png"),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertNotEqual(rc_miss, 0)
+            self.assertFalse(out_miss["ok"])
+
+            # 3. Valid repeated --design-diagram on init stages files without basename collision
+            rc_init, out_init, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Two diagrams",
+                    "--design-file",
+                    str(design_src),
+                    "--design-diagram",
+                    str(img_a),
+                    "--design-diagram",
+                    str(img_b),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertEqual(rc_init, 0, out_init)
+            run_dir = Path(str(out_init["run_dir"]))
+            staged = out_init.get("design_diagrams")
+            self.assertIsInstance(staged, list)
+            assert isinstance(staged, list)
+            self.assertEqual(len(staged), 2)
+            self.assertEqual(len(set(staged)), 2)
+            self.assertTrue(
+                all(p.startswith("design-diagrams/") and p.endswith(".png") for p in staged)
+            )
+            self.assertEqual((run_dir / staged[0]).read_bytes(), png_1)
+            self.assertEqual((run_dir / staged[1]).read_bytes(), png_2)
+            intake = RunStore(run_dir).load_intake()
+            self.assertEqual(intake.design.diagram_paths, staged)
+
+            # 4. Invalid --design-diagram on freeze fails without mutating existing staged files or state
+            rc_bad_frz, out_bad_frz, _ = _invoke_cli(
+                [
+                    "freeze",
+                    "--run",
+                    str(run_dir),
+                    "--design-diagram",
+                    str(bad_png),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertNotEqual(rc_bad_frz, 0)
+            self.assertFalse(out_bad_frz["ok"])
+            self.assertEqual(RunStore(run_dir).load_state().state, State.DESIGNING)
+            self.assertEqual(RunStore(run_dir).load_intake().design.diagram_paths, staged)
+            self.assertTrue((run_dir / staged[0]).is_file())
+
+            # 5. freeze with explicit --design-diagram replaces list and removes old copies
+            rc_frz, out_frz, _ = _invoke_cli(
+                [
+                    "freeze",
+                    "--run",
+                    str(run_dir),
+                    "--design-diagram",
+                    str(img_c),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertEqual(rc_frz, 0, out_frz)
+            replaced = out_frz.get("design_diagrams")
+            self.assertEqual(len(replaced), 1)
+            self.assertEqual((run_dir / replaced[0]).read_bytes(), png_3)
+            self.assertEqual(
+                sorted(p.name for p in (run_dir / "design-diagrams").iterdir()),
+                [Path(replaced[0]).name],
+            )
+            self.assertEqual(RunStore(run_dir).load_intake().design.diagram_paths, replaced)
+
+            # 6. freeze without --design-diagram preserves init diagrams
+            rc_init2, out_init2, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Keep diagrams",
+                    "--design-file",
+                    str(design_src),
+                    "--design-diagram",
+                    str(img_a),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertEqual(rc_init2, 0, out_init2)
+            run_dir2 = Path(str(out_init2["run_dir"]))
+            rc_frz2, out_frz2, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir2), "--config", str(cfg)]
+            )
+            self.assertEqual(rc_frz2, 0, out_frz2)
+            self.assertEqual(out_frz2.get("design_diagrams"), out_init2.get("design_diagrams"))
+            self.assertEqual(
+                RunStore(run_dir2).load_intake().design.diagram_paths, out_init2["design_diagrams"]
+            )
 
 
 if __name__ == "__main__":

@@ -40,7 +40,9 @@ class TestLightweightUIE2E(unittest.TestCase):
     def _setup_env(self, *, with_legacy_command: bool = False, embed: bool = True):
         tmp = tempfile.TemporaryDirectory(prefix="sf-ui-lite-")
         self.addCleanup(tmp.cleanup)
-        queue_patch = mock.patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(Path(tmp.name) / "queue")})
+        queue_patch = mock.patch.dict(
+            os.environ, {"FACTORY_QUEUE_DIR": str(Path(tmp.name) / "queue")}
+        )
         queue_patch.start()
         self.addCleanup(queue_patch.stop)
         origin_bare, target_repo, csr_home = _create_temp_git_env(Path(tmp.name))
@@ -49,13 +51,14 @@ class TestLightweightUIE2E(unittest.TestCase):
         cfg.ui_evidence = UIEvidenceConfig(
             path_globs=["ui/**"],
             embed_in_pr_body=embed,
-            upload_strategy="gist_git",
         )
         if with_legacy_command:
             cfg.commands["ui_evidence"] = [sys.executable, "-c", "import sys; sys.exit(99)"]
         return origin_bare, target_repo, store, cfg
 
-    def test_legacy_ui_evidence_command_is_not_executed_and_visual_agent_delivers_pr_embed(self) -> None:
+    def test_legacy_ui_evidence_command_is_not_executed_and_visual_agent_delivers_pr_embed(
+        self,
+    ) -> None:
         origin_bare, _, store, cfg = self._setup_env(with_legacy_command=False, embed=True)
         marker = store.run_dir / "legacy-command-ran.txt"
         cfg.commands["ui_evidence"] = [
@@ -71,16 +74,25 @@ class TestLightweightUIE2E(unittest.TestCase):
             wt = Path(spec.cwd)
             if stage == "implementing":
                 (wt / "ui").mkdir(exist_ok=True)
-                (wt / "ui" / "panel.tsx").write_text("export const Panel = () => 'ok';\n", encoding="utf-8")
+                (wt / "ui" / "panel.tsx").write_text(
+                    "export const Panel = () => 'ok';\n", encoding="utf-8"
+                )
                 return {"status": "completed", "modified_working_tree": True, "summary": "impl ui"}
             if stage == "verifying_visual":
                 ui_dir = _extract_ui_dir(spec.prompt)
                 self.assertEqual(list(ui_dir.glob("*.png")), [])
                 (ui_dir / "panel-focus.png").write_bytes(ui_fixtures.png(5))
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "looks good"}
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "looks good",
+                }
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
-                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                _, final_p = _write_csr_artifacts(
+                    csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                )
                 return {
                     "status": "completed",
                     "csr_run_dir": str(csr_dir),
@@ -91,23 +103,28 @@ class TestLightweightUIE2E(unittest.TestCase):
             raise AssertionError(f"Unexpected stage: {stage}")
 
         scm = StubSCM(origin_bare)
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None
+        )
         final = engine.run_until_pause()
 
         self.assertEqual(final.state, State.MERGED)
         self.assertFalse(marker.exists(), "Legacy commands.ui_evidence must never be executed")
         self.assertEqual(stages, ["implementing", "verifying_visual", "reviewing"])
-        self.assertIsNotNone(final.ui_evidence_gist_id)
         pr = scm.prs[final.pr_number]
         self.assertIn("<!-- factory-ui:start -->", pr.body)
         self.assertIn("panel-focus.png", pr.body)
-        self.assertIn("gist.githubusercontent.com", pr.body)
+        self.assertIn("https://github.com/user-attachments/assets/", pr.body)
 
     def test_ui_evidence_config_removes_output_dir_and_ignores_legacy_field(self) -> None:
         cfg = UIEvidenceConfig()
         self.assertFalse(hasattr(cfg, "output_dir"))
         restored = UIEvidenceConfig.from_dict(
-            {"path_globs": ["ui/**"], "output_dir": "test-results/evidence", "embed_in_pr_body": True}
+            {
+                "path_globs": ["ui/**"],
+                "output_dir": "test-results/evidence",
+                "embed_in_pr_body": True,
+            }
         )
         self.assertEqual(restored.path_globs, ["ui/**"])
         self.assertTrue(restored.embed_in_pr_body)
@@ -126,7 +143,16 @@ class TestLightweightUIE2E(unittest.TestCase):
             result_path=str(store.results_dir / "verifying_visual-r1.json"),
             ui_review_ref=str(store.run_dir / "ui" / "abc" / "1"),
         )
-        for expected in ("AGENTS.md", "验证规范", "影响面", "视口", "交互", "避免全站截图", "逐张查看", "UI 截图目录："):
+        for expected in (
+            "AGENTS.md",
+            "验证规范",
+            "影响面",
+            "视口",
+            "交互",
+            "避免全站截图",
+            "逐张查看",
+            "UI 截图目录：",
+        ):
             self.assertIn(expected, brief)
         for forbidden in ("采集命令", "命令生成", "Playwright", "traceboard", "verify:evidence"):
             self.assertNotIn(forbidden, brief)
@@ -141,16 +167,25 @@ class TestLightweightUIE2E(unittest.TestCase):
             wt = Path(spec.cwd)
             if stage == "implementing":
                 (wt / "ui").mkdir(exist_ok=True)
-                (wt / "ui" / "view.tsx").write_text("export const View = () => 'hi';\n", encoding="utf-8")
+                (wt / "ui" / "view.tsx").write_text(
+                    "export const View = () => 'hi';\n", encoding="utf-8"
+                )
                 return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
             if stage == "verifying_visual":
                 ui_dir = _extract_ui_dir(spec.prompt)
                 ui_dir.mkdir(parents=True, exist_ok=True)
                 (ui_dir / "agent-shot.png").write_bytes(ui_fixtures.png(7))
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "agent shot ok"}
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "agent shot ok",
+                }
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
-                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                _, final_p = _write_csr_artifacts(
+                    csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                )
                 return {
                     "status": "completed",
                     "csr_run_dir": str(csr_dir),
@@ -161,7 +196,9 @@ class TestLightweightUIE2E(unittest.TestCase):
             raise AssertionError(f"Unexpected stage: {stage}")
 
         scm = StubSCM(origin_bare)
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None
+        )
         final = engine.run_until_pause()
 
         self.assertEqual(final.state, State.MERGED)
@@ -180,21 +217,44 @@ class TestLightweightUIE2E(unittest.TestCase):
             if stage == "implementing":
                 impl_calls += 1
                 (wt / "ui").mkdir(exist_ok=True)
-                (wt / "ui" / "card.tsx").write_text(f"export const V = {impl_calls};\n", encoding="utf-8")
-                return {"status": "completed", "modified_working_tree": True, "summary": f"impl {impl_calls}"}
+                (wt / "ui" / "card.tsx").write_text(
+                    f"export const V = {impl_calls};\n", encoding="utf-8"
+                )
+                return {
+                    "status": "completed",
+                    "modified_working_tree": True,
+                    "summary": f"impl {impl_calls}",
+                }
             if stage == "verifying_visual":
                 visual_calls += 1
                 ui_dir = _extract_ui_dir(spec.prompt)
                 ui_dir.mkdir(parents=True, exist_ok=True)
                 (ui_dir / f"shot-{visual_calls}.png").write_bytes(ui_fixtures.png(visual_calls))
                 if visual_calls == 1:
-                    return {"status": "failed", "defects": ["button overlaps label"], "needs_human_reason": None, "summary": "defect"}
+                    return {
+                        "status": "failed",
+                        "defects": ["button overlaps label"],
+                        "needs_human_reason": None,
+                        "summary": "defect",
+                    }
                 if visual_calls == 2:
-                    return {"status": "needs_human", "defects": [], "needs_human_reason": "confirm copy tone", "summary": "ask human"}
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "fixed and approved"}
+                    return {
+                        "status": "needs_human",
+                        "defects": [],
+                        "needs_human_reason": "confirm copy tone",
+                        "summary": "ask human",
+                    }
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "fixed and approved",
+                }
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
-                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                _, final_p = _write_csr_artifacts(
+                    csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                )
                 return {
                     "status": "completed",
                     "csr_run_dir": str(csr_dir),
@@ -204,7 +264,13 @@ class TestLightweightUIE2E(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected stage: {stage}")
 
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store,
+            cfg,
+            runner=StubRunner(handler),
+            scm=StubSCM(origin_bare),
+            sleep_fn=lambda _: None,
+        )
         paused = engine.run_until_pause()
         self.assertEqual(paused.state, State.WAITING_HUMAN)
         self.assertEqual(paused.budgets.dev_fix_rounds, 1)
@@ -230,10 +296,21 @@ class TestLightweightUIE2E(unittest.TestCase):
                 return {"status": "completed", "modified_working_tree": True, "summary": "impl"}
             if stage == "verifying_visual":
                 # Claim passed without writing any PNG -> kernel must reject
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "no png"}
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "no png",
+                }
             raise AssertionError(f"Unexpected stage: {stage}")
 
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store,
+            cfg,
+            runner=StubRunner(handler),
+            scm=StubSCM(origin_bare),
+            sleep_fn=lambda _: None,
+        )
         out = engine.run_until_pause()
         self.assertEqual(out.state, State.ESCALATED)
         self.assertIn("PNG", out.escalation.reason)
@@ -243,7 +320,10 @@ class TestLightweightUIE2E(unittest.TestCase):
             "run_id": "legacy-1",
             "repo_name": "demo",
             "state": "IMPLEMENTING",
-            "ui_scope": {"items": [{"id": "a", "source": "ac:1", "expected": "x", "exclusive_group": None}], "non_visual": []},
+            "ui_scope": {
+                "items": [{"id": "a", "source": "ac:1", "expected": "x", "exclusive_group": None}],
+                "non_visual": [],
+            },
             "ui_scope_baseline": {"items": [], "non_visual": []},
         }
         restored = RunState.from_dict(raw)
@@ -281,14 +361,30 @@ class TestLightweightUIE2E(unittest.TestCase):
                 (ui_dir / f"recovered-{seq}.png").write_bytes(ui_fixtures.png(seq + 10))
             res = store.results_dir / f"verifying_visual-r{seq}.json"
             return (
-                type("Res", (), {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"})(),
+                type(
+                    "Res",
+                    (),
+                    {
+                        "status": "passed",
+                        "defects": [],
+                        "needs_human_reason": None,
+                        "summary": "ok",
+                    },
+                )(),
                 res,
             )
 
         ctx = StageContext(
-            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
-            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
-            sync_skills_script=None, dispatch_agent=fake_dispatch, save_state=store.save_state,
+            store=store,
+            repo_cfg=cfg,
+            intake=intake,
+            runner=StubRunner(lambda *_: {}),
+            scm=StubSCM(origin_bare),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            sync_skills_script=None,
+            dispatch_agent=fake_dispatch,
+            save_state=store.save_state,
         )
         begin_cycle(ctx, state, "feat(demo): ui", required=True)
         cp = state.ui_checkpoint
@@ -330,16 +426,31 @@ class TestLightweightUIE2E(unittest.TestCase):
                 ui_dir = _extract_ui_dir(spec.prompt)
                 (ui_dir / "shot.png").write_bytes(ui_fixtures.png(1))
                 (wt / "dirty-ui.tmp").write_text("oops", encoding="utf-8")
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "dirty"}
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "dirty",
+                }
             raise AssertionError(f"Unexpected stage: {stage}")
 
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=StubSCM(origin_bare), sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store,
+            cfg,
+            runner=StubRunner(handler),
+            scm=StubSCM(origin_bare),
+            sleep_fn=lambda _: None,
+        )
         out = engine.run_until_pause()
         self.assertEqual(out.state, State.ESCALATED)
         self.assertIn("工作区被污染", out.escalation.reason)
 
-    def test_check_ui_rejects_tampered_or_symlinked_ui_dir_without_deleting_outside_pngs(self) -> None:
-        origin_bare, target_repo, store, cfg = self._setup_env(with_legacy_command=True, embed=False)
+    def test_check_ui_rejects_tampered_or_symlinked_ui_dir_without_deleting_outside_pngs(
+        self,
+    ) -> None:
+        origin_bare, target_repo, store, cfg = self._setup_env(
+            with_legacy_command=True, embed=False
+        )
         outside = store.run_dir.parent / "outside-keep"
         outside.mkdir(parents=True, exist_ok=True)
         keep_png = outside / "keep.png"
@@ -350,9 +461,16 @@ class TestLightweightUIE2E(unittest.TestCase):
         state.state = State.VERIFYING
         state.worktree_path = str(target_repo)
         ctx = StageContext(
-            store=store, repo_cfg=cfg, intake=intake, runner=StubRunner(lambda *_: {}),
-            scm=StubSCM(origin_bare), sleep_fn=lambda _: None, clock_fn=lambda: 0.0,
-            sync_skills_script=None, dispatch_agent=lambda *_, **__: None, save_state=store.save_state,
+            store=store,
+            repo_cfg=cfg,
+            intake=intake,
+            runner=StubRunner(lambda *_: {}),
+            scm=StubSCM(origin_bare),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            sync_skills_script=None,
+            dispatch_agent=lambda *_, **__: None,
+            save_state=store.save_state,
         )
         begin_cycle(ctx, state, "feat(demo): ui path guard", required=True)
         expected_rel = state.ui_checkpoint["ui_dir"]
@@ -397,10 +515,16 @@ class TestLightweightUIE2E(unittest.TestCase):
             wt = Path(spec.cwd)
             if stage == "implementing":
                 (wt / "backend.py").write_text("VALUE = 1\n", encoding="utf-8")
-                return {"status": "completed", "modified_working_tree": True, "summary": "impl backend"}
+                return {
+                    "status": "completed",
+                    "modified_working_tree": True,
+                    "summary": "impl backend",
+                }
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
-                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                _, final_p = _write_csr_artifacts(
+                    csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                )
                 return {
                     "status": "completed",
                     "csr_run_dir": str(csr_dir),
@@ -411,13 +535,15 @@ class TestLightweightUIE2E(unittest.TestCase):
             raise AssertionError(f"Unexpected stage: {stage}")
 
         scm = StubSCM(origin_bare)
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None
+        )
         final = engine.run_until_pause()
 
         self.assertEqual(final.state, State.MERGED)
         self.assertEqual(stages, ["implementing", "reviewing"])
         self.assertFalse(marker.exists())
-        self.assertIsNone(final.ui_evidence_gist_id)
+        self.assertEqual(scm.attachment_calls, [])
         self.assertNotIn("<!-- factory-ui:start -->", scm.prs[final.pr_number].body)
 
     def test_rework_cycle_isolates_new_head_dir_and_does_not_publish_stale_images(self) -> None:
@@ -432,20 +558,38 @@ class TestLightweightUIE2E(unittest.TestCase):
             if stage == "implementing":
                 impl_calls += 1
                 (wt / "ui").mkdir(exist_ok=True)
-                (wt / "ui" / "drawer.tsx").write_text(f"export const Drawer = () => {impl_calls};\n", encoding="utf-8")
-                return {"status": "completed", "modified_working_tree": True, "summary": f"impl {impl_calls}"}
+                (wt / "ui" / "drawer.tsx").write_text(
+                    f"export const Drawer = () => {impl_calls};\n", encoding="utf-8"
+                )
+                return {
+                    "status": "completed",
+                    "modified_working_tree": True,
+                    "summary": f"impl {impl_calls}",
+                }
             if stage == "verifying_visual":
                 visual_calls += 1
                 ui_dir = _extract_ui_dir(spec.prompt)
                 self.assertEqual(list(ui_dir.glob("*.png")), [])
                 if visual_calls == 1:
                     (ui_dir / "stale-r1.png").write_bytes(ui_fixtures.png(1))
-                    return {"status": "failed", "defects": ["header clipped"], "needs_human_reason": None, "summary": "fail"}
+                    return {
+                        "status": "failed",
+                        "defects": ["header clipped"],
+                        "needs_human_reason": None,
+                        "summary": "fail",
+                    }
                 (ui_dir / "fresh-r2.png").write_bytes(ui_fixtures.png(2))
-                return {"status": "passed", "defects": [], "needs_human_reason": None, "summary": "ok"}
+                return {
+                    "status": "passed",
+                    "defects": [],
+                    "needs_human_reason": None,
+                    "summary": "ok",
+                }
             if stage == "reviewing":
                 csr_dir = store.run_dir / "csr-r1"
-                _, final_p = _write_csr_artifacts(csr_dir, head_sha=current_head_sha(wt), merge_allowed=True)
+                _, final_p = _write_csr_artifacts(
+                    csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                )
                 return {
                     "status": "completed",
                     "csr_run_dir": str(csr_dir),
@@ -456,7 +600,9 @@ class TestLightweightUIE2E(unittest.TestCase):
             raise AssertionError(f"Unexpected stage: {stage}")
 
         scm = StubSCM(origin_bare)
-        engine = FactoryEngine(store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None)
+        engine = FactoryEngine(
+            store, cfg, runner=StubRunner(handler), scm=scm, sleep_fn=lambda _: None
+        )
         final = engine.run_until_pause()
 
         self.assertEqual(final.state, State.MERGED)
