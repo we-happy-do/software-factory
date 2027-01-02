@@ -34,9 +34,14 @@ from factory.store import RunStore, StoreCorruptionError
 
 __all__ = [
     "assert_external_worktree_available",
-    "assert_foreground_admission_allowed", "build_candidate_snapshot",
-    "build_run_status_payload", "is_run_actively_locked", "load_queue_context",
-    "load_run_status", "mark_live_supervisors", "upsert_registry_preserving_dispatch",
+    "assert_foreground_admission_allowed",
+    "build_candidate_snapshot",
+    "build_run_status_payload",
+    "is_run_actively_locked",
+    "load_queue_context",
+    "load_run_status",
+    "mark_live_supervisors",
+    "upsert_registry_preserving_dispatch",
     "utc_now_iso",
 ]
 
@@ -49,7 +54,9 @@ def _is_stub_mode() -> bool:
     return os.environ.get("FACTORY_TEST_STUB_MODE", "").strip().lower() in {"1", "true", "yes"}
 
 
-def load_queue_context(config_path: Path | None) -> tuple[QueueConfig, dict[str, RepoConfig], QueueStore]:
+def load_queue_context(
+    config_path: Path | None,
+) -> tuple[QueueConfig, dict[str, RepoConfig], QueueStore]:
     """Load queue defaults, repo configs, and QueueStore (respecting stub mode isolation)."""
     if _is_stub_mode() and config_path is None:
         defaults_queue = QueueConfig()
@@ -66,34 +73,62 @@ def load_queue_context(config_path: Path | None) -> tuple[QueueConfig, dict[str,
 def is_run_actively_locked(store: RunStore) -> bool:
     return (
         _qst.probe_worker_lock(store.lock_path)[0]
-        or watchdog.live_factory_pid_from_file(store.run_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=store.run_dir) is not None
+        or watchdog.live_factory_pid_from_file(
+            store.run_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=store.run_dir
+        )
+        is not None
     )
 
 
-def mark_live_supervisors(snapshots: Sequence[QueueRunSnapshot], *, exclude_run_ids: frozenset[str] = frozenset()) -> None:
+def mark_live_supervisors(
+    snapshots: Sequence[QueueRunSnapshot], *, exclude_run_ids: frozenset[str] = frozenset()
+) -> None:
     for snap in snapshots:
-        if snap.run_id not in exclude_run_ids and not snap.is_locked and snap.dispatched_pid is None and is_run_actively_locked(RunStore(Path(snap.run_dir))):
+        if (
+            snap.run_id not in exclude_run_ids
+            and not snap.is_locked
+            and snap.dispatched_pid is None
+            and is_run_actively_locked(RunStore(Path(snap.run_dir)))
+        ):
             snap.is_locked = True
 
 
-def upsert_registry_preserving_dispatch(qstore: QueueStore, *, run_id: str, repo_name: str, run_dir: Path) -> None:
+def upsert_registry_preserving_dispatch(
+    qstore: QueueStore, *, run_id: str, repo_name: str, run_dir: Path
+) -> None:
     entries, resolved_dir = qstore.load_registry(), str(run_dir.expanduser().resolve())
     if (existing := entries.get(run_id)) is not None and existing.run_dir == resolved_dir:
-        existing.repo_name, existing.registered_at = repo_name, existing.registered_at or utc_now_iso()
+        existing.repo_name, existing.registered_at = (
+            repo_name,
+            existing.registered_at or utc_now_iso(),
+        )
     else:
-        entries[run_id] = QueueRegistryEntry(run_id=run_id, repo_name=repo_name, run_dir=resolved_dir, registered_at=utc_now_iso())
+        entries[run_id] = QueueRegistryEntry(
+            run_id=run_id, repo_name=repo_name, run_dir=resolved_dir, registered_at=utc_now_iso()
+        )
     qstore.save_registry(entries)
 
 
 def build_candidate_snapshot(
-    store: RunStore, state: RunState, repo_configs: Mapping[str, RepoConfig], *,
-    config_path: Path | None, default_max_per_repo: int = 2, intake: IntakeSpec | None = None,
-    override_state: State | None = None, override_deps: Sequence[str] | None = None,
+    store: RunStore,
+    state: RunState,
+    repo_configs: Mapping[str, RepoConfig],
+    *,
+    config_path: Path | None,
+    default_max_per_repo: int = 2,
+    intake: IntakeSpec | None = None,
+    override_state: State | None = None,
+    override_deps: Sequence[str] | None = None,
 ) -> QueueRunSnapshot:
     """Build a normalized QueueRunSnapshot for admission checks (enqueue, resume, foreground)."""
     resolved_dir = store.run_dir.expanduser().resolve()
     rcfg = _qst.resolve_run_repo_config(
-        store, resolved_dir, repo_configs, repo_names=(state.repo_name,), config_path=config_path, intake=intake,
+        store,
+        resolved_dir,
+        repo_configs,
+        repo_names=(state.repo_name,),
+        config_path=config_path,
+        intake=intake,
     )
     cand_root: Path | None = None
     if rcfg is not None and rcfg.root:
@@ -105,23 +140,38 @@ def build_candidate_snapshot(
     ident, _ = resolve_repo_identity(cand_root) if cand_root is not None else (None, None)
     if ident is not None:
         repo_id, id_ok = ident, True
-        max_per_repo = max(1, rcfg.queue.max_concurrent_runs_per_repo) if rcfg is not None else default_max_per_repo
+        max_per_repo = (
+            max(1, rcfg.queue.max_concurrent_runs_per_repo)
+            if rcfg is not None
+            else default_max_per_repo
+        )
     else:
-        repo_id, id_ok, max_per_repo = f"unresolved:{cand_root or state.repo_name or resolved_dir}", False, 1
+        repo_id, id_ok, max_per_repo = (
+            f"unresolved:{cand_root or state.repo_name or resolved_dir}",
+            False,
+            1,
+        )
     wt_real = resolve_worktree_real_path(state.worktree_path)
     branch = state.branch or (resolve_worktree_branch(wt_real) if wt_real else None)
     return QueueRunSnapshot(
-        run_id=state.run_id, repo_name=state.repo_name, run_dir=str(resolved_dir),
+        run_id=state.run_id,
+        repo_name=state.repo_name,
+        run_dir=str(resolved_dir),
         state=override_state if override_state is not None else state.state,
         depends_on=list(override_deps) if override_deps is not None else list(state.depends_on),
-        created_at=state.created_at, updated_at=state.updated_at, queued_at=state.queued_at,
-        queue_block_reason=state.queue_block_reason, resume_target_state=state.resume_target_state,
+        created_at=state.created_at,
+        updated_at=state.updated_at,
+        queued_at=state.queued_at,
+        queue_block_reason=state.queue_block_reason,
+        resume_target_state=state.resume_target_state,
         weight=max(1, rcfg.queue.weight) if rcfg is not None else 1,
         concurrency_group=rcfg.queue.concurrency_group if rcfg is not None else None,
         escalation_code=state.escalation.code if state.escalation else None,
         escalation_reason=state.escalation.reason if state.escalation else None,
-        repo_identity=repo_id, repo_identity_resolved=id_ok,
-        max_concurrent_runs_per_repo=max_per_repo, worktree_path=wt_real,
+        repo_identity=repo_id,
+        repo_identity_resolved=id_ok,
+        max_concurrent_runs_per_repo=max_per_repo,
+        worktree_path=wt_real,
         branch=branch,
     )
 
@@ -142,12 +192,18 @@ def assert_external_worktree_available(
     scan_configs = dict(repo_configs)
     known_roots = {Path(rc.root).expanduser().resolve() for rc in scan_configs.values() if rc.root}
     if resolved_root not in known_roots:
-        scan_configs[f"__target__:{resolved_root.name}"] = RepoConfig(name=resolved_root.name, root=str(resolved_root))
-    with (qstore.acquire_scheduler_lock() if acquire_lock else nullcontext()):
-        snapshots, _ = qstore.discover_runs(
-            scan_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
+        scan_configs[f"__target__:{resolved_root.name}"] = RepoConfig(
+            name=resolved_root.name, root=str(resolved_root)
         )
-        resolved_self = str(Path(self_run_dir).expanduser().resolve()) if self_run_dir is not None else None
+    with qstore.acquire_scheduler_lock() if acquire_lock else nullcontext():
+        snapshots, _ = qstore.discover_runs(
+            scan_configs,
+            config_path=config_path,
+            default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
+        )
+        resolved_self = (
+            str(Path(self_run_dir).expanduser().resolve()) if self_run_dir is not None else None
+        )
         other_snaps = [s for s in snapshots if resolved_self is None or s.run_dir != resolved_self]
         wt_owners, br_owners = detect_workspace_conflicts(other_snaps, include_queued=True)
         wt_real = resolve_worktree_real_path(worktree)
@@ -162,14 +218,18 @@ def assert_external_worktree_available(
             ident, _ = resolve_repo_identity(resolved_root)
             if ident is None:
                 ident, _ = resolve_repo_identity(worktree)
-            if ident is not None and (br_blockers := sorted(set(br_owners.get((ident, branch), ())))):
+            if ident is not None and (
+                br_blockers := sorted(set(br_owners.get((ident, branch), ())))
+            ):
                 raise QueueValidationError(
                     f"Branch {branch!r} is already owned by non-terminal run(s): {', '.join(br_blockers)}",
                     code="BRANCH_CONFLICT",
                 )
 
 
-def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, config_path: Path | None) -> Path:
+def assert_foreground_admission_allowed(
+    run_dir: Path, state: RunState, *, config_path: Path | None
+) -> Path:
     """Enforce unified capacity, dependency, conflict, and lease rules for foreground `run`."""
     defaults_queue, repo_configs, qstore = load_queue_context(config_path)
     resolved_dir = Path(run_dir).expanduser().resolve()
@@ -177,7 +237,9 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
     store = RunStore(resolved_dir)
     with qstore.acquire_scheduler_lock():
         snapshots, ambiguous_ids = qstore.discover_runs(
-            repo_configs, config_path=config_path, default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
+            repo_configs,
+            config_path=config_path,
+            default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
         )
         mark_live_supervisors(snapshots)
         by_id = {snap.run_id: snap for snap in snapshots if snap.run_id not in ambiguous_ids}
@@ -194,33 +256,72 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
             )
         if state.depends_on:
             if amb_deps := [d for d in state.depends_on if d in ambiguous_ids]:
-                raise QueueValidationError(f"Ambiguous upstream dependencies: {', '.join(amb_deps)}", code="AMBIGUOUS_DEPENDENCY")
-            if unsatisfied := [d for d in state.depends_on if d not in by_id or by_id[d].corrupt_error is not None or by_id[d].state != State.MERGED]:
-                raise QueueValidationError(f"upstream dependencies not MERGED: {', '.join(unsatisfied)}", code="DEPENDENCY_NOT_SATISFIED")
+                raise QueueValidationError(
+                    f"Ambiguous upstream dependencies: {', '.join(amb_deps)}",
+                    code="AMBIGUOUS_DEPENDENCY",
+                )
+            if unsatisfied := [
+                d
+                for d in state.depends_on
+                if d not in by_id
+                or by_id[d].corrupt_error is not None
+                or by_id[d].state != State.MERGED
+            ]:
+                raise QueueValidationError(
+                    f"upstream dependencies not MERGED: {', '.join(unsatisfied)}",
+                    code="DEPENDENCY_NOT_SATISFIED",
+                )
 
         ppid, my_pid = os.getppid(), os.getpid()
-        sup_pid = watchdog.live_factory_pid_from_file(resolved_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=resolved_dir)
+        sup_pid = watchdog.live_factory_pid_from_file(
+            resolved_dir / watchdog.SUPERVISOR_PID_FILE, run_dir=resolved_dir
+        )
         is_supervised_child = ppid > 1 and (
-            (reg_entry is not None and reg_entry.run_dir == str(resolved_dir) and reg_entry.dispatched_pid == ppid)
+            (
+                reg_entry is not None
+                and reg_entry.run_dir == str(resolved_dir)
+                and reg_entry.dispatched_pid == ppid
+            )
             or (sup_pid is not None and sup_pid == ppid)
         )
-        is_self_pid_lease = reg_entry is not None and reg_entry.run_dir == str(resolved_dir) and reg_entry.dispatched_pid == my_pid
+        is_self_pid_lease = (
+            reg_entry is not None
+            and reg_entry.run_dir == str(resolved_dir)
+            and reg_entry.dispatched_pid == my_pid
+        )
         existing_snap = by_id.get(state.run_id)
-        if not is_supervised_child and not is_self_pid_lease and existing_snap is not None and (existing_snap.is_locked or existing_snap.dispatched_pid is not None):
-            raise QueueValidationError(f"Run already dispatched or locked: {state.run_id}", code="RUN_ALREADY_LOCKED")
+        if (
+            not is_supervised_child
+            and not is_self_pid_lease
+            and existing_snap is not None
+            and (existing_snap.is_locked or existing_snap.dispatched_pid is not None)
+        ):
+            raise QueueValidationError(
+                f"Run already dispatched or locked: {state.run_id}", code="RUN_ALREADY_LOCKED"
+            )
 
-        exclude_ids = frozenset({state.run_id}) if (is_supervised_child or is_self_pid_lease) else frozenset()
+        exclude_ids = (
+            frozenset({state.run_id}) if (is_supervised_child or is_self_pid_lease) else frozenset()
+        )
         tracker = CapacityTracker.from_runs(
-            snapshots, max_concurrent_runs=defaults_queue.max_concurrent_runs,
+            snapshots,
+            max_concurrent_runs=defaults_queue.max_concurrent_runs,
             exclude_run_ids=exclude_ids,
         )
         intake = store.load_intake() if store.intake_path.is_file() else None
         cand = build_candidate_snapshot(
-            store, state, repo_configs, config_path=config_path,
-            default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo, intake=intake,
+            store,
+            state,
+            repo_configs,
+            config_path=config_path,
+            default_max_per_repo=defaults_queue.max_concurrent_runs_per_repo,
+            intake=intake,
         )
         eligible, block_reason, blockers = tracker.check_admission(
-            cand, dep_reason=None, dep_blockers=[], ambiguous=(state.run_id in ambiguous_ids),
+            cand,
+            dep_reason=None,
+            dep_blockers=[],
+            ambiguous=(state.run_id in ambiguous_ids),
         )
         if not eligible:
             suffix = f" (blocked by: {', '.join(blockers)})" if blockers else ""
@@ -229,7 +330,9 @@ def assert_foreground_admission_allowed(run_dir: Path, state: RunState, *, confi
                 code=block_reason or "CONCURRENCY_LIMIT",
             )
         if not is_supervised_child:
-            upsert_registry_preserving_dispatch(qstore, run_id=state.run_id, repo_name=state.repo_name, run_dir=resolved_dir)
+            upsert_registry_preserving_dispatch(
+                qstore, run_id=state.run_id, repo_name=state.repo_name, run_dir=resolved_dir
+            )
             qstore.mark_dispatched(state.run_id, my_pid, utc_now_iso())
     return qstore.queue_dir
 
@@ -238,45 +341,83 @@ def workspace_status(state: RunState) -> dict[str, Any] | None:
     binding, pending = state.paseo_workspace, state.pending_dispatch
     if not binding and not pending:
         return None
-    fields = ("project_id", "workspace_id", "title", "root", "path", "phase", "archive_status", "error", "recovery")
+    fields = (
+        "project_id",
+        "workspace_id",
+        "title",
+        "root",
+        "path",
+        "phase",
+        "archive_status",
+        "error",
+        "recovery",
+    )
     return {
         **{k: getattr(binding, k, None) for k in fields},
         "pending_dispatch": {
-            "stage": pending.stage.value if pending.stage else None, "round_num": pending.round_num,
+            "stage": pending.stage.value if pending.stage else None,
+            "round_num": pending.round_num,
             "substep": pending.substep.value if pending.substep else None,
-        } if pending else None,
+        }
+        if pending
+        else None,
     }
 
 
 def build_run_status_payload(st: RunState, repo_cfg: RepoConfig | None = None) -> dict[str, Any]:
     """Build single-run CLI status payload including phase_wait, concurrency metrics, and review_budget."""
     esc = (
-        {"code": st.escalation.code, "reason": st.escalation.reason, "paused_from_state": st.escalation.paused_from_state.value if st.escalation.paused_from_state else None, "evidence_paths": st.escalation.evidence_paths, "suggested_actions": st.escalation.suggested_actions}
-        if st.escalation else None
+        {
+            "code": st.escalation.code,
+            "reason": st.escalation.reason,
+            "paused_from_state": st.escalation.paused_from_state.value
+            if st.escalation.paused_from_state
+            else None,
+            "evidence_paths": st.escalation.evidence_paths,
+            "suggested_actions": st.escalation.suggested_actions,
+        }
+        if st.escalation
+        else None
     )
     act = (
-        {"agent_id": st.active_agent.agent_id, "state": st.active_agent.state.value if st.active_agent.state else None, "round_num": st.active_agent.round_num}
-        if st.active_agent else None
+        {
+            "agent_id": st.active_agent.agent_id,
+            "state": st.active_agent.state.value if st.active_agent.state else None,
+            "round_num": st.active_agent.round_num,
+        }
+        if st.active_agent
+        else None
     )
     execution = describe_execution(st)
     view = build_progress(st, repo_cfg or RepoConfig(name=st.repo_name, root="."))
     return {
         "navigation": build_navigation(st, execution),
-        "management_mode": st.management_mode or "project", "execution": asdict(execution),
+        "management_mode": st.management_mode or "project",
+        "execution": asdict(execution),
         "progress": {
             "summary": view.summary,
             "tables": render_progress_tables(view, max_chars=1500),
             "limits_source": "config" if repo_cfg else "defaults",
         },
         "pr_number": st.pr_number,
-        "ok": True, "run_id": st.run_id, "repo": st.repo_name, "state": st.state.value,
-        "pr_url": st.pr_url, "head_sha": st.head_sha, "depends_on": st.depends_on,
-        "queued_at": st.queued_at, "queue_block_reason": st.queue_block_reason,
+        "ok": True,
+        "run_id": st.run_id,
+        "repo": st.repo_name,
+        "state": st.state.value,
+        "pr_url": st.pr_url,
+        "head_sha": st.head_sha,
+        "depends_on": st.depends_on,
+        "queued_at": st.queued_at,
+        "queue_block_reason": st.queue_block_reason,
         "resume_target_state": st.resume_target_state.value if st.resume_target_state else None,
         "budgets": st.budgets.to_dict(),
         "review_budget": build_review_budget_summary(st, repo_cfg),
-        "escalation": esc, "active_agent": act, "paseo_workspace": workspace_status(st),
-        "origin_agent_id": st.origin_agent_id, "caller_agent_id": st.caller_agent_id,
+        "escalation": esc,
+        "active_agent": act,
+        "paseo_workspace": workspace_status(st),
+        "post_merge": st.post_merge,
+        "origin_agent_id": st.origin_agent_id,
+        "caller_agent_id": st.caller_agent_id,
         "updated_at": st.updated_at,
     }
 

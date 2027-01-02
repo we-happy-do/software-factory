@@ -4,6 +4,7 @@
     "base_branch": "main",
     "merge_method": "squash",
     "delete_branch_on_merge": true,
+    "post_merge_commands": [],
     "whiteboard": {
       "theme": "dark"
     },

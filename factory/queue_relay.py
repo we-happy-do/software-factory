@@ -362,12 +362,25 @@ def handle_resume_dispatch(paused_state: RunState, resumed_state: RunState, run_
         return {"ok": True, "run_id": queued_state.run_id, "state": State.QUEUED.value, "queued": True, "resume_target_state": queued_state.resume_target_state.value if queued_state.resume_target_state else None, "blocking_reason": block_reason}
 
 
+def _extract_post_merge_pull(state: RunState) -> dict[str, Any] | None:
+    pm = state.post_merge
+    if not isinstance(pm, dict) or not isinstance(pm.get("steps"), list):
+        return None
+    for item in pm["steps"]:
+        if isinstance(item, dict) and item.get("name") == "pull":
+            return item
+    return None
+
+
 def on_worker_exit(run_dir: Path, final_state: RunState, repo_cfg: RepoConfig, *, config_path: Path | None) -> dict[str, Any]:
     """Post-exit auto-pull + zero-daemon relay dispatch; call AFTER releasing `worker.lock`."""
     auto_pull: dict[str, Any] | None = None
     if final_state.state == State.MERGED and repo_cfg.queue.auto_pull_on_merge:
-        ok, detail = _qst.fast_forward_main_repo(Path(repo_cfg.root), repo_cfg.base_branch, log_path=Path(run_dir) / "logs" / "post-merge-pull.log")
-        auto_pull = {"ok": ok, "detail": detail}
+        if (pm_pull := _extract_post_merge_pull(final_state)) is not None:
+            auto_pull = {"ok": pm_pull.get("status") == "ok", "detail": str(pm_pull.get("detail") or "")}
+        else:
+            ok, detail = _qst.fast_forward_main_repo(Path(repo_cfg.root), repo_cfg.base_branch, log_path=Path(run_dir) / "logs" / "post-merge-pull.log")
+            auto_pull = {"ok": ok, "detail": detail}
 
     defaults_queue, repo_configs, qstore = _qrh.load_queue_context(config_path)
     with qstore.acquire_scheduler_lock():

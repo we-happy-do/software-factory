@@ -196,6 +196,7 @@ class RunState(SerializableModel):
     management_mode: str | None = None
     archive_agent_on_done: bool | None = None
     protected_agent_ids: list[str] = field(default_factory=list)
+    post_merge: dict[str, Any] | None = None
 
     def protects(self, aid: str) -> bool:
         return (
