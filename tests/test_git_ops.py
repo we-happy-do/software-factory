@@ -978,6 +978,10 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                 self.assertFalse(is_transient_git_network_error(msg))
 
     def test_ls_remote_branch_probes_retry_only_transient_errors(self) -> None:
+        import time
+        from types import SimpleNamespace
+
+        from factory import repo_identity
         from factory.engine_helpers import _remote_branch_exists
 
         real_run = subprocess.run
@@ -1010,8 +1014,11 @@ class TestGitNetworkTransientRetry(unittest.TestCase):
                 with (
                     self.subTest(case=case),
                     mock.patch("subprocess.run", side_effect=flaky_run),
-                    mock.patch("factory.repo_identity.time.sleep", sleeps.append),
+                    mock.patch.object(repo_identity, "time", SimpleNamespace(sleep=sleeps.append)),
                 ):
+                    if case == "timeout":
+                        # Simulate subprocess.Popen._wait() polling sleep on global time.sleep
+                        time.sleep(0.001)
                     if case == "git_ops":
                         proc = _run_git_bytes(
                             repo, ["ls-remote", "--heads", "origin", "refs/heads/main"]
