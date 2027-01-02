@@ -4277,6 +4277,15 @@ class TestFactoryEngineE2E(unittest.TestCase):
                     summary="Different head",
                 ),
             ),
+            (
+                "observed_head_sha_mismatch",
+                lambda sha: CIStatus(
+                    head_sha=sha,
+                    observed_head_sha="1" * 40,
+                    state="PENDING",
+                    summary=f"Waiting for PR headRefOid ({'1' * 40}) to match {sha}",
+                ),
+            ),
             ("scm_error", _raise_scm),
         ]
         for case_name, second_ci in cases:

@@ -218,7 +218,11 @@ class _Timeline:
             self.invalidate_approvals("变基冲突，原合入资格不再有效")
         elif edge == ("merge_ci_pending", State.MERGING, State.CI_WAITING):
             self.invalidate_approvals("合入终检时 CI 仍在运行", ci_only=True)
-        elif event in {"resolve_applied", "local_fix_done", "ci_fix_done"} and edge in _COMPLETED_EDGES:
+        elif (
+            event in {"resolve_applied", "local_fix_done", "ci_fix_done"}
+            and dst == State.REVERIFYING
+            and edge in _COMPLETED_EDGES
+        ):
             self.reverify_label = "全量复验"
             self.invalidate_approvals("代码已修改")
         elif event == "resume" and dst == State.REVERIFYING and entry.get("reverify"):

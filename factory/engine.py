@@ -226,6 +226,7 @@ class FactoryEngine(StageDispatcher):
             if (
                 ci is not None
                 and ci.head_sha.strip() == state.head_sha.strip()
+                and (not ci.observed_head_sha or ci.observed_head_sha.strip() == state.head_sha.strip())
                 and ci.state.strip().upper() in {"SUCCESS", "PENDING"}
             ):
                 remote_ci_recovered = True
