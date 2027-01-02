@@ -1,4 +1,4 @@
-"""L2 pure review-budget accounting & conflict-compensation rules (zero IO / zero subprocess)."""
+"""L2 pure review-budget accounting rules (zero IO / zero subprocess)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from factory.models import (
     BudgetsConfig,
     CSRReviewOutcome,
     EscalationInfo,
-    PendingConflictReviewCompensation,
     RepoConfig,
     RunState,
 )
@@ -35,27 +34,39 @@ _ESCALATION_STATE_BUDGET_MAP: dict[State, str] = {
 
 def _normal_review(state: RunState) -> bool:
     sha = state.last_review_head_sha
-    return bool(sha and sha.strip() and not state.last_review_blocking_fps
-                and not state.pending_conflict_review_compensation
-                and not any(e["head_sha"] == sha for e in extract_accept_review_events(state.history)))
+    return bool(
+        sha
+        and sha.strip()
+        and not state.last_review_blocking_fps
+        and not any(e["head_sha"] == sha for e in extract_accept_review_events(state.history))
+    )
 
 
 def can_preserve_review(state: RunState) -> bool:
-    return (state.state == State.MERGING and state.last_review_merge_allowed is True
-            and state.last_review_head_sha == state.head_sha and _normal_review(state))
+    return (
+        state.state == State.MERGING
+        and state.last_review_merge_allowed is True
+        and state.last_review_head_sha == state.head_sha
+        and _normal_review(state)
+    )
 
 
 def can_carry_review(state: RunState, head_sha: str | None) -> bool:
-    return (state.reverify_origin == ReverifyOrigin.MERGING_REBASE and bool(head_sha and head_sha.strip())
-            and head_sha == state.review_carryover_head_sha == state.head_sha and _normal_review(state))
+    return (
+        state.reverify_origin == ReverifyOrigin.MERGING_REBASE
+        and bool(head_sha and head_sha.strip())
+        and head_sha == state.review_carryover_head_sha == state.head_sha
+        and _normal_review(state)
+    )
 
 
-def effective_budget_limit(state: RunState, repo_cfg: RepoConfig, counter: str, max_attr: str) -> int:
-    """Return effective budget limit; automatic conflict compensation applies only to review_rounds."""
+def effective_budget_limit(
+    state: RunState, repo_cfg: RepoConfig, counter: str, max_attr: str
+) -> int:
+    """Return effective budget limit (base limit + manual extra rounds)."""
     base = int(getattr(repo_cfg.budgets, max_attr))
     manual_extra = int(getattr(state.extra_budgets, counter))
-    conflict_comp = int(state.conflict_review_compensations) if counter == "review_rounds" else 0
-    return base + manual_extra + conflict_comp
+    return base + manual_extra
 
 
 def infer_budget_key(
@@ -75,103 +86,12 @@ def infer_budget_key(
     if src in _ESCALATION_STATE_BUDGET_MAP:
         return _ESCALATION_STATE_BUDGET_MAP[src]
     if src == State.REVERIFYING:
-        return "ci_fix_rounds" if state.reverify_origin == ReverifyOrigin.CI_FIXING else "local_fix_rounds"
+        return (
+            "ci_fix_rounds"
+            if state.reverify_origin == ReverifyOrigin.CI_FIXING
+            else "local_fix_rounds"
+        )
     return None
-
-
-def conflict_compensation_dedup_key(pr_number: int, invalidated_head_sha: str) -> str:
-    """Return canonical idempotency key for a compensated (pr_number, invalidated_head_sha) pair."""
-    return f"pr:{pr_number}:head:{invalidated_head_sha.strip()}"
-
-
-def clear_pending_conflict_compensation(state: RunState) -> None:
-    """Discard any armed pending conflict compensation on the mutable state copy."""
-    state.pending_conflict_review_compensation = None
-
-
-def arm_conflict_review_compensation(
-    state: RunState,
-    *,
-    source: str = "merging_conflict",
-    head_sha: str | None = None,
-) -> PendingConflictReviewCompensation | None:
-    """Arm pending conflict compensation if MERGING MERGE_CONFLICT invalidated an approved PR HEAD."""
-    if state.state != State.MERGING:
-        return None
-    if state.pr_number is None or state.pr_number <= 0:
-        return None
-    if state.last_review_merge_allowed is not True:
-        return None
-    current_head = (head_sha or state.head_sha or "").strip()
-    if not current_head:
-        return None
-    if state.head_sha and state.head_sha.strip() != current_head:
-        return None
-    if (state.last_review_head_sha or "").strip() != current_head:
-        return None
-    dedup_key = conflict_compensation_dedup_key(state.pr_number, current_head)
-    if dedup_key in state.compensated_review_keys:
-        return None
-    normalized_source = source.strip() if isinstance(source, str) and source.strip() else "merging_conflict"
-    return PendingConflictReviewCompensation(
-        pr_number=state.pr_number,
-        invalidated_head_sha=current_head,
-        source=normalized_source,
-    )
-
-
-def settle_conflict_review_compensation(
-    state: RunState,
-    *,
-    repo_cfg: RepoConfig,
-    new_head_sha: str | None,
-) -> tuple[int, dict[str, Any]]:
-    """Consume pending conflict compensation on REVERIFYING -> REVIEWING and grant +1 when eligible."""
-    pending = state.pending_conflict_review_compensation
-    if pending is None:
-        return 0, {}
-    state.pending_conflict_review_compensation = None
-
-    new_head = (new_head_sha or "").strip()
-    dedup_key = conflict_compensation_dedup_key(pending.pr_number, pending.invalidated_head_sha)
-    cap = int(repo_cfg.budgets.max_conflict_review_compensations)
-
-    skipped_reason: str | None = None
-    if state.reverify_origin != ReverifyOrigin.MERGING_REBASE:
-        skipped_reason = "wrong_reverify_origin"
-    elif state.pr_number != pending.pr_number:
-        skipped_reason = "pr_mismatch"
-    elif not new_head:
-        skipped_reason = "empty_head"
-    elif new_head == pending.invalidated_head_sha:
-        skipped_reason = "head_unchanged"
-    elif dedup_key in state.compensated_review_keys:
-        skipped_reason = "duplicate_conflict_head"
-    elif cap <= 0:
-        skipped_reason = "disabled"
-    elif state.conflict_review_compensations >= cap:
-        skipped_reason = "cap_reached"
-
-    if skipped_reason is not None:
-        return 0, {
-            "review_budget_compensated": 0,
-            "review_budget_compensation_skipped_reason": skipped_reason,
-            "review_budget_compensation_reason": pending.source,
-            "invalidated_review_head_sha": pending.invalidated_head_sha,
-            "new_head_sha": new_head or None,
-        }
-
-    state.conflict_review_compensations += 1
-    state.compensated_review_keys.append(dedup_key)
-    effective_limit = effective_budget_limit(state, repo_cfg, "review_rounds", "max_review_rounds")
-    return 1, {
-        "review_budget_compensated": 1,
-        "review_budget_compensation_reason": pending.source,
-        "invalidated_review_head_sha": pending.invalidated_head_sha,
-        "new_head_sha": new_head,
-        "conflict_review_compensations": state.conflict_review_compensations,
-        "effective_review_limit": effective_limit,
-    }
 
 
 def build_review_budget_summary(
@@ -183,52 +103,15 @@ def build_review_budget_summary(
     base_limit = int(budgets_cfg.max_review_rounds)
     used = int(state.budgets.review_rounds)
     manual_extra = int(state.extra_budgets.review_rounds)
-    conflict_compensated = int(state.conflict_review_compensations)
-    compensation_cap = int(budgets_cfg.max_conflict_review_compensations)
-    effective_limit = base_limit + manual_extra + conflict_compensated
+    effective_limit = base_limit + manual_extra
     remaining = max(0, effective_limit - used)
-    pending = (
-        state.pending_conflict_review_compensation.to_dict()
-        if state.pending_conflict_review_compensation is not None
-        else None
-    )
     return {
         "base_limit": base_limit,
         "used": used,
         "manual_extra": manual_extra,
-        "conflict_compensated": conflict_compensated,
-        "compensation_cap": compensation_cap,
         "effective_limit": effective_limit,
         "remaining": remaining,
-        "pending_compensation": pending,
     }
-
-
-def extract_conflict_compensation_events(history: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Extract normalized conflict-compensation settlement audit records from state history."""
-    events: list[dict[str, Any]] = []
-    for entry in history:
-        if not isinstance(entry, Mapping) or "review_budget_compensated" not in entry:
-            continue
-        record: dict[str, Any] = {
-            "event": entry.get("event"),
-            "from": entry.get("from"),
-            "to": entry.get("to"),
-            "review_budget_compensated": int(entry["review_budget_compensated"]),
-            "review_budget_compensation_reason": entry.get("review_budget_compensation_reason"),
-            "invalidated_review_head_sha": entry.get("invalidated_review_head_sha"),
-            "new_head_sha": entry.get("new_head_sha"),
-        }
-        if "review_budget_compensation_skipped_reason" in entry:
-            record["review_budget_compensation_skipped_reason"] = entry[
-                "review_budget_compensation_skipped_reason"
-            ]
-        if "conflict_review_compensations" in entry:
-            record["conflict_review_compensations"] = entry["conflict_review_compensations"]
-        if "effective_review_limit" in entry:
-            record["effective_review_limit"] = entry["effective_review_limit"]
-        events.append(record)
-    return events
 
 
 def normalize_review_file(raw: str) -> str:
@@ -269,7 +152,9 @@ def normalize_blocking_details(
         fid = entry.get("id").strip() if isinstance(entry.get("id"), str) else ""
         file_path = entry.get("file").strip() if isinstance(entry.get("file"), str) else ""
         category = entry.get("category").strip() if isinstance(entry.get("category"), str) else ""
-        severity = entry.get("severity").strip().upper() if isinstance(entry.get("severity"), str) else ""
+        severity = (
+            entry.get("severity").strip().upper() if isinstance(entry.get("severity"), str) else ""
+        )
         title = entry.get("title").strip() if isinstance(entry.get("title"), str) else ""
         if not (fid and normalize_review_file(file_path) and category and title):
             return None
@@ -293,7 +178,10 @@ def compact_blocking_details(
     compacted: list[dict[str, str]] = []
     for item in details:
         fp = str(item.get("fp") or "").strip()
-        file_path = normalize_review_file(str(item.get("file") or "")) or str(item.get("file") or "").strip()
+        file_path = (
+            normalize_review_file(str(item.get("file") or ""))
+            or str(item.get("file") or "").strip()
+        )
         category = str(item.get("category") or "").strip()
         if fp or file_path or category:
             compacted.append({"fp": fp, "file": file_path, "category": category})
@@ -392,7 +280,10 @@ def is_review_oscillation_pause(state: RunState) -> bool:
     """Return True when state is paused in WAITING_HUMAN due to review oscillation early-stop."""
     if state.state != State.WAITING_HUMAN or state.escalation is None:
         return False
-    if state.escalation.code != "NEEDS_HUMAN" or state.escalation.paused_from_state != State.REVIEWING:
+    if (
+        state.escalation.code != "NEEDS_HUMAN"
+        or state.escalation.paused_from_state != State.REVIEWING
+    ):
         return False
     if not state.history or not isinstance(last := state.history[-1], Mapping):
         return False
@@ -425,17 +316,25 @@ def validate_accept_review(
 
     esc = state.escalation
     if esc is None or esc.paused_from_state not in {State.REVIEWING, State.RESOLVING}:
-        raise ValueError("--accept-review is only allowed for pauses caused by REVIEWING or RESOLVING blocking results")
+        raise ValueError(
+            "--accept-review is only allowed for pauses caused by REVIEWING or RESOLVING blocking results"
+        )
     if state.state == State.WAITING_HUMAN:
         if esc.code != "NEEDS_HUMAN":
             raise ValueError(f"--accept-review rejected for escalation code {esc.code!r}")
         if esc.paused_from_state == State.REVIEWING and not is_review_oscillation_pause(state):
-            raise ValueError("--accept-review rejected for non-blocking REVIEWING WAITING_HUMAN pause")
+            raise ValueError(
+                "--accept-review rejected for non-blocking REVIEWING WAITING_HUMAN pause"
+            )
     elif esc.paused_from_state == State.REVIEWING:
         if esc.code not in {"BUDGET_EXHAUSTED", "NO_PROGRESS"}:
-            raise ValueError(f"--accept-review rejected for unrelated REVIEWING escalation {esc.code!r}")
+            raise ValueError(
+                f"--accept-review rejected for unrelated REVIEWING escalation {esc.code!r}"
+            )
     elif esc.code != "NO_PROGRESS":
-        raise ValueError(f"--accept-review rejected for unrelated RESOLVING escalation {esc.code!r}")
+        raise ValueError(
+            f"--accept-review rejected for unrelated RESOLVING escalation {esc.code!r}"
+        )
 
     curr_sha = (state.head_sha or "").strip()
     last_sha = (state.last_review_head_sha or "").strip()
@@ -451,11 +350,15 @@ def validate_accept_review(
         state.last_review_blocking_fps, state.last_review_blocking_details
     )
     if details is None:
-        raise ValueError("--accept-review requires complete blocking details matching open_blocking_fps")
+        raise ValueError(
+            "--accept-review requires complete blocking details matching open_blocking_fps"
+        )
     for item in details:
         sev = item["severity"]
         if sev not in _KNOWN_REVIEW_SEVERITIES:
-            raise ValueError(f"--accept-review rejected unknown finding severity {sev!r} for {item['fp']}")
+            raise ValueError(
+                f"--accept-review rejected unknown finding severity {sev!r} for {item['fp']}"
+            )
         if sev == "P0":
             raise ValueError(f"--accept-review cannot waive P0 blocking finding {item['fp']}")
 

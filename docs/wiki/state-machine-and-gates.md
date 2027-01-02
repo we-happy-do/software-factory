@@ -54,11 +54,10 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 - **审查指纹停滞**：`RESOLVING(status="dismissed_only")` 允许无改码直通 `REVIEWING`；但若连续两轮 `REVIEWING` 针对同一 `head_sha` 产出完全相同的非空 `open_blocking_fps`，立即熔断 `ESCALATED (NO_PROGRESS)`。
 - **局部审查震荡早停**：若相邻两轮不同 `head_sha` 的有效审查结果均存在阻塞、无 `P0`、明细与阻塞数/指纹完全一致、全部集中在同一规范化文件、阻塞总数未下降，且同一类别内既有旧指纹消失又有新指纹出现，内核在扣减下一轮 `review_rounds` 预算前直接进入 `WAITING_HUMAN (NEEDS_HUMAN)`，在 `reason` 中展示文件、类别、两轮 SHA 及 ID/标题演变对比，并给出两条恢复路径：`resume --note "<指导>" --detach`（直接进入 `RESOLVING` 定向整改并沿用 `review_rounds` 预算检查，避免原地重复审查误触 `NO_PROGRESS`）或 `resume --accept-review --note "<接受原因>" --detach`（或 `--decision-file`）。
 
-**合入冲突动态检视额度补偿（`factory/review_budget.py`）**：
+**审查返工有效上限与历史兼容（`factory/review_budget.py`）**：
 
-- **配置与有效上限公式**：新增配置键 `budgets.max_conflict_review_compensations`（非负整数，默认 `3`，`0` 表示关闭；旧配置缺省回退 `3`）。`review_rounds` 有效上限为 `effective_limit = base_limit (max_review_rounds) + manual_extra (extra_budgets.review_rounds) + conflict_compensated (conflict_review_compensations)`，已用计数 `budgets.review_rounds` 永不回滚；自动补偿与人工 `--extra-rounds` 独立记账、互不重复计算，且其余四路正交预算完全不受影响。
-- **挂起装配与幂等结算**：仅当 `MERGING` 阶段遇到真实 `MERGE_CONFLICT` 且使当前已获 CSR 放行的 PR HEAD（`last_review_merge_allowed == True` 且 `last_review_head_sha == head_sha`）失效时，才装配 `pending_conflict_review_compensation`；在人工解决冲突并经 `resume --reverify` 完成全量 `verify`、门禁与推送、以同 PR 的非空新 HEAD（`new_head != invalidated_head`）完成 `REVERIFYING(MERGING_REBASE) -> REVIEWING` 时，原子结算 `+1` 并按 `(pr_number, invalidated_head_sha)` 去重（受 `max_conflict_review_compensations` 上限约束，重跑、重试失败或排队停泊绝不重复发放）。未改 HEAD 或走非冲突路径（如无冲突 `BEHIND` rebase、其他错误或直接 `MERGED`）时自动清空 `pending`，杜绝泄漏。
-- **安全不变量与兼容边界**：重入 `REVIEWING` 时强制清除旧审批标记（`last_review_merge_allowed = False`），绝不复用旧 HEAD 的审查放行；`NO_PROGRESS` 熔断优先级保持不变；加载缺少新字段的旧版 `state.json` 平滑回退为 `0` / `None` / `[]`，绝不追溯补发历史冲突额度。
+- **有效上限公式**：所有四路正交预算的有效上限统一按 `effective_limit = base_limit + manual_extra` 计算；合入冲突解冲突重审属于有效代码改动重审，不再自动增加审查额度上限，已用计数 `budgets.review_rounds` 永不回滚。
+- **旧配置与历史状态平滑兼容**：旧配置文件中的遗留 `budgets.max_conflict_review_compensations` 与历史 `state.json` 中的遗留 `conflict_review_compensations` / `pending_conflict_review_compensation` / `compensated_review_keys` 字段在反序列化时自动平滑忽略，无报错、无数据损坏。
 
 ## 4. 合入前 6 项 fail-closed 终检
 
@@ -93,7 +92,7 @@ summary: 15+4 状态拓扑、跨仓 DAG 队列与同仓串行合入、VERIFYING 
 
 L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-report.md`）、挂起/熔断报告（`<run_dir>/escalation-report.md`）以及桌面通知和发给所绑定通知会话的尽力而为（best-effort）Paseo 异步回调：
 
-- **检视额度明细与可观测性**：`factory.cli status --run` 同步输出结构化 `review_budget` 拆解（`base_limit`、`used`、`manual_extra`、`conflict_compensated`、`compensation_cap`、`effective_limit`、`remaining`、`pending_compensation`）；`delivery-report.md` 与 `escalation-report.md` 均包含 `## 检视额度明细` 章节及冲突补偿触发原因与新旧 HEAD SHA 追踪记录（含跳过原因），便于审计每次额度变化。
+- **检视额度明细与可观测性**：`factory.cli status --run` 同步输出结构化 `review_budget` 拆解（`base_limit`、`used`、`manual_extra`、`effective_limit`、`remaining`）；`delivery-report.md` 与 `escalation-report.md` 均包含 `## 检视额度明细` 章节，便于核对审查额度消耗与人工追加。
 
 排查漏报时，先查 `<run_dir>/logs/notify.log` 和 `status --run`。引擎在渲染前排他创建 `logs/notify-<历史条数>-<状态>.claimed`，同一转换只尝试一次。标记仅说明已认领，无法证明会话收到消息。渲染失败、发送失败或认领后进程中断时，重连不会补发。
 
@@ -101,7 +100,7 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 
 `notifications.paseo_events` 默认订阅 `WAITING_HUMAN`、`ESCALATED`、`MERGED` 和 `PROGRESS`，可选订阅 `PR_OPENED`。显式白名单整表覆盖，`[]` 关闭全部回调，列表无 `PROGRESS` 或 `HEARTBEAT` 时维持进度静默。旧白名单的 `HEARTBEAT` 在 `notifications.heartbeat_interval_sec` 大于零时兼容映射为关键步骤进度。旧间隔设为 `0` 时，只有沿用旧 `HEARTBEAT` 订阅（未显式订阅 `PROGRESS`）或未配置显式白名单的旧配置继续按此设置保持进度静默。需要启用进度时，在显式白名单加入 `PROGRESS`，或把原有 `HEARTBEAT` 改为 `PROGRESS`，并保留想接收的其他事件。`PROGRESS` 独立于旧间隔。升级保留用户配置原文，旧间隔只为迁移读取，Paseo 定时推送已取消。
 
-用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、四项额度、必要告警和只读要求。四项额度都列出，包括零消耗项。有效上限包含对应的人工追加，审查返工还计入已结算的冲突补偿，待结算补偿仍保留在 `review_budget.pending_compensation`。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前两轮均进入整改，第三轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第四轮审查，审查返工为 2 / 3。第四轮通过时仍为 2 / 3。
+用简体中文只读汇报，原样展示两张表。通过 `status --run` 读取 JSON 中的 `progress.summary` 和 `progress.tables`，按同一口径展示。受整条消息 1500 字符限制，长历史在回调中可能比手动巡检折叠更多旧记录。可从 `progress.limits_source` 确认上限来自仓库配置（`config`）或默认值（`defaults`）。 回调正文最多 1500 字符，优先折叠旧历史并保留当前动作、待办、四项额度、必要告警和只读要求。四项额度都列出，包括零消耗项。有效上限按基础上限加对应的人工追加计算；回调消息仅在审查返工存在人工追加（`> 0`）时展示 `审查返工：人工追加 +N`，为 `0` 时整行隐藏。审查序号按实际审查计，审查通过不扣返工轮次，本地修复按当前整改轮计。若前两轮均进入整改，第三轮返回阻塞结果时触发预算熔断，追加一轮恢复后应显示第四轮审查，审查返工为 2 / 3。第四轮通过时仍为 2 / 3。
 
 变基后复验中断时，恢复同一次复验仍显示“变基后复验”。该次复验通过后，若后续审查通过但远端 CI 超时，执行 `resume --reverify` 启动的是新一轮“全量复验”。直接恢复和排队恢复都应保留先前的变基记录，后续通过或转入本地修复时均沿用新一轮的名称。
 
@@ -125,8 +124,6 @@ L4 `factory/reporting.py` 统一负责落盘交付报告（`<run_dir>/delivery-r
 | 审查返工 | 0 / 2 |
 | 本地修复 | 0 / 2 |
 | CI 修复 | 0 / 2 |
-
-审查返工：人工追加 +0 · 冲突补偿 +0
 
 主体：阶段代理 · 动作：正在开发 · 阶段定位 · 开发 r1 · `agent-demo01`
 

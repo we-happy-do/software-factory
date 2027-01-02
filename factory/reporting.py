@@ -17,7 +17,6 @@ from factory.progress import build_progress, display_text, render_progress_table
 from factory.review_budget import (
     build_review_budget_summary,
     extract_accept_review_events,
-    extract_conflict_compensation_events,
 )
 from factory.runner.base import AgentRunner
 from factory.states import PAUSED_STATES, State
@@ -37,33 +36,14 @@ def write_report(path: Path, content: str) -> Path:
     return path
 
 
-def _format_conflict_comp(entry: dict[str, Any], *, bullet: bool) -> str:
-    granted = int(entry["review_budget_compensated"])
-    reason = entry.get("review_budget_compensation_reason") or "merging_conflict"
-    old_sha, new_sha = entry.get("invalidated_review_head_sha") or "", entry.get("new_head_sha") or ""
-    skip = "" if granted else f"skipped={entry.get('review_budget_compensation_skipped_reason') or 'skipped'}, "
-    if bullet:
-        return f"- 冲突补偿记录: `+{granted}` ({skip}{reason}, `{old_sha}` -> `{new_sha}`)"
-    return f"[conflict_compensation=+{granted}, {skip}reason={reason}, {old_sha}->{new_sha}]"
-
-
 def _render_review_budget_lines(state: RunState, repo_cfg: RepoConfig | None) -> list[str]:
     rb = build_review_budget_summary(state, repo_cfg)
-    pending = rb["pending_compensation"]
-    pending_str = (
-        f"PR #{pending['pr_number']} ({pending['source']}, invalidated={pending['invalidated_head_sha']})"
-        if isinstance(pending, dict)
-        else "none"
-    )
     return [
         "## 检视额度明细",
         f"- `base_limit`: {rb['base_limit']}",
         f"- `used`: {rb['used']}",
         f"- `manual_extra`: {rb['manual_extra']}",
-        f"- `conflict_compensated`: {rb['conflict_compensated']} / `compensation_cap`: {rb['compensation_cap']}",
         f"- `effective_limit`: {rb['effective_limit']} | `remaining`: {rb['remaining']}",
-        f"- `pending_compensation`: {pending_str}",
-        *[_format_conflict_comp(ev, bullet=True) for ev in extract_conflict_compensation_events(state.history)],
     ]
 
 
@@ -103,7 +83,7 @@ def _format_history_line(idx: int, entry: dict[str, Any]) -> str:
         sha = entry.get("head_sha") or ""
         reason = entry.get("accept_review_reason") or ""
         return f"{base} [accept_review=true, head_sha={sha}, waived_blocking_fps={fps}, reason={reason}]"
-    return f"{base} {_format_conflict_comp(entry, bullet=False)}" if "review_budget_compensated" in entry else base
+    return base
 
 
 def _merge_sha(state: RunState) -> str:
@@ -153,7 +133,9 @@ def render_escalation_report(
     esc = state.escalation
     code = esc.code if esc else "UNKNOWN"
     reason = esc.reason if esc else (state.last_error_summary or "未提供原因")
-    paused_from = esc.paused_from_state.value if (esc and esc.paused_from_state) else state.state.value
+    paused_from = (
+        esc.paused_from_state.value if (esc and esc.paused_from_state) else state.state.value
+    )
     evidence = esc.evidence_paths if esc else []
     actions = esc.suggested_actions if esc else []
     quoted_run_dir = shlex.quote(str(run_dir))
@@ -163,9 +145,7 @@ def render_escalation_report(
             f"`python3 -m factory.cli resume --run {quoted_run_dir} --reverify --detach`"
         )
     elif not rendered_actions:
-        rendered_actions.append(
-            f"`python3 -m factory.cli resume --run {quoted_run_dir} --detach`"
-        )
+        rendered_actions.append(f"`python3 -m factory.cli resume --run {quoted_run_dir} --detach`")
     lines = [
         f"# 挂起 / 熔断报告 — {intake.title}",
         "",
@@ -186,8 +166,14 @@ def render_escalation_report(
 
 
 _ACTORS = {
-    "agent": "阶段代理", "human": "人工", "stopped": "已停止", "terminal": "已结束",
-    "factory": "工厂", "ci": "远端 CI", "resource": "资源等待", "queue": "调度队列",
+    "agent": "阶段代理",
+    "human": "人工",
+    "stopped": "已停止",
+    "terminal": "已结束",
+    "factory": "工厂",
+    "ci": "远端 CI",
+    "resource": "资源等待",
+    "queue": "调度队列",
 }
 
 
@@ -230,19 +216,33 @@ def _decision(st: RunState, level: int) -> list[str]:
     choice = {
         "BUDGET_EXHAUSTED": "是否追加额度并继续，或中止",
         "MERGE_CONFLICT": "是否处理冲突后复验，或中止",
-    }.get(code, "是否批准继续、要求修改或中止" if st.state == State.WAITING_HUMAN else "排查后是否恢复或中止")
+    }.get(
+        code,
+        "是否批准继续、要求修改或中止"
+        if st.state == State.WAITING_HUMAN
+        else "排查后是否恢复或中止",
+    )
     evidence = "无附加文件"
     if esc and esc.evidence_paths:
         first = esc.evidence_paths[0]
         evidence = _path_text(first) if level < 3 else "报告第 1 项"
         if len(esc.evidence_paths) > 1:
             evidence += "，其余见报告"
-    return [f"Code: {display_text(code, 64)}", f"Reason: {display_text(reason, 220 if level == 0 else 60)}",
-            f"所需决定：{choice}", f"Evidence: {evidence}"]
+    return [
+        f"Code: {display_text(code, 64)}",
+        f"Reason: {display_text(reason, 220 if level == 0 else 60)}",
+        f"所需决定：{choice}",
+        f"Evidence: {evidence}",
+    ]
 
 
 def _progress_message(
-    event: str, intake: IntakeSpec, st: RunState, root: Path, report: Path | None, cfg: RepoConfig,
+    event: str,
+    intake: IntakeSpec,
+    st: RunState,
+    root: Path,
+    report: Path | None,
+    cfg: RepoConfig,
     execution: ExecutionView | None = None,
 ) -> str:
     paused = event in {"WAITING_HUMAN", "ESCALATED"}
@@ -251,21 +251,27 @@ def _progress_message(
     view = build_progress(st, cfg)
     if not report and (paused or event == "MERGED"):
         report = root / ("escalation-report.md" if paused else "delivery-report.md")
-    guard = ("只读核查报告与证据，等待用户明确决策。" if paused else
-             "只读核查可用报告与证据，无需拍板，任何额外操作须等待用户授权。")
+    guard = (
+        "只读核查报告与证据，等待用户明确决策。"
+        if paused
+        else "只读核查可用报告与证据，无需拍板，任何额外操作须等待用户授权。"
+    )
     footer = guard + _GUARDRAIL_FOOTER
     repo = display_text(st.repo_name, 48)
     pr = f"PR #{st.pr_number}" if type(st.pr_number) is int and 0 < st.pr_number < 10**20 else ""
     url = st.pr_url or ""
     linked = pr
-    if pr and len(url) <= 240 and re.fullmatch(
-        rf"https?://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{{1,2}}/)[A-Za-z0-9_.-]+/pull/{st.pr_number}/?", url
+    if (
+        pr
+        and len(url) <= 240
+        and re.fullmatch(
+            rf"https?://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{{1,2}}/)[A-Za-z0-9_.-]+/pull/{st.pr_number}/?",
+            url,
+        )
     ):
         linked = f"[{pr}]({url})"
     rb = build_review_budget_summary(st, cfg)
-    budget = f"审查返工：人工追加 +{rb['manual_extra']} · 冲突补偿 +{rb['conflict_compensated']}"
-    if rb["pending_compensation"]:
-        budget += "（另有待结算，未计入）"
+    budget_lines = [f"审查返工：人工追加 +{rb['manual_extra']}"] if rb["manual_extra"] > 0 else []
 
     # A real Run directory component fits in 255 bytes. Never turn a shortened ID into a path.
     if re.fullmatch(r"[\w.-]{1,255}", st.run_id):
@@ -277,7 +283,7 @@ def _progress_message(
         title = display_text(intake.title, 80 if level == 0 else 32)
         task = f"🏭 {repo} · {title}" + (f" · {linked if level < 5 else pr}" if pr else "")
         header = f"[factory-notify] {display_text(event, 20)} · {task} · {view.summary}"
-        lines = [budget, *_location(st, execution, level >= 4)]
+        lines = [*budget_lines, *_location(st, execution, level >= 4)]
         if paused:
             lines.extend(_decision(st, level))
         elif event == "MERGED" and (sha := _merge_sha(st)):
@@ -288,8 +294,10 @@ def _progress_message(
         else:
             lines.append("按项目和上述标识在总览中核对运行目录")
         if report:
-            name = report.name if len(report.name) <= 100 else (
-                "escalation-report.md" if paused else "delivery-report.md"
+            name = (
+                report.name
+                if len(report.name) <= 100
+                else ("escalation-report.md" if paused else "delivery-report.md")
             )
             path = str(report) if level < 2 else name
             lines.append(f"Report: {_path_text(path)}")
@@ -335,13 +343,25 @@ def resolve_callback_caller(state: RunState, runner: AgentRunner) -> str | None:
 
 
 def render_and_send_callback(
-    store: RunStore, runner: AgentRunner, caller: str, event: str,
-    intake: IntakeSpec, state: RunState, repo_cfg: RepoConfig,
-    *, report_path: Path | None = None, is_cancelled: Callable[[], bool] | None = None,
+    store: RunStore,
+    runner: AgentRunner,
+    caller: str,
+    event: str,
+    intake: IntakeSpec,
+    state: RunState,
+    repo_cfg: RepoConfig,
+    *,
+    report_path: Path | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> bool:
     try:
         message = render_paseo_callback_message(
-            event, intake, state, store.run_dir, report_path=report_path, repo_cfg=repo_cfg,
+            event,
+            intake,
+            state,
+            store.run_dir,
+            report_path=report_path,
+            repo_cfg=repo_cfg,
         )
         if is_cancelled is not None and is_cancelled():
             return False
@@ -377,20 +397,36 @@ def notify_paseo_caller(
         log_notify_error(store, event, caller, exc)
         return False
     return render_and_send_callback(
-        store, runner, caller, event, intake, state, repo_cfg, report_path=report_path,
+        store,
+        runner,
+        caller,
+        event,
+        intake,
+        state,
+        repo_cfg,
+        report_path=report_path,
     )
 
 
 def finalize_run_reports_and_notify(
-    store: RunStore, repo_cfg: RepoConfig, intake: IntakeSpec, state: RunState,
-    runner: AgentRunner, *, config_path: Path | None = None,
+    store: RunStore,
+    repo_cfg: RepoConfig,
+    intake: IntakeSpec,
+    state: RunState,
+    runner: AgentRunner,
+    *,
+    config_path: Path | None = None,
 ) -> None:
     """Write delivery/escalation reports and dispatch desktop + Paseo callbacks."""
     if state.state == State.MERGED:
         report_path = write_report(
-            store.run_dir / "delivery-report.md", render_delivery_report(intake, state, repo_cfg=repo_cfg),
+            store.run_dir / "delivery-report.md",
+            render_delivery_report(intake, state, repo_cfg=repo_cfg),
         )
-        title, body = f"[factory:{repo_cfg.name}] 已合入 PR #{state.pr_number}", f"{intake.title} ({state.run_id})"
+        title, body = (
+            f"[factory:{repo_cfg.name}] 已合入 PR #{state.pr_number}",
+            f"{intake.title} ({state.run_id})",
+        )
     elif state.state in PAUSED_STATES:
         report_path = write_report(
             store.run_dir / "escalation-report.md",
@@ -398,12 +434,21 @@ def finalize_run_reports_and_notify(
         )
         esc = state.escalation
         title = f"[factory:{repo_cfg.name}] {state.state.value}"
-        body = f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
+        body = (
+            f"{esc.code}: {esc.reason}" if esc else (state.last_error_summary or state.state.value)
+        )
     else:
         return
     send_desktop_notification(title, body, enabled=repo_cfg.desktop_notify)
     notify_paseo_caller(
-        state.state.value, store=store, repo_cfg=repo_cfg, intake=intake,
-        state=state, runner=runner, report_path=report_path,
+        state.state.value,
+        store=store,
+        repo_cfg=repo_cfg,
+        intake=intake,
+        state=state,
+        runner=runner,
+        report_path=report_path,
     )
-    sync_caller_title(repo_cfg=repo_cfg, runner=runner, current_state=state, store=store, config_path=config_path)
+    sync_caller_title(
+        repo_cfg=repo_cfg, runner=runner, current_state=state, store=store, config_path=config_path
+    )

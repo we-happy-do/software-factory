@@ -198,7 +198,19 @@ class TestReviewOscillationEarlyStop(unittest.TestCase):
         st = _reviewing_state("sha-1")
         r1 = machine.on_review_done(
             st,
-            _outcome("sha-1", [_detail("fp-1", fid="F-10", file="./src/foo.py", category="validation", severity="P1", title="Missing nil check")]),
+            _outcome(
+                "sha-1",
+                [
+                    _detail(
+                        "fp-1",
+                        fid="F-10",
+                        file="./src/foo.py",
+                        category="validation",
+                        severity="P1",
+                        title="Missing nil check",
+                    )
+                ],
+            ),
             cfg,
         )
         self.assertEqual(r1.state, State.RESOLVING)
@@ -211,7 +223,19 @@ class TestReviewOscillationEarlyStop(unittest.TestCase):
 
         r2 = machine.on_review_done(
             r2_in,
-            _outcome("sha-2", [_detail("fp-2", fid="F-21", file="src/foo.py", category="Validation", severity="P1", title="Over-strict guard breaks empty list")]),
+            _outcome(
+                "sha-2",
+                [
+                    _detail(
+                        "fp-2",
+                        fid="F-21",
+                        file="src/foo.py",
+                        category="Validation",
+                        severity="P1",
+                        title="Over-strict guard breaks empty list",
+                    )
+                ],
+            ),
             cfg,
         )
         self.assertEqual(r2.state, State.WAITING_HUMAN)
@@ -224,14 +248,25 @@ class TestReviewOscillationEarlyStop(unittest.TestCase):
         assert r2.escalation is not None
         self.assertEqual(r2.escalation.code, "NEEDS_HUMAN")
         self.assertEqual(r2.escalation.paused_from_state, State.REVIEWING)
-        for token in ("src/foo.py", "validation", "sha-1", "sha-2", "F-10", "Missing nil check", "F-21", "Over-strict guard breaks empty list"):
+        for token in (
+            "src/foo.py",
+            "validation",
+            "sha-1",
+            "sha-2",
+            "F-10",
+            "Missing nil check",
+            "F-21",
+            "Over-strict guard breaks empty list",
+        ):
             self.assertIn(token, r2.escalation.reason)
         actions_text = "\n".join(r2.escalation.suggested_actions)
         self.assertIn("--note", actions_text)
         self.assertIn("--accept-review", actions_text)
 
         # Path 1: resume --note continues directly to RESOLVING (avoids same-SHA NO_PROGRESS), consumes budget
-        resumed_resolve = machine.apply_resume(r2, cfg, decision_note="Keep empty list allowed and guard None only")
+        resumed_resolve = machine.apply_resume(
+            r2, cfg, decision_note="Keep empty list allowed and guard None only"
+        )
         self.assertEqual(resumed_resolve.state, State.RESOLVING)
         self.assertEqual(resumed_resolve.budgets.review_rounds, 2)
         self.assertEqual(resumed_resolve.budgets.local_fix_rounds, 0)
@@ -241,13 +276,17 @@ class TestReviewOscillationEarlyStop(unittest.TestCase):
         tight_cfg = _cfg(max_review_rounds=1)
         with self.assertRaises(ValueError):
             machine.apply_resume(r2, tight_cfg, decision_note="Try again without extra rounds")
-        resumed_with_extra = machine.apply_resume(r2, tight_cfg, decision_note="Try again", extra_rounds=1)
+        resumed_with_extra = machine.apply_resume(
+            r2, tight_cfg, decision_note="Try again", extra_rounds=1
+        )
         self.assertEqual(resumed_with_extra.state, State.RESOLVING)
         self.assertEqual(resumed_with_extra.budgets.review_rounds, 2)
         self.assertEqual(resumed_with_extra.extra_budgets.review_rounds, 1)
 
         # Path 2: resume --accept-review enters CI_WAITING
-        accepted = machine.apply_resume(r2, cfg, decision_note="Verified trade-off is acceptable", accept_review=True)
+        accepted = machine.apply_resume(
+            r2, cfg, decision_note="Verified trade-off is acceptable", accept_review=True
+        )
         self.assertEqual(accepted.state, State.CI_WAITING)
         self.assertTrue(accepted.last_review_merge_allowed)
         self.assertEqual(accepted.last_review_head_sha, "sha-2")
@@ -398,7 +437,9 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         self.assertEqual(esc.last_review_blocking_details, [])
         self.assertFalse(esc.last_review_merge_allowed)
         with self.assertRaises(ValueError):
-            machine.apply_resume(esc, cfg, decision_note="Try waive partial snapshot", accept_review=True)
+            machine.apply_resume(
+                esc, cfg, decision_note="Try waive partial snapshot", accept_review=True
+            )
 
     def test_legacy_minimal_details_readable_but_rejected_by_accept_review(self) -> None:
         cfg = _cfg(max_review_rounds=1)
@@ -419,18 +460,24 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         self.assertEqual(esc.last_review_blocking_fps, ["fp-min"])
         self.assertEqual(esc.last_review_blocking_details, [])
         with self.assertRaises(ValueError):
-            machine.apply_resume(esc, cfg, decision_note="Try waive legacy minimal", accept_review=True)
+            machine.apply_resume(
+                esc, cfg, decision_note="Try waive legacy minimal", accept_review=True
+            )
 
         # Even if a legacy RunState loaded from disk contains partial details, accept-review rejects it
         for missing_field in ("id", "file", "category", "title"):
             partial_detail = _detail("fp-min", severity="P1")
             partial_detail[missing_field] = ""
-            raw = self._paused_budget_exhausted([_detail("fp-min", severity="P1")], sha="sha-min").to_dict()
+            raw = self._paused_budget_exhausted(
+                [_detail("fp-min", severity="P1")], sha="sha-min"
+            ).to_dict()
             raw["last_review_blocking_details"] = [partial_detail]
             loaded = RunState.from_dict(raw)
             self.assertEqual(loaded.last_review_blocking_details, [partial_detail])
             with self.assertRaises(ValueError):
-                machine.apply_resume(loaded, cfg, decision_note="Try waive incomplete detail", accept_review=True)
+                machine.apply_resume(
+                    loaded, cfg, decision_note="Try waive incomplete detail", accept_review=True
+                )
 
     def test_accept_review_rejects_all_invalid_conditions(self) -> None:
         cfg = _cfg(max_review_rounds=1)
@@ -442,9 +489,13 @@ class TestAcceptReviewWaiver(unittest.TestCase):
 
         # Mutex with --reverify / --extra-rounds
         with self.assertRaises(ValueError):
-            machine.apply_resume(valid_esc, cfg, decision_note="ok", reverify=True, accept_review=True)
+            machine.apply_resume(
+                valid_esc, cfg, decision_note="ok", reverify=True, accept_review=True
+            )
         with self.assertRaises(ValueError):
-            machine.apply_resume(valid_esc, cfg, decision_note="ok", extra_rounds=1, accept_review=True)
+            machine.apply_resume(
+                valid_esc, cfg, decision_note="ok", extra_rounds=1, accept_review=True
+            )
 
         # Active agent or pending dispatch
         with_active = copy.deepcopy(valid_esc)
@@ -507,14 +558,18 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         rev_st.last_review_head_sha = "sha-2"
         rev_st.last_review_blocking_fps = ["fp-1"]
         rev_st.last_review_blocking_details = [_detail("fp-1", severity="P1")]
-        ord_pause = machine.on_review_done(rev_st, None, cfg, needs_human_reason="Agent needs clarification")
+        ord_pause = machine.on_review_done(
+            rev_st, None, cfg, needs_human_reason="Agent needs clarification"
+        )
         with self.assertRaises(ValueError):
             machine.apply_resume(ord_pause, cfg, decision_note="ok", accept_review=True)
 
     def test_accept_review_allows_resolving_waiting_human_and_no_progress(self) -> None:
         cfg = _cfg(max_review_rounds=2)
         st = _reviewing_state("sha-1")
-        resolving = machine.on_review_done(st, _outcome("sha-1", [_detail("fp-1", severity="P1")]), cfg)
+        resolving = machine.on_review_done(
+            st, _outcome("sha-1", [_detail("fp-1", severity="P1")]), cfg
+        )
         paused = machine.on_resolve_done(
             resolving,
             CSRResolveOutcome(status="needs_human", summary="Need human decision"),
@@ -522,7 +577,9 @@ class TestAcceptReviewWaiver(unittest.TestCase):
             cfg,
         )
         self.assertEqual(paused.state, State.WAITING_HUMAN)
-        accepted = machine.apply_resume(paused, cfg, decision_note="Accepted as known trade-off", accept_review=True)
+        accepted = machine.apply_resume(
+            paused, cfg, decision_note="Accepted as known trade-off", accept_review=True
+        )
         self.assertEqual(accepted.state, State.CI_WAITING)
         self.assertTrue(accepted.last_review_merge_allowed)
         self.assertEqual(accepted.last_review_head_sha, "sha-1")
@@ -540,17 +597,30 @@ class TestAcceptReviewWaiver(unittest.TestCase):
             cfg,
         )
         self.assertEqual(no_prog.state, State.ESCALATED)
-        accepted_np = machine.apply_resume(no_prog, cfg, decision_note="Accept disputed P1", accept_review=True)
+        accepted_np = machine.apply_resume(
+            no_prog, cfg, decision_note="Accept disputed P1", accept_review=True
+        )
         self.assertEqual(accepted_np.state, State.CI_WAITING)
         self.assertTrue(accepted_np.last_review_merge_allowed)
 
     def test_accept_review_full_lifecycle_ci_merge_report_and_re_review_on_new_sha(self) -> None:
         cfg = _cfg(max_review_rounds=1)
         esc = self._paused_budget_exhausted(
-            [_detail("fp-1", fid="F-7", file="src/x.py", category="design", severity="P1", title="Minor coupling")],
+            [
+                _detail(
+                    "fp-1",
+                    fid="F-7",
+                    file="src/x.py",
+                    category="design",
+                    severity="P1",
+                    title="Minor coupling",
+                )
+            ],
             sha="sha-2",
         )
-        accepted = machine.apply_resume(esc, cfg, decision_note="Acceptable coupling for this slice", accept_review=True)
+        accepted = machine.apply_resume(
+            esc, cfg, decision_note="Acceptable coupling for this slice", accept_review=True
+        )
         self.assertEqual(accepted.state, State.CI_WAITING)
 
         # CI failure cannot merge and routes to CI_FIXING -> REVERIFYING -> new SHA invalidates waiver
@@ -561,7 +631,9 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         )
         self.assertEqual(ci_fail.state, State.CI_FIXING)
         reverify = machine.on_ci_fix_done(ci_fail, tree_fp="tree-new", status="completed")
-        re_review = machine.on_reverify_done(reverify, passed=True, repo_cfg=cfg, head_sha="sha-3", tree_sha="t3")
+        re_review = machine.on_reverify_done(
+            reverify, passed=True, repo_cfg=cfg, head_sha="sha-3", tree_sha="t3"
+        )
         self.assertEqual(re_review.state, State.REVIEWING)
         self.assertFalse(re_review.last_review_merge_allowed)
 
@@ -588,20 +660,23 @@ class TestAcceptReviewWaiver(unittest.TestCase):
         self.assertIn("sha-2", report)
         self.assertIn("fp-1", report)
 
-        clean = machine.on_merge_behind_rebased(merging, repo_cfg=cfg, head_sha="new", preserve_review=True)
+        clean = machine.on_merge_behind_rebased(
+            merging, repo_cfg=cfg, head_sha="new", preserve_review=True
+        )
         self.assertIsNone(clean.review_carryover_head_sha)
         done = machine.on_reverify_done(clean, passed=True, repo_cfg=cfg, head_sha="new")
         self.assertEqual(done.state, State.REVIEWING)
         self.assertFalse(done.last_review_merge_allowed)
 
-        # Conflict compensation behavior preserved after accepted review
-        conflict_esc = machine.escalate(merging, "MERGE_CONFLICT", "conflict", [], conflict_head_sha="sha-2")
-        self.assertIsNotNone(conflict_esc.pending_conflict_review_compensation)
+        # Merge conflict re-review invalidates prior approval and does not add automatic review budget
+        conflict_esc = machine.escalate(merging, "MERGE_CONFLICT", "conflict", [])
         resumed_rev = machine.apply_resume(conflict_esc, cfg, reverify=True)
-        re_reviewed = machine.on_reverify_done(resumed_rev, passed=True, repo_cfg=cfg, head_sha="sha-rebased", tree_sha="tr")
+        re_reviewed = machine.on_reverify_done(
+            resumed_rev, passed=True, repo_cfg=cfg, head_sha="sha-rebased", tree_sha="tr"
+        )
         self.assertEqual(re_reviewed.state, State.REVIEWING)
         self.assertFalse(re_reviewed.last_review_merge_allowed)
-        self.assertEqual(re_reviewed.conflict_review_compensations, 1)
+        self.assertEqual(re_reviewed.extra_budgets.review_rounds, 0)
 
     def test_cli_resume_accept_review_flag_and_decision_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -637,11 +712,29 @@ class TestAcceptReviewWaiver(unittest.TestCase):
                 patch.object(cli.caller_title, "sync_caller_title_transition", return_value=None),
             ):
                 # Empty decision file rejected
-                rc_empty = cli.main(["resume", "--run", str(run_dir), "--accept-review", "--decision-file", str(empty_dec)])
+                rc_empty = cli.main(
+                    [
+                        "resume",
+                        "--run",
+                        str(run_dir),
+                        "--accept-review",
+                        "--decision-file",
+                        str(empty_dec),
+                    ]
+                )
                 self.assertNotEqual(rc_empty, 0)
 
                 # Valid decision file succeeds
-                rc_ok = cli.main(["resume", "--run", str(run_dir), "--accept-review", "--decision-file", str(dec_file)])
+                rc_ok = cli.main(
+                    [
+                        "resume",
+                        "--run",
+                        str(run_dir),
+                        "--accept-review",
+                        "--decision-file",
+                        str(dec_file),
+                    ]
+                )
                 self.assertEqual(rc_ok, 0)
 
             saved = store.load_state()
@@ -684,7 +777,9 @@ class TestAcceptReviewWaiver(unittest.TestCase):
             def get_ci_status(self, _wt: Path, _pr: int, head_sha: str) -> CIStatus:
                 return CIStatus(head_sha=head_sha, state=self.ci_state, summary=self.ci_state)
 
-            def merge_pr(self, _wt: Path, _pr: int, _method: str, _delete: bool, *, expected_head_sha: str) -> str:
+            def merge_pr(
+                self, _wt: Path, _pr: int, _method: str, _delete: bool, *, expected_head_sha: str
+            ) -> str:
                 self.merged_called = True
                 return f"merged-{expected_head_sha}"
 
@@ -721,10 +816,20 @@ class TestAcceptReviewWaiver(unittest.TestCase):
                 )
                 with (
                     patch.object(engine_merge, "git_stdout", side_effect=[(0, ""), (1, "")]),
-                    patch.object(engine_merge.git_ops, "current_head_sha", return_value="sha-merge"),
-                    patch.object(engine_merge.git_ops, "current_head_tree", return_value="tree-merge"),
-                    patch.object(engine_merge, "_run_gates_and_redlines", return_value=(True, "", [], None)),
-                    patch.object(engine_merge, "fetch_and_check_base_included", return_value=(True, "base-sha", "origin/main")),
+                    patch.object(
+                        engine_merge.git_ops, "current_head_sha", return_value="sha-merge"
+                    ),
+                    patch.object(
+                        engine_merge.git_ops, "current_head_tree", return_value="tree-merge"
+                    ),
+                    patch.object(
+                        engine_merge, "_run_gates_and_redlines", return_value=(True, "", [], None)
+                    ),
+                    patch.object(
+                        engine_merge,
+                        "fetch_and_check_base_included",
+                        return_value=(True, "base-sha", "origin/main"),
+                    ),
                 ):
                     res = engine_merge._execute_merging_under_lock(ctx, root, "main", merging)
                 return res, scm

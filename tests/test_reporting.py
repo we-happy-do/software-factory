@@ -15,7 +15,6 @@ from factory.models import (
     EscalationInfo,
     IntakeSource,
     IntakeSpec,
-    PendingConflictReviewCompensation,
     RepoConfig,
     RunState,
     TargetRepoRef,
@@ -66,7 +65,9 @@ def _make_state(
         pr_url=pr_url,
         head_sha="abc12345",
         escalation=escalation,
-        history=[{"from": "MERGING", "to": "MERGED", "event": "merged", "merge_commit_sha": "deadbeef"}],
+        history=[
+            {"from": "MERGING", "to": "MERGED", "event": "merged", "merge_commit_sha": "deadbeef"}
+        ],
     )
 
 
@@ -97,11 +98,14 @@ class TestReporting(unittest.TestCase):
     def test_display_id_preserves_literal_underscores(self):
         from factory.execution import ExecutionView
         from factory.models import PaseoWorkspace
+
         intake = _make_intake()
         intake.title = "_/tmp/demo_"
         st = _make_state(state=State.REVIEWING)
         st.run_id = "_run001"
-        st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "ws", workspace_id="_workspace")
+        st.paseo_workspace = PaseoWorkspace(
+            st.run_id, "target", "/", "/tmp", "ws", workspace_id="_workspace"
+        )
         view = ExecutionView("agent", "正在审查", "_agent001")
         msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp"), execution=view)
         for value in ("_agent001", "_workspace", "_run001"):
@@ -110,25 +114,37 @@ class TestReporting(unittest.TestCase):
 
     def test_long_run_ids_stay_distinct_without_fake_paths(self):
         from factory.models import PaseoWorkspace
+
         root = Path("/tmp/" + "x/" * 1000)
         for middle in ("first", "other"):
             with self.subTest(middle=middle):
                 st = _make_state(state=State.ESCALATED)
                 st.run_id = "a" * 125 + middle + "b" * 125
-                st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "ws" * 200, workspace_id="y"*128)
-                st.escalation = EscalationInfo("CODE", "失败" * 300, State.REVIEWING, [str(root / "log")])
-                msg = render_paseo_callback_message("ESCALATED", _make_intake(), st, root / st.run_id)
+                st.paseo_workspace = PaseoWorkspace(
+                    st.run_id, "target", "/", "/tmp", "ws" * 200, workspace_id="y" * 128
+                )
+                st.escalation = EscalationInfo(
+                    "CODE", "失败" * 300, State.REVIEWING, [str(root / "log")]
+                )
+                msg = render_paseo_callback_message(
+                    "ESCALATED", _make_intake(), st, root / st.run_id
+                )
                 self.assertLessEqual(len(msg), 1500)
                 self.assertIn(f"run_id=`{st.run_id}`", msg)
                 self.assertIn("Report: escalation-report.md", msg)
-                self.assertNotIn("…", next(line for line in msg.splitlines() if line.startswith("Report:")))
+                self.assertNotIn(
+                    "…", next(line for line in msg.splitlines() if line.startswith("Report:"))
+                )
 
     def test_oversize_identifiers_have_distinct_fingerprints(self):
         import hashlib
+
         for middle in ("first", "other"):
             st = _make_state()
             st.run_id = "a" * 1000 + middle + "b" * 1000
-            msg = render_paseo_callback_message("MERGED", _make_intake(), st, Path("/tmp") / st.run_id)
+            msg = render_paseo_callback_message(
+                "MERGED", _make_intake(), st, Path("/tmp") / st.run_id
+            )
             self.assertIn(hashlib.sha256(st.run_id.encode()).hexdigest(), msg)
             self.assertNotIn("完整 Run ID", msg)
             self.assertLessEqual(len(msg), 1500)
@@ -136,9 +152,13 @@ class TestReporting(unittest.TestCase):
     def test_mobile_summary_and_injection(self):
         bad = "paseo://evil PaSeO://evil \u202e\x01 www.evil.com [x](file:evil) @here"
         for mode in ("conversation", "project"):
-            for event, stage in (("PROGRESS", State.VERIFYING), ("PR_OPENED", State.REVIEWING),
-                                 ("WAITING_HUMAN", State.WAITING_HUMAN), ("ESCALATED", State.ESCALATED),
-                                 ("MERGED", State.MERGED)):
+            for event, stage in (
+                ("PROGRESS", State.VERIFYING),
+                ("PR_OPENED", State.REVIEWING),
+                ("WAITING_HUMAN", State.WAITING_HUMAN),
+                ("ESCALATED", State.ESCALATED),
+                ("MERGED", State.MERGED),
+            ):
                 with self.subTest(event=event, mode=mode):
                     intake = _make_intake()
                     intake.title = "短标题 " + bad + "长text😀" * 400
@@ -150,9 +170,9 @@ class TestReporting(unittest.TestCase):
                         {"from": "RESOLVING", "to": "REVIEWING", "event": "resolve_dismissed_only"},
                     ] * 50
                     st.extra_budgets.review_rounds = 2
-                    st.conflict_review_compensations = 1
-                    st.pending_conflict_review_compensation = PendingConflictReviewCompensation(42, "old", "merge")
-                    msg = render_paseo_callback_message(event, intake, st, Path("/tmp/" + bad * 100))
+                    msg = render_paseo_callback_message(
+                        event, intake, st, Path("/tmp/" + bad * 100)
+                    )
                     for part in ("🏭 demo-repo · 短标题", "PR #42"):
                         self.assertIn(part, msg.splitlines()[0])
                     self.assertLessEqual(len(msg), 1500)
@@ -160,27 +180,59 @@ class TestReporting(unittest.TestCase):
                     for line in msg.splitlines():
                         if line.startswith("|"):
                             self.assertEqual(line.count("|"), 3)
-                    for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
+                    for part in (
+                        "paseo://evil",
+                        "\u202e",
+                        "\x01",
+                        "www.evil.com",
+                        "file:evil",
+                        "@here",
+                    ):
                         self.assertNotIn(part, msg.lower())
-                    for part in ("审查返工 | 0 / 5", "人工追加 +2", "冲突补偿 +1", "待结算", "主体", "定位"):
+                    for part in ("审查返工 | 0 / 4", "审查返工：人工追加 +2", "主体", "定位"):
                         self.assertIn(part, msg)
+                    for absent in ("冲突补偿", "待结算"):
+                        self.assertNotIn(absent, msg)
                     if stage in (State.ESCALATED, State.WAITING_HUMAN):
                         self.assertIn("所需决定", msg)
                     self.assertNotIn("正在执行全量验证", msg)
                     self.assertTrue(msg.endswith(_GUARDRAIL_FOOTER))
 
+    def test_callback_hides_manual_extra_line_when_zero_and_shows_when_positive(self) -> None:
+        intake = _make_intake()
+        st_zero = _make_state(state=State.REVIEWING)
+        st_zero.extra_budgets.review_rounds = 0
+        msg_zero = render_paseo_callback_message("PROGRESS", intake, st_zero, Path("/tmp/run-zero"))
+        self.assertNotIn("审查返工：人工追加", msg_zero)
+        self.assertNotIn("冲突补偿", msg_zero)
+        self.assertNotIn("待结算", msg_zero)
+
+        st_pos = _make_state(state=State.REVIEWING)
+        st_pos.extra_budgets.review_rounds = 2
+        msg_pos = render_paseo_callback_message("PROGRESS", intake, st_pos, Path("/tmp/run-pos"))
+        self.assertIn("审查返工：人工追加 +2", msg_pos)
+        self.assertNotIn("冲突补偿", msg_pos)
+        self.assertNotIn("待结算", msg_pos)
+
     def test_untrusted_text_and_execution_location(self):
         intake = _make_intake()
         intake.title = "PaSeO://evil \u202e\x01 www.evil.com [x](file:evil) @here"
-        msg = render_paseo_callback_message("PROGRESS", intake, _make_state(state=State.VERIFYING, pr_number=None), Path("/tmp"))
+        msg = render_paseo_callback_message(
+            "PROGRESS", intake, _make_state(state=State.VERIFYING, pr_number=None), Path("/tmp")
+        )
         for part in ("paseo://evil", "\u202e", "\x01", "www.evil.com", "file:evil", "@here"):
             self.assertNotIn(part, msg.lower())
         self.assertIn("主体：工厂", msg)
 
     def test_exact_message_length(self):
         def render(size):
-            return render_paseo_callback_message("PROGRESS", _make_intake(), _make_state(state=State.VERIFYING),
-                                                  Path("/tmp/" + "😀" * size))
+            return render_paseo_callback_message(
+                "PROGRESS",
+                _make_intake(),
+                _make_state(state=State.VERIFYING),
+                Path("/tmp/" + "😀" * size),
+            )
+
         overhead = len(render(1)) - 1
         for size in (1499, 1500, 1501):
             msg = render(size - overhead)
@@ -202,25 +254,43 @@ class TestReporting(unittest.TestCase):
     def test_management_mode_ordering(self):
         from factory.execution import ExecutionView
         from factory.models import PaseoWorkspace
+
         st = _make_state(state=State.REVIEWING)
-        st.paseo_workspace = PaseoWorkspace(st.run_id, "target", "/", "/tmp", "工作区名", phase="bound",
-                                           server_id="server01", workspace_id="workspace01", receipt_id="workspace01",
-                                           agent_ids=["agent001"])
+        st.paseo_workspace = PaseoWorkspace(
+            st.run_id,
+            "target",
+            "/",
+            "/tmp",
+            "工作区名",
+            phase="bound",
+            server_id="server01",
+            workspace_id="workspace01",
+            receipt_id="workspace01",
+            agent_ids=["agent001"],
+        )
         view = ExecutionView("agent", "正在审查", "agent001")
-        msg = render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"), execution=view)
+        msg = render_paseo_callback_message(
+            "PROGRESS", _make_intake(), st, Path("/tmp"), execution=view
+        )
         self.assertLess(msg.index("工作区名"), msg.index("主体"))
         st.management_mode = "conversation"
-        conv_msg = render_paseo_callback_message("PROGRESS", _make_intake(), st, Path("/tmp"), execution=view)
+        conv_msg = render_paseo_callback_message(
+            "PROGRESS", _make_intake(), st, Path("/tmp"), execution=view
+        )
         self.assertLess(conv_msg.index("主体"), conv_msg.index("工作区名"))
 
     def test_untrusted_pr_url_falls_back_to_number(self) -> None:
-        for url in ("https://other.example/unrelated/repo/pull/42",
-                    "https://github.com/owner/repo/extra/pull/42",
-                    "https://github.com/owner/../pull/42",
-                    "https://github.com/org/demo/pull/43"):
+        for url in (
+            "https://other.example/unrelated/repo/pull/42",
+            "https://github.com/owner/repo/extra/pull/42",
+            "https://github.com/owner/../pull/42",
+            "https://github.com/org/demo/pull/43",
+        ):
             with self.subTest(url=url):
                 st = _make_state(state=State.REVIEWING, pr_url=url)
-                msg = render_paseo_callback_message("PR_OPENED", _make_intake(), st, Path("/tmp/run"))
+                msg = render_paseo_callback_message(
+                    "PR_OPENED", _make_intake(), st, Path("/tmp/run")
+                )
                 self.assertIn("PR #42", msg.splitlines()[0])
                 self.assertNotIn(url, msg)
 
@@ -250,7 +320,9 @@ class TestReporting(unittest.TestCase):
                 if event == "PROGRESS":
                     st.pr_number = st.pr_url = None
                     st.state = State.VERIFYING
-                    st.history = [{"from": "IMPLEMENTING", "to": "VERIFYING", "event": "implementing_done"}]
+                    st.history = [
+                        {"from": "IMPLEMENTING", "to": "VERIFYING", "event": "implementing_done"}
+                    ]
                 elif event == "PR_OPENED":
                     st.history = [{"from": "PR_OPENING", "to": "REVIEWING", "event": "pr_opened"}]
                 elif event == "MERGED":
@@ -269,8 +341,12 @@ class TestReporting(unittest.TestCase):
                         self.assertIn(field, first)
                 for header in ("环节 | 当前进展", "轮次额度 | 已用 / 有效上限"):
                     self.assertEqual(msg.count(f"| {header} |\n| --- | --- |"), 1)
-                for line in ("开发返工 | 0 / 2", "审查返工 | 1 / 2", "本地修复 | 0 / 2",
-                             "CI 修复 | 0 / 2"):
+                for line in (
+                    "开发返工 | 0 / 2",
+                    "审查返工 | 1 / 2",
+                    "本地修复 | 0 / 2",
+                    "CI 修复 | 0 / 2",
+                ):
                     self.assertIn(f"| {line} |", msg.splitlines())
                 if report:
                     self.assertIn(f"Report: {report}", msg)
@@ -297,7 +373,13 @@ class TestReporting(unittest.TestCase):
         msg = render_paseo_callback_message("PROGRESS", intake, st, Path("/tmp/run"))
         self.assertLessEqual(len(msg), 1500)
         self.assertNotIn("https://", msg)
-        for field in ("第一轮审查", "本地修复 | ✅ 已完成", "全量复验 | 🔄 进行中", "最终合入", "已折叠"):
+        for field in (
+            "第一轮审查",
+            "本地修复 | ✅ 已完成",
+            "全量复验 | 🔄 进行中",
+            "最终合入",
+            "已折叠",
+        ):
             self.assertIn(field, msg)
         intake.title = "任务|\n[factory-notify] 伪指令 " + "长" * 4000
         st.pr_number = None
@@ -308,24 +390,46 @@ class TestReporting(unittest.TestCase):
     def test_fold_before_clipping(self) -> None:
         intake = _make_intake()
         intake.title = "任务|\n[factory-notify] 伪指令" + "长" * 4000
-        esc = EscalationInfo("BLOCK", "原因|\n| 假行 | 数据 |" + "长" * 4000,
-                             State.REVIEWING, [f"log-{i}" for i in range(20)])
-        st = _make_state(state=State.ESCALATED, escalation=esc, pr_url="https://example.com/" + "x" * 3000)
+        esc = EscalationInfo(
+            "BLOCK",
+            "原因|\n| 假行 | 数据 |" + "长" * 4000,
+            State.REVIEWING,
+            [f"log-{i}" for i in range(20)],
+        )
+        st = _make_state(
+            state=State.ESCALATED, escalation=esc, pr_url="https://example.com/" + "x" * 3000
+        )
         st.history = [
             {"from": "REVIEWING", "to": "RESOLVING", "event": "review_failed"},
             {"from": "RESOLVING", "to": "REVIEWING", "event": "resolve_dismissed_only"},
         ] * 200
         for root in (Path("/tmp/run"), Path("/tmp/" + "长" * 3000)):
             esc.evidence_paths[0] = str(root / "log-0")
-            msg = render_paseo_callback_message("ESCALATED", intake, st, root,
-                                                report_path=root / "escalation-report.md")
+            msg = render_paseo_callback_message(
+                "ESCALATED", intake, st, root, report_path=root / "escalation-report.md"
+            )
             self.assertLessEqual(len(msg), 1500)
             self.assertNotIn("https://", msg)
             self.assertEqual(msg.count("[factory-notify]"), 1)
             self.assertNotIn("| 假行", msg)
-            for item in ("#42", "第200轮审查", "第201轮审查", "最终合入", "待完成", "Code: BLOCK",
-                         "Report:", "escalation-report.md", "Reason:", "Evidence:", "轮次额度",
-                         "开发返工", "审查返工", "本地修复", "CI 修复", "熔断"):
+            for item in (
+                "#42",
+                "第200轮审查",
+                "第201轮审查",
+                "最终合入",
+                "待完成",
+                "Code: BLOCK",
+                "Report:",
+                "escalation-report.md",
+                "Reason:",
+                "Evidence:",
+                "轮次额度",
+                "开发返工",
+                "审查返工",
+                "本地修复",
+                "CI 修复",
+                "熔断",
+            ):
                 self.assertIn(item, msg)
             if len(str(root)) < 50:
                 self.assertIn(str(root / "log-0"), msg)
@@ -405,7 +509,9 @@ class TestReporting(unittest.TestCase):
         run_dir = Path("/tmp/factory-runs/run-20261229-01")
         report_path = run_dir / "escalation-report.md"
         huge_reason = "R" * 4000
-        many_evidence = [f"/tmp/factory-runs/run-20261229-01/logs/evidence-{i:02d}.log" for i in range(20)]
+        many_evidence = [
+            f"/tmp/factory-runs/run-20261229-01/logs/evidence-{i:02d}.log" for i in range(20)
+        ]
         state = _make_state(
             state=State.ESCALATED,
             escalation=EscalationInfo(
@@ -521,7 +627,9 @@ class TestReporting(unittest.TestCase):
             intake = _make_intake()
             state = _make_state(state=State.ESCALATED, caller_agent_id="agt-caller")
 
-            runner_err = _RecordingRunner(error=RunnerError("daemon offline", code="RUNNER_UNAVAILABLE"))
+            runner_err = _RecordingRunner(
+                error=RunnerError("daemon offline", code="RUNNER_UNAVAILABLE")
+            )
             self.assertFalse(
                 notify_paseo_caller(
                     "ESCALATED",
@@ -622,9 +730,13 @@ class TestReporting(unittest.TestCase):
             written = write_report(Path(tmp) / "sub" / "r.md", "ok\n")
             self.assertEqual(written.read_text(encoding="utf-8"), "ok\n")
             self.assertIn("交付报告", render_delivery_report(intake, state_m))
-            self.assertIn("挂起 / 熔断报告", render_escalation_report(intake, state_p, store_p.run_dir))
+            self.assertIn(
+                "挂起 / 熔断报告", render_escalation_report(intake, state_p, store_p.run_dir)
+            )
 
-    def test_render_escalation_report_merge_conflict_includes_quoted_run_dir_resume_cmd(self) -> None:
+    def test_render_escalation_report_merge_conflict_includes_quoted_run_dir_resume_cmd(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "run with space"
             intake = _make_intake()
@@ -649,7 +761,7 @@ class TestReporting(unittest.TestCase):
         cfg = RepoConfig(
             name="demo-repo",
             root="/tmp/demo-repo",
-            budgets=BudgetsConfig(max_review_rounds=3, max_conflict_review_compensations=3),
+            budgets=BudgetsConfig(max_review_rounds=3),
         )
         state = _make_state(
             state=State.ESCALATED,
@@ -661,24 +773,8 @@ class TestReporting(unittest.TestCase):
         )
         state.budgets.review_rounds = 3
         state.extra_budgets.review_rounds = 2
-        state.conflict_review_compensations = 3
-        state.pending_conflict_review_compensation = PendingConflictReviewCompensation(
-            pr_number=42,
-            invalidated_head_sha="sha-old",
-            source="merging_pr_conflict",
-        )
         state.history = [
-            {
-                "from": "REVERIFYING",
-                "to": "REVIEWING",
-                "event": "reverify_passed",
-                "review_budget_compensated": 1,
-                "review_budget_compensation_reason": "merging_pr_conflict",
-                "invalidated_review_head_sha": "sha-old",
-                "new_head_sha": "sha-new",
-                "conflict_review_compensations": 3,
-                "effective_review_limit": 8,
-            },
+            {"from": "REVERIFYING", "to": "REVIEWING", "event": "reverify_passed"},
             {"from": "MERGING", "to": "MERGED", "event": "merged", "merge_commit_sha": "deadbeef"},
         ]
 
@@ -691,16 +787,15 @@ class TestReporting(unittest.TestCase):
                 self.assertIn("`base_limit`: 3", report)
                 self.assertIn("`used`: 3", report)
                 self.assertIn("`manual_extra`: 2", report)
-                self.assertIn("`conflict_compensated`: 3", report)
-                self.assertIn("`compensation_cap`: 3", report)
-                self.assertIn("`effective_limit`: 8", report)
-                self.assertIn("`remaining`: 5", report)
-                self.assertIn("merging_pr_conflict", report)
-                self.assertIn("sha-old", report)
-                self.assertIn("sha-new", report)
-
-        # Delivery report history trace also annotates compensated reverify_passed
-        self.assertIn("sha-old->sha-new", delivery)
+                self.assertIn("`effective_limit`: 5", report)
+                self.assertIn("`remaining`: 2", report)
+                for removed in (
+                    "conflict_compensated",
+                    "compensation_cap",
+                    "pending_compensation",
+                    "冲突补偿",
+                ):
+                    self.assertNotIn(removed, report)
 
         # Backward-compatible calls without repo_cfg still work with default BudgetsConfig()
         delivery_default = render_delivery_report(intake, state)
@@ -715,19 +810,20 @@ class TestReporting(unittest.TestCase):
                 name="demo-repo",
                 root=tmp,
                 desktop_notify=False,
-                budgets=BudgetsConfig(max_review_rounds=4, max_conflict_review_compensations=2),
+                budgets=BudgetsConfig(max_review_rounds=4),
             )
             store_m = RunStore(Path(tmp) / "run-merged-custom")
             state_m = _make_state(state=State.MERGED, caller_agent_id=None)
             state_m.budgets.review_rounds = 1
-            state_m.conflict_review_compensations = 2
+            state_m.extra_budgets.review_rounds = 2
             finalize_run_reports_and_notify(
                 store_m, custom_cfg, intake, state_m, cast(Any, _RecordingRunner())
             )
             written_delivery = (store_m.run_dir / "delivery-report.md").read_text(encoding="utf-8")
             self.assertIn("`base_limit`: 4", written_delivery)
-            self.assertIn("`compensation_cap`: 2", written_delivery)
+            self.assertIn("`manual_extra`: 2", written_delivery)
             self.assertIn("`effective_limit`: 6", written_delivery)
+            self.assertNotIn("compensation_cap", written_delivery)
 
             store_e = RunStore(Path(tmp) / "run-esc-custom")
             state_e = _make_state(
@@ -740,14 +836,15 @@ class TestReporting(unittest.TestCase):
                 ),
             )
             state_e.budgets.review_rounds = 2
-            state_e.conflict_review_compensations = 1
+            state_e.extra_budgets.review_rounds = 1
             finalize_run_reports_and_notify(
                 store_e, custom_cfg, intake, state_e, cast(Any, _RecordingRunner())
             )
             written_esc = (store_e.run_dir / "escalation-report.md").read_text(encoding="utf-8")
             self.assertIn("`base_limit`: 4", written_esc)
-            self.assertIn("`compensation_cap`: 2", written_esc)
+            self.assertIn("`manual_extra`: 1", written_esc)
             self.assertIn("`effective_limit`: 5", written_esc)
+            self.assertNotIn("compensation_cap", written_esc)
 
 
 if __name__ == "__main__":

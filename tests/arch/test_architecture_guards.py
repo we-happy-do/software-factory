@@ -25,6 +25,7 @@ MODULE_LAYERS: dict[str, str] = {
     # L0: Root package, pure domain models, state enum/transitions, Runner & SCM Protocols
     "factory": "L0",
     "factory.model_base": "L0",
+    "factory.config_models": "L0",
     "factory.models": "L0",
     "factory.runner_config": "L0",
     "factory.queue_models": "L0",
@@ -45,6 +46,8 @@ MODULE_LAYERS: dict[str, str] = {
     "factory.notify": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/network/env mutation)
     "factory.machine": "L2",
+    "factory.machine_core": "L2",
+    "factory.machine_post_pr": "L2",
     "factory.review_budget": "L2",
     "factory.progress": "L2",
     "factory.execution": "L2",
@@ -125,8 +128,12 @@ PURE_FORBIDDEN_IO_METHODS: frozenset[str] = frozenset(
     }
 )
 
-ENV_MUTATION_METHODS: frozenset[str] = frozenset({"update", "pop", "popitem", "setdefault", "clear"})
-SUBPROCESS_CALL_NAMES: frozenset[str] = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+ENV_MUTATION_METHODS: frozenset[str] = frozenset(
+    {"update", "pop", "popitem", "setdefault", "clear"}
+)
+SUBPROCESS_CALL_NAMES: frozenset[str] = frozenset(
+    {"run", "Popen", "call", "check_call", "check_output"}
+)
 FILE_READ_METHODS: frozenset[str] = frozenset({"read_text", "read_bytes", "open"})
 
 ESCAPE_HATCH_RE = re.compile(
@@ -341,7 +348,9 @@ def check_purity_source(mod: str, rel: str, src: str) -> list[str]:
 
 def _matches_cli_string(val: str, binary: str) -> bool:
     stripped = val.strip()
-    return stripped == binary or stripped.startswith(f"{binary} ") or stripped.endswith(f"/{binary}")
+    return (
+        stripped == binary or stripped.startswith(f"{binary} ") or stripped.endswith(f"/{binary}")
+    )
 
 
 def _first_const_str(seq: ast.List | ast.Tuple) -> str | None:
@@ -354,7 +363,13 @@ def _first_const_str(seq: ast.List | ast.Tuple) -> str | None:
 
 
 def check_cli_confinement_source(
-    rel: str, src: str, *, binary: str, allowed_rel: str, arch_code: str, check_dangerous: bool = False
+    rel: str,
+    src: str,
+    *,
+    binary: str,
+    allowed_rel: str,
+    arch_code: str,
+    check_dangerous: bool = False,
 ) -> list[str]:
     """Check that subprocess/CLI invocations of `binary` are confined to `allowed_rel`."""
     violations: list[str] = []
@@ -409,7 +424,11 @@ def check_cli_confinement_source(
                         kw.value for kw in node.keywords if kw.arg in {"cmd", "args"}
                     ]
                     for arg in candidate_args:
-                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _matches_cli_string(arg.value, binary):
+                        if (
+                            isinstance(arg, ast.Constant)
+                            and isinstance(arg.value, str)
+                            and _matches_cli_string(arg.value, binary)
+                        ):
                             violations.append(
                                 f"[{arch_code}] {rel}:{node.lineno} 直接调用或探测 `{binary}` CLI。"
                                 f"根因：`{binary}` 调用必须严格隔离；替代路径：委派给 `{allowed_rel}`。"
@@ -434,7 +453,11 @@ def check_cli_confinement_source(
                         "根因：存在命令注入风险；替代路径：改用 `factory/cmd_runner.py` 参数列表子进程封装（shell=False）。"
                     )
                 for kw in node.keywords:
-                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    if (
+                        kw.arg == "shell"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ):
                         violations.append(
                             f"[{arch_code}] {rel}:{node.lineno} 禁止 `shell=True`。"
                             "根因：存在命令注入风险；替代路径：传递参数列表并使用默认 shell=False。"
@@ -453,7 +476,9 @@ def _is_secret_filename_literal(value: str) -> bool:
     for seg in parts:
         if SECRET_SEGMENT_RE.match(seg):
             lower = seg.lower()
-            if lower.startswith(".env.") and any(lower.endswith(sfx) for sfx in ALLOWED_ENV_TEMPLATE_SUFFIXES):
+            if lower.startswith(".env.") and any(
+                lower.endswith(sfx) for sfx in ALLOWED_ENV_TEMPLATE_SUFFIXES
+            ):
                 continue
             return True
     return False
@@ -479,7 +504,11 @@ def check_secret_file_reads_source(rel: str, src: str) -> list[str]:
 
         for expr in target_exprs:
             for sub in ast.walk(expr):
-                if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _is_secret_filename_literal(sub.value):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and _is_secret_filename_literal(sub.value)
+                ):
                     violations.append(
                         f"[ARCH-007] {rel}:{node.lineno} 检测到硬编码读取敏感文件 `{sub.value}`。"
                         "根因：密钥红线严禁读取或复制 .env*（非 .example/.sample）或 .config.json；"
@@ -705,24 +734,27 @@ class TestArchitectureGuards(unittest.TestCase):
             True,
             "[ARCH-008] defaults.csr.auto_resolve 须默认配置为布尔值 true。",
         )
-        self.assertIsInstance(defaults.get("whiteboard"), dict, "[ARCH-008] defaults.whiteboard 必须为对象。")
-        self.assertEqual(defaults["whiteboard"].get("theme"), "dark", "[ARCH-008] 白板默认主题须为 dark。")
-        defaults_budgets = defaults["budgets"]
-        self.assertIsInstance(defaults_budgets, dict, "[ARCH-008] defaults.budgets 必须为 JSON 对象。")
-        max_comp = defaults_budgets.get("max_conflict_review_compensations")
-        self.assertFalse(
-            isinstance(max_comp, bool) or not isinstance(max_comp, int),
-            "[ARCH-008] defaults.budgets.max_conflict_review_compensations 必须为非布尔整数。",
+        self.assertIsInstance(
+            defaults.get("whiteboard"), dict, "[ARCH-008] defaults.whiteboard 必须为对象。"
         )
         self.assertEqual(
-            max_comp,
-            3,
-            "[ARCH-008] defaults.budgets.max_conflict_review_compensations 默认须为 3。",
+            defaults["whiteboard"].get("theme"), "dark", "[ARCH-008] 白板默认主题须为 dark。"
+        )
+        defaults_budgets = defaults["budgets"]
+        self.assertIsInstance(
+            defaults_budgets, dict, "[ARCH-008] defaults.budgets 必须为 JSON 对象。"
+        )
+        self.assertNotIn(
+            "max_conflict_review_compensations",
+            defaults_budgets,
+            "[ARCH-008] defaults.budgets 不得包含已移除的 `max_conflict_review_compensations`。",
         )
         runner_cfg = defaults["runner"]
         self.assertIsInstance(runner_cfg, dict, "[ARCH-008] defaults.runner 必须为 JSON 对象。")
         provider_modes = runner_cfg.get("provider_modes", {})
-        self.assertIsInstance(provider_modes, dict, "[ARCH-008] defaults.runner.provider_modes 必须为 JSON 对象。")
+        self.assertIsInstance(
+            provider_modes, dict, "[ARCH-008] defaults.runner.provider_modes 必须为 JSON 对象。"
+        )
         for prov, mode_val in provider_modes.items():
             self.assertIsInstance(mode_val, str, f"[ARCH-008] provider_modes.{prov} 须为字符串。")
             self.assertFalse(
@@ -737,7 +769,9 @@ class TestArchitectureGuards(unittest.TestCase):
         for stage_name, ov in (runner_cfg.get("stage_overrides") or {}).items():
             if isinstance(ov, dict) and ov.get("mode") is not None:
                 mode_val = ov["mode"]
-                self.assertIsInstance(mode_val, str, f"[ARCH-008] stage_overrides.{stage_name}.mode 须为字符串。")
+                self.assertIsInstance(
+                    mode_val, str, f"[ARCH-008] stage_overrides.{stage_name}.mode 须为字符串。"
+                )
                 self.assertFalse(
                     not mode_val or any(ch.isspace() for ch in mode_val),
                     f"[ARCH-008] stage_overrides.{stage_name}.mode={mode_val!r} 须为不含空白的 mode ID。",
@@ -800,7 +834,13 @@ class TestArchitectureGuards(unittest.TestCase):
         for repo_name in ("traceboard", "code-swarm-review", "software-factory"):
             self.assertIn(repo_name, repos, f"[ARCH-008] repos 缺少目标仓条目 `{repo_name}`。")
             entry = repos[repo_name]
-            for field in ("root", "workspace_setup", "command_env_template_files", "commands", "ui_evidence"):
+            for field in (
+                "root",
+                "workspace_setup",
+                "command_env_template_files",
+                "commands",
+                "ui_evidence",
+            ):
                 self.assertIn(field, entry, f"[ARCH-008] repos.{repo_name} 缺少字段 `{field}`。")
             for tpl in entry["command_env_template_files"]:
                 self.assertFalse(
