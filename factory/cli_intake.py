@@ -402,7 +402,7 @@ def _cmd_freeze(args: argparse.Namespace) -> dict[str, Any]:
                 str(design_dest), True, args.frozen_by, now, diagram_paths=diagram_paths
             )
             store.save_intake(intake)
-            store.save_state(next_state)
+        store.save_state(next_state)
     out: dict[str, Any] = {
         "ok": True,
         "run_id": next_state.run_id,

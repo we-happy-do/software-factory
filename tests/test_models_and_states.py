@@ -1017,6 +1017,23 @@ class TestModelsAndProtocols(unittest.TestCase):
             self.assertFalse(hasattr(loaded, removed))
             self.assertNotIn(removed, loaded.to_dict())
 
+    def test_runner_config_does_not_redefine_models_dataclasses(self) -> None:
+        from factory import runner_config
+
+        for duplicate in (
+            "StageResult",
+            "CSRReviewOutcome",
+            "CSRResolveOutcome",
+            "PRSnapshot",
+            "CIStatus",
+            "AgentLaunchSpec",
+            "AgentStatus",
+        ):
+            self.assertFalse(
+                hasattr(runner_config, duplicate),
+                f"factory.runner_config should not duplicate {duplicate} from factory.models",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

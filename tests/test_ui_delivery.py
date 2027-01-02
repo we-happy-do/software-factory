@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory.engine_helpers import StageContext, render_pr_body
-from factory.engine_stages import _publish_ui
+from factory.engine_stages import _publish_ui, handle_pr_opening
 from factory.engine_ui import begin_cycle
 from factory.models import (
     DesignRef,
@@ -679,3 +679,312 @@ class TestPublishUiHeadSync(unittest.TestCase):
             self.assertFalse((run_dir / "design-diagrams" / "01-new.png").exists())
             leftovers = [p.name for p in run_dir.iterdir() if p.name.startswith(".design-diagrams")]
             self.assertEqual(leftovers, [])
+
+    def test_publish_ui_existing_pr_appends_design_section_on_pr_opening_and_degrades(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-ui-existing-design-") as td:
+            tmp = Path(td)
+            diag = tmp / "01-arch.png"
+            shot = tmp / "01-home.png"
+            diag.write_bytes(ui_fixtures.png(1))
+            shot.write_bytes(ui_fixtures.png(2))
+            design_sec = f"{DESIGN_START}\n## 设计图\n\n### `01-arch.png`\n![01-arch.png]({diag.resolve()})\n\n{DESIGN_END}"
+            ui_sec = f"{UI_START}\n## UI 视觉验证证据\n\n### `01-home.png`\n![01-home.png]({shot.resolve()})\n\n{UI_END}"
+            existing = self._pr(number=66, body="Manual PR description")
+
+            class _ExistingDesignSCM:
+                def __init__(self, *, fail_first: bool = False) -> None:
+                    self.fail_first = fail_first
+                    self.calls: list[dict[str, object]] = []
+
+                def find_open_pr(self, _wt: Path, _branch: str) -> PRSnapshot | None:
+                    return existing
+
+                def create_or_update_pr(
+                    self,
+                    _wt: Path,
+                    base: str,
+                    branch: str,
+                    title: str,
+                    body: str,
+                    *,
+                    expected_pr: PRSnapshot | None = None,
+                    create_only: bool = False,
+                    attachments: Sequence[Path] = (),
+                ) -> PRSnapshot:
+                    self.calls.append(
+                        {
+                            "expected_pr": expected_pr,
+                            "create_only": create_only,
+                            "attachments": list(attachments),
+                            "body": body,
+                        }
+                    )
+                    if self.fail_first and len(self.calls) == 1:
+                        raise SCMError("design attach failed", code="PR_UPDATE_FAILED")
+                    rewritten = body
+                    for idx, p in enumerate(attachments, 1):
+                        rewritten = rewritten.replace(
+                            str(p.resolve()),
+                            f"https://github.com/user-attachments/assets/a-{idx}",
+                        )
+                    return replace(existing, body=rewritten)
+
+            # (a) First PR_OPENING takeover appends missing design section + UI section, preserving manual body
+            scm_ok = _ExistingDesignSCM(fail_first=False)
+            ctx, state = self._make_ctx_and_state(
+                tmp / "a",
+                scm_ok,
+                [],
+                stage=State.PR_OPENING,
+                pr_number=None,  # type: ignore[arg-type]
+            )
+            with patch(
+                "factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA
+            ):
+                pr = _publish_ui(
+                    ctx,
+                    state,
+                    "main",
+                    self._BRANCH,
+                    "feat(demo): ui",
+                    ui_sec,
+                    ui_attachments=[shot],
+                    design_section=design_sec,
+                    design_attachments=[diag],
+                )
+            self.assertEqual(len(scm_ok.calls), 1)
+            self.assertIs(scm_ok.calls[0]["expected_pr"], existing)
+            self.assertEqual(scm_ok.calls[0]["attachments"], [diag, shot])
+            self.assertIn("Manual PR description", pr.body)
+            self.assertIn(DESIGN_START, pr.body)
+            self.assertIn(UI_START, pr.body)
+
+            # (b) Design attachment failure on existing PR degrades to required UI-only update
+            scm_deg = _ExistingDesignSCM(fail_first=True)
+            ctx2, state2 = self._make_ctx_and_state(
+                tmp / "b",
+                scm_deg,
+                [],
+                stage=State.PR_OPENING,
+                pr_number=None,  # type: ignore[arg-type]
+            )
+            with patch(
+                "factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA
+            ):
+                pr2 = _publish_ui(
+                    ctx2,
+                    state2,
+                    "main",
+                    self._BRANCH,
+                    "feat(demo): ui",
+                    ui_sec,
+                    ui_attachments=[shot],
+                    design_section=design_sec,
+                    design_attachments=[diag],
+                )
+            self.assertEqual(len(scm_deg.calls), 2)
+            self.assertIs(scm_deg.calls[1]["expected_pr"], existing)
+            self.assertEqual(scm_deg.calls[1]["attachments"], [shot])
+            self.assertIn("Manual PR description", pr2.body)
+            self.assertNotIn(DESIGN_START, pr2.body)
+            self.assertIn(UI_START, pr2.body)
+            self.assertTrue((ctx2.store.logs_dir / "pr-attachments.log").is_file())
+
+            # (c) REVERIFYING keeps original behavior: does not append or re-upload design diagrams
+            scm_rev = _ExistingDesignSCM(fail_first=False)
+            ctx3, state3 = self._make_ctx_and_state(
+                tmp / "c", scm_rev, [], stage=State.REVERIFYING, pr_number=66
+            )
+            with patch(
+                "factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA
+            ):
+                pr3 = _publish_ui(
+                    ctx3,
+                    state3,
+                    "main",
+                    self._BRANCH,
+                    "feat(demo): ui",
+                    ui_sec,
+                    ui_attachments=[shot],
+                    design_section=design_sec,
+                    design_attachments=[diag],
+                )
+            self.assertEqual(len(scm_rev.calls), 1)
+            self.assertEqual(scm_rev.calls[0]["attachments"], [shot])
+            self.assertNotIn(DESIGN_START, pr3.body)
+            self.assertIn(UI_START, pr3.body)
+
+    def test_handle_pr_opening_design_only_degrade_uses_create_only_and_never_overwrites_concurrent_pr(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-diag-only-concurrent-") as td:
+            tmp = Path(td)
+            concurrent_pr = self._pr(number=99, body="Human-written body")
+            expected_sha = self._NEW_SHA
+
+            class _DesignOnlySCM:
+                def __init__(self, *, appear_concurrent: bool) -> None:
+                    self.appear_concurrent = appear_concurrent
+                    self.find_calls = 0
+                    self.calls: list[dict[str, object]] = []
+
+                def find_open_pr(self, _wt: Path, _branch: str) -> PRSnapshot | None:
+                    self.find_calls += 1
+                    if self.appear_concurrent and self.find_calls >= 2:
+                        return concurrent_pr
+                    return None
+
+                def create_or_update_pr(
+                    self,
+                    _wt: Path,
+                    base: str,
+                    branch: str,
+                    title: str,
+                    body: str,
+                    *,
+                    expected_pr: PRSnapshot | None = None,
+                    create_only: bool = False,
+                    attachments: Sequence[Path] = (),
+                ) -> PRSnapshot:
+                    self.calls.append(
+                        {
+                            "create_only": create_only,
+                            "expected_pr": expected_pr,
+                            "attachments": list(attachments),
+                            "body": body,
+                        }
+                    )
+                    if len(self.calls) == 1:
+                        raise SCMError("create failed", code="PR_CREATE_FAILED")
+                    return PRSnapshot(
+                        number=101,
+                        url="https://github.com/o/r/pull/101",
+                        state="OPEN",
+                        head_sha=expected_sha,
+                        head_branch=branch,
+                        base_branch=base,
+                        title=title,
+                        body=body,
+                    )
+
+            # (a) Concurrent PR appears after first create failure -> escalate, never retry/overwrite
+            scm_race = _DesignOnlySCM(appear_concurrent=True)
+            ctx_race, state_race = self._make_ctx_and_state(
+                tmp / "race",
+                scm_race,
+                [],
+                stage=State.PR_OPENING,
+                pr_number=None,  # type: ignore[arg-type]
+            )
+            ctx_race.intake.ui_touched = False
+            state_race.ui_checkpoint = None
+            state_race.last_verified_head_sha = self._NEW_SHA
+            diag_dir = ctx_race.store.run_dir / "design-diagrams"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            (diag_dir / "01-flow.png").write_bytes(ui_fixtures.png(1))
+            ctx_race.intake.design.diagram_paths = ["design-diagrams/01-flow.png"]
+
+            with (
+                patch("factory.engine_stages.git_ops.push_branch"),
+                patch("factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA),
+            ):
+                next_state = handle_pr_opening(ctx_race, state_race)
+            self.assertEqual(next_state.state, State.ESCALATED)
+            self.assertEqual(len(scm_race.calls), 1)
+            self.assertTrue(scm_race.calls[0]["create_only"])
+
+            # (b) No concurrent PR -> degrade retry uses create_only=True without attachments
+            scm_deg = _DesignOnlySCM(appear_concurrent=False)
+            ctx_deg, state_deg = self._make_ctx_and_state(
+                tmp / "deg",
+                scm_deg,
+                [],
+                stage=State.PR_OPENING,
+                pr_number=None,  # type: ignore[arg-type]
+            )
+            ctx_deg.intake.ui_touched = False
+            state_deg.ui_checkpoint = None
+            state_deg.last_verified_head_sha = self._NEW_SHA
+            diag_dir2 = ctx_deg.store.run_dir / "design-diagrams"
+            diag_dir2.mkdir(parents=True, exist_ok=True)
+            (diag_dir2 / "01-flow.png").write_bytes(ui_fixtures.png(1))
+            ctx_deg.intake.design.diagram_paths = ["design-diagrams/01-flow.png"]
+
+            with (
+                patch("factory.engine_stages.git_ops.push_branch"),
+                patch("factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA),
+            ):
+                next_state2 = handle_pr_opening(ctx_deg, state_deg)
+            self.assertEqual(next_state2.state, State.REVIEWING)
+            self.assertEqual(len(scm_deg.calls), 2)
+            self.assertTrue(scm_deg.calls[0]["create_only"])
+            self.assertTrue(scm_deg.calls[1]["create_only"])
+            self.assertEqual(scm_deg.calls[1]["attachments"], [])
+
+    def test_handle_pr_opening_design_only_rejects_head_sha_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-diag-only-sha-") as td:
+            tmp = Path(td)
+
+            class _MismatchSHASCM:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def find_open_pr(self, _wt: Path, _branch: str) -> PRSnapshot | None:
+                    return None
+
+                def create_or_update_pr(
+                    self,
+                    _wt: Path,
+                    base: str,
+                    branch: str,
+                    title: str,
+                    body: str,
+                    *,
+                    expected_pr: PRSnapshot | None = None,
+                    create_only: bool = False,
+                    attachments: Sequence[Path] = (),
+                ) -> PRSnapshot:
+                    del expected_pr, create_only
+                    self.calls += 1
+                    rewritten = body
+                    for idx, p in enumerate(attachments, 1):
+                        rewritten = rewritten.replace(
+                            str(p.resolve()),
+                            f"https://github.com/user-attachments/assets/d-{idx}",
+                        )
+                    return PRSnapshot(
+                        number=102,
+                        url="https://github.com/o/r/pull/102",
+                        state="OPEN",
+                        head_sha="9" * 40,
+                        head_branch=branch,
+                        base_branch=base,
+                        title=title,
+                        body=rewritten,
+                    )
+
+            scm = _MismatchSHASCM()
+            ctx, state = self._make_ctx_and_state(
+                tmp,
+                scm,
+                [],
+                stage=State.PR_OPENING,
+                pr_number=None,  # type: ignore[arg-type]
+            )
+            ctx.intake.ui_touched = False
+            state.ui_checkpoint = None
+            state.last_verified_head_sha = self._NEW_SHA
+            diag_dir = ctx.store.run_dir / "design-diagrams"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            (diag_dir / "01-flow.png").write_bytes(ui_fixtures.png(1))
+            ctx.intake.design.diagram_paths = ["design-diagrams/01-flow.png"]
+
+            with (
+                patch("factory.engine_stages.git_ops.push_branch"),
+                patch("factory.engine_stages.git_ops.current_head_sha", return_value=self._NEW_SHA),
+            ):
+                next_state = handle_pr_opening(ctx, state)
+            self.assertEqual(next_state.state, State.ESCALATED)
+            self.assertEqual(scm.calls, 1)

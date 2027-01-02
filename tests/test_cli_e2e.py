@@ -2265,6 +2265,71 @@ child.wait()
                 RunStore(run_dir2).load_intake().design.diagram_paths, out_init2["design_diagrams"]
             )
 
+    def test_freeze_save_state_failure_keeps_intake_and_staged_diagrams_consistent(self) -> None:
+        png_old = b"\x89PNG\r\n\x1a\nboard-old"
+        png_new = b"\x89PNG\r\n\x1a\nboard-new"
+        with tempfile.TemporaryDirectory(prefix="sf-cli-freeze-state-fail-") as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = _init_git_repo(tmp_path / "diag-repo")
+            cfg = tmp_path / "repos.json"
+            cfg.write_text(
+                json.dumps({"version": 1, "repos": {"diag-repo": {"root": str(repo_dir)}}}),
+                encoding="utf-8",
+            )
+            design_src = tmp_path / "design.md"
+            design_src.write_text(_VALID_DESIGN_MD, encoding="utf-8")
+            img_old = tmp_path / "old.png"
+            img_new = tmp_path / "new.png"
+            img_old.write_bytes(png_old)
+            img_new.write_bytes(png_new)
+
+            rc_init, out_init, _ = _invoke_cli(
+                [
+                    "init",
+                    "--repo",
+                    str(repo_dir),
+                    "--title",
+                    "Freeze state fail",
+                    "--design-file",
+                    str(design_src),
+                    "--design-diagram",
+                    str(img_old),
+                    "--config",
+                    str(cfg),
+                ]
+            )
+            self.assertEqual(rc_init, 0, out_init)
+            run_dir = Path(str(out_init["run_dir"]))
+
+            with mock.patch.object(RunStore, "save_state", side_effect=OSError("disk full")):
+                rc_fail, out_fail, _ = _invoke_cli(
+                    [
+                        "freeze",
+                        "--run",
+                        str(run_dir),
+                        "--design-diagram",
+                        str(img_new),
+                        "--config",
+                        str(cfg),
+                    ]
+                )
+            self.assertNotEqual(rc_fail, 0)
+            self.assertFalse(out_fail["ok"])
+
+            # Every diagram path referenced in intake.json must still exist on disk
+            intake_after = RunStore(run_dir).load_intake()
+            self.assertTrue(intake_after.design.diagram_paths)
+            for rel in intake_after.design.diagram_paths:
+                self.assertTrue((run_dir / rel).is_file(), f"Missing staged file for {rel}")
+
+            # Retrying freeze without --design-diagram succeeds with intact staged files
+            rc_retry, out_retry, _ = _invoke_cli(
+                ["freeze", "--run", str(run_dir), "--config", str(cfg)]
+            )
+            self.assertEqual(rc_retry, 0, out_retry)
+            for rel in out_retry.get("design_diagrams", []):
+                self.assertTrue((run_dir / rel).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

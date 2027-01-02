@@ -37,6 +37,7 @@ from factory.models import CIStatus, PRSnapshot, RunState
 from factory.scm.base import SCMError
 from factory.states import ReverifyOrigin, State, VerifySubstep
 from factory.ui_delivery import (
+    DESIGN_START,
     needs_ui_update,
     prepare_design_diagrams_section,
     prepare_ui_section,
@@ -183,7 +184,16 @@ def _publish_ui(
     design_attachments: Sequence[Path] = (),
 ) -> PRSnapshot:
     wt = wt_path(state)
-    head = (state.ui_checkpoint or {}).get("head_sha") or git_ops.current_head_sha(wt)
+    head = (
+        (state.ui_checkpoint or {}).get("head_sha")
+        or state.last_verified_head_sha
+        or git_ops.current_head_sha(wt)
+    )
+    track_pending = bool(
+        state.pending_ui_pr_number
+        or (state.ui_checkpoint or {}).get("required")
+        or needs_ui_update(state, section)
+    )
     existing = ctx.scm.find_open_pr(wt, branch)
     expected = state.pr_number or state.pending_ui_pr_number
     if (state.state == State.REVERIFYING or expected is not None) and (
@@ -205,6 +215,18 @@ def _publish_ui(
         if pr.base_branch.removeprefix("origin/") != base.removeprefix("origin/"):
             raise SCMError("PR 目标分支不符", code="PR_BASE_MISMATCH")
 
+    def _push_pr(body_text: str, atts: Sequence[Path]) -> PRSnapshot:
+        return ctx.scm.create_or_update_pr(
+            wt,
+            base,
+            branch,
+            title,
+            body_text,
+            expected_pr=existing,
+            create_only=(existing is None),
+            attachments=atts,
+        )
+
     if existing:
         for delay in (*_PR_HEAD_SYNC_DELAYS, None):
             if existing is None or (expected is not None and existing.number != expected):
@@ -220,68 +242,56 @@ def _publish_ui(
             ctx.sleep_fn(delay)
             existing = ctx.scm.find_open_pr(wt, branch)
         assert existing is not None
-        if state.state == State.PR_OPENING and expected is None:
+        if track_pending and state.state == State.PR_OPENING and expected is None:
             state.pending_ui_pr_number = existing.number
             ctx.save_state(state)
-        if not needs_ui_update(state, section):
+        want_ui = needs_ui_update(state, section)
+        want_design = (
+            state.state == State.PR_OPENING
+            and bool(design_section and design_attachments)
+            and DESIGN_START not in existing.body
+        )
+        if not want_ui and not want_design:
             return existing
-        body = replace_ui_section(existing.body, section)
-        if state.state == State.REVERIFYING and body == existing.body:
+        fallback_body = replace_ui_section(existing.body, section) if want_ui else existing.body
+        if state.state == State.REVERIFYING and fallback_body == existing.body:
             return existing
-        used_attachments = tuple(ui_attachments)
-        updated = ctx.scm.create_or_update_pr(
-            wt,
-            base,
-            branch,
-            title,
-            body,
-            expected_pr=existing,
-            attachments=used_attachments,
+        fallback_atts = tuple(ui_attachments) if want_ui else ()
+        body = (
+            (
+                f"{fallback_body.rstrip()}\n\n{design_section}"
+                if fallback_body.strip()
+                else design_section
+            )
+            if want_design
+            else fallback_body
         )
     else:
-        body = render_pr_body(ctx.intake, state, section, design_section=design_section)
-        used_attachments = (*design_attachments, *ui_attachments)
-        if design_attachments:
-            try:
-                updated = ctx.scm.create_or_update_pr(
-                    wt,
-                    base,
-                    branch,
-                    title,
-                    body,
-                    create_only=True,
-                    attachments=used_attachments,
-                )
-            except SCMError as exc:
-                if ctx.scm.find_open_pr(wt, branch) is not None:
-                    raise
-                ctx.store.write_log(
-                    "pr-attachments.log",
-                    f"Design diagram attachment failed, degrading to PR without design diagrams: {exc.code}: {exc}\n",
-                )
-                body = render_pr_body(ctx.intake, state, section)
-                used_attachments = tuple(ui_attachments)
-                updated = ctx.scm.create_or_update_pr(
-                    wt,
-                    base,
-                    branch,
-                    title,
-                    body,
-                    create_only=True,
-                    attachments=used_attachments,
-                )
-        else:
-            updated = ctx.scm.create_or_update_pr(
-                wt,
-                base,
-                branch,
-                title,
-                body,
-                create_only=True,
-                attachments=used_attachments,
-            )
+        want_ui = True
+        want_design = bool(design_attachments)
+        fallback_body = render_pr_body(ctx.intake, state, section)
+        fallback_atts = tuple(ui_attachments)
+        body = (
+            render_pr_body(ctx.intake, state, section, design_section=design_section)
+            if want_design
+            else fallback_body
+        )
+    used_attachments = (*design_attachments, *fallback_atts) if want_design else fallback_atts
+    try:
+        updated = _push_pr(body, used_attachments)
+    except SCMError as exc:
+        if not want_design or (existing is None and ctx.scm.find_open_pr(wt, branch) is not None):
+            raise
+        ctx.store.write_log(
+            "pr-attachments.log",
+            f"Design diagram attachment failed, degrading to PR without design diagrams: {exc.code}: {exc}\n",
+        )
+        if existing is not None and not want_ui:
+            return existing
+        body, used_attachments = fallback_body, fallback_atts
+        updated = _push_pr(body, used_attachments)
     check(updated)
-    if existing is None:
+    if existing is None and track_pending:
         state.pending_ui_pr_number = updated.number
         ctx.save_state(state)
     prev_body = existing.body if existing is not None else None
@@ -315,6 +325,7 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
             state.pending_ui_pr_number
             or (state.ui_checkpoint or {}).get("required")
             or needs_ui_update(state, section)
+            or design_attachments
         ):
             pr = _publish_ui(
                 ctx,
@@ -327,27 +338,6 @@ def handle_pr_opening(ctx: StageContext, state: RunState) -> RunState:
                 design_section=design_section,
                 design_attachments=design_attachments,
             )
-        elif design_attachments:
-            body_with_design = render_pr_body(
-                ctx.intake, state, section, design_section=design_section
-            )
-            try:
-                pr = ctx.scm.create_or_update_pr(
-                    wt,
-                    base,
-                    branch,
-                    title,
-                    body_with_design,
-                    attachments=design_attachments,
-                )
-            except SCMError as exc:
-                ctx.store.write_log(
-                    "pr-attachments.log",
-                    f"Design diagram attachment failed, degrading to PR without design diagrams: {exc.code}: {exc}\n",
-                )
-                pr = ctx.scm.create_or_update_pr(
-                    wt, base, branch, title, render_pr_body(ctx.intake, state, section)
-                )
         else:
             pr = ctx.scm.create_or_update_pr(
                 wt, base, branch, title, render_pr_body(ctx.intake, state, section)
