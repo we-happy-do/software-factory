@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -251,6 +252,34 @@ class TestPostMergeWrapup(unittest.TestCase):
 
             persisted = store.load_state()
             self.assertEqual(persisted.post_merge, updated.post_merge)
+
+    def test_pull_strips_origin_prefix_from_base_branch(self) -> None:
+        from factory.post_merge import run_post_merge_wrapup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            marker = base / "ran.txt"
+            cmd = [
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('ok')",
+            ]
+            store, cfg, state, _ = self._make_run(base, post_merge_commands=[cmd])
+            state.base_branch = " origin/main "
+            cfg.base_branch = "origin/main"
+            store.save_state(state)
+
+            updated = run_post_merge_wrapup(
+                store, cfg, state, StubRunner(), cleanup_fn=lambda s, c, st, r: (st, True)
+            )
+
+            self.assertEqual(updated.state, State.MERGED)
+            self.assertTrue(marker.is_file())
+            assert updated.post_merge is not None
+            self.assertEqual(updated.post_merge["overall"], "ok")
+            by_name = {s["name"]: s for s in updated.post_merge["steps"]}
+            self.assertEqual(by_name["pull"]["status"], "ok")
+            self.assertEqual(by_name["cmd:1"]["status"], "ok")
 
     def test_dirty_main_repo_skips_pull_and_post_merge_commands_strategy_1a(self) -> None:
         from factory.post_merge import run_post_merge_wrapup
@@ -699,7 +728,10 @@ class TestPostMergeIntegration(unittest.TestCase):
                     ],
                 },
             )
-            with patch("factory.queue_store.fast_forward_main_repo") as mock_pull:
+            with (
+                patch.dict(os.environ, {"FACTORY_QUEUE_DIR": str(base / "queue-state")}),
+                patch("factory.queue_store.fast_forward_main_repo") as mock_pull,
+            ):
                 res = queue_relay.on_worker_exit(run_dir, state, cfg, config_path=cfg_file)
             mock_pull.assert_not_called()
             self.assertEqual(

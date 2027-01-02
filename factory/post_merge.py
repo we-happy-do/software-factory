@@ -113,7 +113,7 @@ def _run_pull_wrapup(
         }
 
     pull_log = store.logs_dir / "post-merge-pull.log"
-    base_branch = state.base_branch or repo_cfg.base_branch
+    base_branch = (state.base_branch or repo_cfg.base_branch).strip().removeprefix("origin/")
     ok, detail = fast_forward_main_repo(Path(repo_cfg.root), base_branch, log_path=pull_log)
     if ok:
         status = "ok"
