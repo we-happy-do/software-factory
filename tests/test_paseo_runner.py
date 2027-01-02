@@ -1979,6 +1979,17 @@ class TestPaseoWaitRetryAndQuotaDetection(unittest.TestCase):
         assert matched_tail is not None
         self.assertIn("rate_limit_exceeded", matched_tail)
 
+        for variant_line in (
+            "[error] HTTP 429 rate_limit_error: too many requests",
+            "[error] 429 RateLimitError: request throttled",
+            "[error] status 429 quota_exceeded for model",
+        ):
+            with self.subTest(variant_line=variant_line):
+                matched_variant = detect_provider_quota_error(variant_line)
+                self.assertIsNotNone(matched_variant)
+                assert matched_variant is not None
+                self.assertIn("429", matched_variant)
+
         for non_quota in (
             "",
             "   \n",

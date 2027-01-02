@@ -401,7 +401,7 @@ def is_retryable_launch_failure(returncode: int, stdout: str, stderr: str) -> bo
 _TRANSIENT_WAIT_MARKERS: tuple[str, ...] = ("transport closed", "code 1006", "connection reset")
 _WAIT_EOF_RE = re.compile(r"\beof\b")
 _QUOTA_429_RE = re.compile(r"\b429\b")
-_QUOTA_KEYWORD_RE = re.compile(r"\b(?:allowance|quota|rate[-_ ]?limit(?:ed|_exceeded)?)\b", re.IGNORECASE)
+_QUOTA_KEYWORD_RE = re.compile(r"\b(?:allowance|quota|rate[-_ ]?limit)", re.IGNORECASE)
 
 
 def is_retryable_wait_failure(returncode: int, stdout: str, stderr: str) -> bool:
