@@ -13,6 +13,7 @@ from factory.caller_title import sync_caller_title
 from factory.execution import ExecutionView, describe_execution
 from factory.models import VALID_PASEO_NOTIFY_EVENTS, IntakeSpec, RepoConfig, RunState
 from factory.notify import log_notify_error, send_desktop_notification
+from factory.post_merge import post_merge_notify_lines, render_post_merge_lines
 from factory.progress import build_progress, display_text, render_progress_tables
 from factory.review_budget import (
     build_review_budget_summary,
@@ -97,42 +98,6 @@ def _merge_sha(state: RunState) -> str:
     )
 
 
-def _render_post_merge_lines(state: RunState) -> list[str]:
-    pm = state.post_merge
-    if not isinstance(pm, dict) or not isinstance(steps := pm.get("steps"), list) or not steps:
-        return []
-    lines = ["", "## 合入后收尾", f"- **总体状态**: `{pm.get('overall') or 'unknown'}`"]
-    for item in steps:
-        if not isinstance(item, dict):
-            continue
-        cmd, log_path = item.get("command"), item.get("log_path")
-        label = f"`{item.get('name') or ''}` (`{cmd}`)" if cmd else f"`{item.get('name') or ''}`"
-        suffix = f"（日志：`{log_path}`）" if log_path else ""
-        lines.append(
-            f"- {label}: `{item.get('status') or ''}` — {item.get('detail') or ''}{suffix}"
-        )
-    return lines
-
-
-def _post_merge_notify_line(state: RunState, compact: bool) -> str | None:
-    pm = state.post_merge
-    if not isinstance(pm, dict) or not isinstance(steps := pm.get("steps"), list) or not steps:
-        return None
-    if pm.get("overall") == "ok":
-        return "收尾：全部完成"
-    bad = [
-        f"{s.get('name')}: {s.get('status')}"
-        for s in steps
-        if isinstance(s, dict)
-        and s.get("status") != "ok"
-        and not (s.get("name") == "pull" and s.get("detail") == "auto_pull_on_merge disabled")
-    ]
-    summary = ", ".join(bad) or "unknown"
-    if compact and len(summary) > 60:
-        summary = summary[:57] + "..."
-    return f"收尾：存在未完成项（{summary}），详见报告"
-
-
 def render_delivery_report(
     intake: IntakeSpec, state: RunState, *, repo_cfg: RepoConfig | None = None
 ) -> str:
@@ -155,7 +120,7 @@ def render_delivery_report(
         "",
         *_render_review_budget_lines(state, repo_cfg),
         *_render_accept_review_lines(state),
-        *_render_post_merge_lines(state),
+        *render_post_merge_lines(state),
         "",
         "## 状态迁移轨迹",
         *[_format_history_line(i, e) for i, e in enumerate(state.history, 1)],
@@ -325,8 +290,7 @@ def _progress_message(
         elif event == "MERGED":
             if sha := _merge_sha(st):
                 lines.append(f"Merge Commit: {display_text(sha, 64)}")
-            if pm_line := _post_merge_notify_line(st, level >= 3):
-                lines.append(pm_line)
+            lines.extend(post_merge_notify_lines(st, level >= 3))
         lines.append(f"repo={repo} {locator} State: {st.state.value}")
         if level < 2:
             lines.append(f"Run Dir: {_path_text(str(root))}")

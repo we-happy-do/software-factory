@@ -367,6 +367,11 @@ def _build_repo_config(
                 f"Invalid post_merge_commands[{idx - 1}] for {cfg.name!r}: "
                 "must be a non-empty list of non-empty strings"
             )
+    if not isinstance(cfg.post_merge_prompt, str):
+        raise ConfigError(
+            f"Invalid post_merge_prompt for {cfg.name!r}: "
+            f"expected str, got {type(cfg.post_merge_prompt).__name__}"
+        )
     validate_template_env_paths(cfg.command_env_template_files, cfg.forbidden_path_globs)
     return cfg
 

@@ -159,6 +159,7 @@ class RepoConfig(SerializableModel):
     delete_branch_on_merge: bool = True
     workspace_setup: list[list[str]] = field(default_factory=list)
     post_merge_commands: list[list[str]] = field(default_factory=list)
+    post_merge_prompt: str = ""
     command_env_template_files: list[str] = field(default_factory=list)
     commands: dict[str, list[str] | None] = field(default_factory=dict)
     ui_evidence: UIEvidenceConfig | None = None
