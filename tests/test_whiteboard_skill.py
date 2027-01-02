@@ -59,6 +59,22 @@ class WhiteboardSkillTests(unittest.TestCase):
         self.assertRegex(proposals, r"无高杠杆.*免画")
         self.assertRegex(rules, r"白板图.*仅写.*Git 忽略.*临时目录")
 
+    def test_temp_dir_and_inline_image_workspace_contract(self) -> None:
+        whiteboard = WHITEBOARD.read_text(encoding="utf-8")
+        retro = (SKILLS / "factory-retro/SKILL.md").read_text(encoding="utf-8")
+
+        for name, text in (("factory-whiteboard", whiteboard), ("factory-retro", retro)):
+            with self.subTest(skill=name):
+                self.assertNotIn(".superpowers/diagrams", text)
+                self.assertIn(".factory/diagrams/", text)
+
+        self.assertIn("git check-ignore .factory/diagrams/board.png", whiteboard)
+        self.assertRegex(whiteboard, r"严禁.*内联.*当前工作区外")
+        self.assertRegex(whiteboard, r"/tmp")
+        self.assertRegex(whiteboard, r"当前工作区内.*PNG.*相对路径.*\.factory/diagrams/")
+        self.assertRegex(whiteboard, r"跨仓.*不要.*<run_dir>/design-diagrams/")
+        self.assertRegex(whiteboard, r"不要在.*展示完前.*提前删除")
+
 
 class WhiteboardConfigTests(unittest.TestCase):
     def setUp(self):
