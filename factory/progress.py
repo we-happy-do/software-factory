@@ -49,6 +49,7 @@ _COMPLETED_EDGES = {
     ("resolve_dismissed_only", State.RESOLVING, State.REVIEWING): ("审查整改", "✅ 已驳回"),
     ("local_fix_done", State.LOCAL_FIXING, State.REVERIFYING): ("本地修复", "✅ 已完成"),
     ("ci_fix_done", State.CI_FIXING, State.REVERIFYING): ("CI 修复", "✅ 已完成"),
+    ("ci_fix_done", State.CI_FIXING, State.CI_WAITING): ("CI 修复", "✅ 已完成"),
     ("merge_behind_rebased", State.MERGING, State.REVERIFYING): ("变基", "✅ 已完成"),
     ("merge_behind_rebased", State.REVIEWING, State.REVERIFYING): ("变基", "✅ 已完成"),
 }
@@ -84,6 +85,7 @@ _PROGRESS_EDGES = {
     ("ci_passed", State.CI_WAITING, State.MERGING),
     ("ci_failed", State.CI_WAITING, State.CI_FIXING),
     ("ci_fix_done", State.CI_FIXING, State.REVERIFYING),
+    ("ci_fix_done", State.CI_FIXING, State.CI_WAITING),
     ("merge_behind_rebased", State.MERGING, State.REVERIFYING),
     ("merge_conflict_to_local_fix", State.MERGING, State.LOCAL_FIXING),
     ("merge_ci_pending", State.MERGING, State.CI_WAITING),
@@ -216,7 +218,11 @@ class _Timeline:
             self.invalidate_approvals("变基冲突，原合入资格不再有效")
         elif edge == ("merge_ci_pending", State.MERGING, State.CI_WAITING):
             self.invalidate_approvals("合入终检时 CI 仍在运行", ci_only=True)
-        elif event in {"resolve_applied", "local_fix_done", "ci_fix_done"} and edge in _COMPLETED_EDGES:
+        elif (
+            event in {"resolve_applied", "local_fix_done", "ci_fix_done"}
+            and dst == State.REVERIFYING
+            and edge in _COMPLETED_EDGES
+        ):
             self.reverify_label = "全量复验"
             self.invalidate_approvals("代码已修改")
         elif event == "resume" and dst == State.REVERIFYING and entry.get("reverify"):

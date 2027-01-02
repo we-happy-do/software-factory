@@ -401,6 +401,18 @@ class ProgressTests(unittest.TestCase):
             [0, 0, 0, 0],
         )
 
+    def test_remote_ci_recovered_fix_preserves_review_approval(self):
+        state = self.review(self.start_review(), score=96)
+        state = machine.on_ci_result(state, ci_status=CIStatus("old", "FAILURE"), repo_cfg=self.cfg)
+        state.last_stage_tree_fp = "unchanged-tree"
+        recovered = machine.on_ci_fix_done(
+            state, tree_fp="unchanged-tree", remote_ci_recovered=True
+        )
+        rows = build_progress(recovered, self.cfg).rows
+        self.assertEqual(dict(rows)["第一轮审查"], "✅ 通过，评分 96")
+        self.assertIn(("CI 修复", "✅ 已完成"), rows)
+        self.assertNotIn("重新审查", dict(rows))
+
     def test_ci_timeout_resume_keeps_merge_label_and_resets_retry_label(self):
         state = self.review(self.start_review())
         state = machine.on_ci_result(state, ci_status=CIStatus("old", "SUCCESS"), repo_cfg=self.cfg)

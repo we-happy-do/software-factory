@@ -69,3 +69,62 @@ class TestLatestChecks(unittest.TestCase):
             with self.subTest(time=time):
                 ci = self.aggregate(dict(self.cancelled, completedAt=time), dict(self.success, completedAt=time))
                 self.assertEqual((ci.state, ci.total_checks), ("SUCCESS", 1))
+
+    def test_newer_in_progress_run_supersedes_older_cancelled_run_with_later_completed_at(self):
+        older_cancelled = {
+            "name": "lint",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "startedAt": "2027-01-01T10:00:00Z",
+            "completedAt": "2027-01-01T10:00:35Z",
+        }
+        newer_running = {
+            "name": "lint",
+            "status": "IN_PROGRESS",
+            "completedAt": None,
+            "startedAt": "2027-01-01T10:00:30Z",
+        }
+        for order_name, entries in (
+            ("old_then_new", (older_cancelled, newer_running)),
+            ("new_then_old", (newer_running, older_cancelled)),
+        ):
+            with self.subTest(order=order_name):
+                ci = self.aggregate(*entries)
+                self.assertEqual((ci.state, ci.pending_checks, ci.total_checks), ("PENDING", ["lint"], 1))
+                self.assertEqual(ci.failed_checks, [])
+
+    def test_newer_created_at_supersedes_older_cancelled_run_with_later_completed_at(self):
+        older_cancelled = {
+            "name": "lint",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "createdAt": "2027-01-01T10:00:00Z",
+            "completedAt": "2027-01-01T10:00:35Z",
+        }
+        newer_queued = {
+            "name": "lint",
+            "status": "QUEUED",
+            "completedAt": None,
+            "createdAt": "2027-01-01T10:00:30Z",
+        }
+        ci = self.aggregate(older_cancelled, newer_queued)
+        self.assertEqual((ci.state, ci.pending_checks, ci.total_checks), ("PENDING", ["lint"], 1))
+
+    def test_same_started_at_prefers_later_completed_at(self):
+        running = {
+            "name": "lint",
+            "status": "IN_PROGRESS",
+            "startedAt": self.old,
+            "completedAt": None,
+        }
+        finished = {
+            "name": "lint",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": self.old,
+            "completedAt": self.new,
+        }
+        for entries in ((running, finished), (finished, running)):
+            with self.subTest(first_status=entries[0]["status"]):
+                ci = self.aggregate(*entries)
+                self.assertEqual((ci.state, ci.passed_checks, ci.total_checks), ("SUCCESS", 1, 1))
