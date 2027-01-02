@@ -398,6 +398,34 @@ def is_retryable_launch_failure(returncode: int, stdout: str, stderr: str) -> bo
     return not any(marker in combined for marker in _PERMANENT_AGENT_CREATE_MARKERS)
 
 
+_TRANSIENT_WAIT_MARKERS: tuple[str, ...] = ("transport closed", "code 1006", "connection reset")
+_WAIT_EOF_RE = re.compile(r"\beof\b")
+_QUOTA_429_RE = re.compile(r"\b429\b")
+_QUOTA_KEYWORD_RE = re.compile(r"\b(?:allowance|quota|rate[-_ ]?limit(?:ed|_exceeded)?)\b", re.IGNORECASE)
+
+
+def is_retryable_wait_failure(returncode: int, stdout: str, stderr: str) -> bool:
+    """Return True only for transient WAIT_FAILED transport disconnect errors."""
+    if isinstance(returncode, bool) or not isinstance(returncode, int) or returncode == 0:
+        return False
+    code, message = extract_paseo_error_info(stdout, stderr)
+    if code is None or code.strip().upper() != "WAIT_FAILED":
+        return False
+    combined = f"{message}\n{stderr}\n{stdout}".lower()
+    return any(m in combined for m in _TRANSIENT_WAIT_MARKERS) or bool(_WAIT_EOF_RE.search(combined))
+
+
+def detect_provider_quota_error(log_text: str) -> str | None:
+    """Return the latest concise 429 quota/rate-limit error line from agent tail logs, if any."""
+    if not log_text or not log_text.strip():
+        return None
+    for raw_line in reversed(log_text.splitlines()):
+        line = " ".join(raw_line.split())
+        if line and _QUOTA_429_RE.search(line) and _QUOTA_KEYWORD_RE.search(line):
+            return line if len(line) <= 240 else f"{line[:237]}..."
+    return None
+
+
 def provider_launch_lock_filename(
     provider: str,
     *,
