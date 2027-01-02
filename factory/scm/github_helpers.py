@@ -143,8 +143,15 @@ def _truncate_log_tail(text: str, max_lines: int) -> str:
     return tail[-_MAX_LOG_TAIL_CHARS:]
 
 
+def _valid_timestamp(entry: Mapping[str, Any], field: str) -> str:
+    value = entry.get(field)
+    if isinstance(value, str) and value and value != "0001-01-01T00:00:00Z":
+        return value
+    return ""
+
+
 def _latest_checks(rollup: Any) -> list[Mapping[str, Any]]:
-    latest: dict[tuple[str | None, str], tuple[str, Mapping[str, Any]]] = {}
+    latest: dict[tuple[str | None, str], tuple[tuple[str, str], Mapping[str, Any]]] = {}
     for entry in rollup if isinstance(rollup, list) else []:
         if not isinstance(entry, Mapping):
             continue
@@ -153,10 +160,15 @@ def _latest_checks(rollup: Any) -> list[Mapping[str, Any]]:
             if "context" in entry
             else (str(entry.get("workflowName") or ""), str(entry.get("name") or ""))
         )
-        times = (entry.get(field) for field in ("completedAt", "startedAt", "createdAt"))
-        timestamp = next((t for t in times if t and t != "0001-01-01T00:00:00Z"), "")
-        if key not in latest or timestamp >= latest[key][0]:
-            latest[key] = timestamp, entry
+        completed = _valid_timestamp(entry, "completedAt")
+        started = (
+            _valid_timestamp(entry, "startedAt")
+            or _valid_timestamp(entry, "createdAt")
+            or completed
+        )
+        rank = (started, completed)
+        if key not in latest or rank >= latest[key][0]:
+            latest[key] = rank, entry
     return [entry for _, entry in latest.values()]
 
 

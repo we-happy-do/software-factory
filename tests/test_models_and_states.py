@@ -200,6 +200,7 @@ class TestStatesAndTransitions(unittest.TestCase):
             (State.REVERIFYING, State.CI_FIXING),
             (State.CI_WAITING, State.CI_FIXING),
             (State.CI_FIXING, State.REVERIFYING),
+            (State.CI_FIXING, State.CI_WAITING),
             (State.CI_WAITING, State.MERGING),
             (State.MERGING, State.MERGED),
             (State.MERGING, State.REVERIFYING),

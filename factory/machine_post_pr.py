@@ -9,6 +9,7 @@ from factory import review_budget as rb
 from factory.machine_core import (
     _RESUME_EXTRA_HINT,
     _RESUME_NOTE_HINT,
+    _SUCCESS_STATUSES,
     _apply_refs,
     _finish_fix,
     _pause_for_human,
@@ -327,8 +328,20 @@ def on_ci_fix_done(
     status: str = "completed",
     needs_human_reason: str | None = None,
     evidence_paths: list[str] | None = None,
+    remote_ci_recovered: bool = False,
 ) -> RunState:
-    """Advance CI_FIXING -> REVERIFYING(origin=CI_FIXING), WAITING_HUMAN, or ESCALATED."""
+    """Advance CI_FIXING -> REVERIFYING(origin=CI_FIXING), CI_WAITING, WAITING_HUMAN, or ESCALATED."""
+    if (
+        remote_ci_recovered
+        and status.strip().lower() in _SUCCESS_STATUSES
+        and state.last_stage_tree_fp is not None
+        and tree_fp == state.last_stage_tree_fp
+    ):
+        _require_state(state, State.CI_FIXING, "ci_fix_done")
+        nxt = _transition(state, State.CI_WAITING, "ci_fix_done", remote_ci_recovered=True)
+        nxt.last_stage_tree_fp = tree_fp
+        nxt.last_error_summary = nxt.pending_human_decision = None
+        return nxt
     return _finish_fix(
         state,
         expected=State.CI_FIXING,

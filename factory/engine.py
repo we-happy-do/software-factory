@@ -50,7 +50,7 @@ from factory.queue_scheduler import activate_queued_resume
 from factory.queue_store import resolve_queue_dir
 from factory.reporting import finalize_run_reports_and_notify, log_notify_error
 from factory.runner.base import AgentRunner
-from factory.scm.base import SCMAdapter
+from factory.scm.base import SCMAdapter, SCMError
 from factory.states import PAUSED_STATES, TERMINAL_STATES, State
 from factory.store import RunStore
 
@@ -201,10 +201,41 @@ class FactoryEngine(StageDispatcher):
         if isinstance(out, RunState):
             return out
         parsed, res_path = out
-        fn = on_ci_fix_done if is_ci else on_local_fix_done
-        return fn(
-            state, tree_fp=working_tree_fingerprint(Path(state.worktree_path or self.repo_cfg.root)),
-            status=parsed.status, needs_human_reason=parsed.needs_human_reason or parsed.summary, evidence_paths=[str(res_path)],
+        wt = Path(state.worktree_path or self.repo_cfg.root)
+        tree_fp = working_tree_fingerprint(wt)
+        if not is_ci:
+            return on_local_fix_done(
+                state,
+                tree_fp=tree_fp,
+                status=parsed.status,
+                needs_human_reason=parsed.needs_human_reason or parsed.summary,
+                evidence_paths=[str(res_path)],
+            )
+        remote_ci_recovered = False
+        if (
+            parsed.status.strip().lower() in {"completed", "ok", "passed"}
+            and state.last_stage_tree_fp is not None
+            and tree_fp == state.last_stage_tree_fp
+            and state.pr_number is not None
+            and state.head_sha
+        ):
+            try:
+                ci = self.scm.get_ci_status(wt, state.pr_number, state.head_sha)
+            except SCMError:
+                ci = None
+            if (
+                ci is not None
+                and ci.head_sha.strip() == state.head_sha.strip()
+                and ci.state.strip().upper() in {"SUCCESS", "PENDING"}
+            ):
+                remote_ci_recovered = True
+        return on_ci_fix_done(
+            state,
+            tree_fp=tree_fp,
+            status=parsed.status,
+            needs_human_reason=parsed.needs_human_reason or parsed.summary,
+            evidence_paths=[str(res_path)],
+            remote_ci_recovered=remote_ci_recovered,
         )
 
     def _step(self, ctx: StageContext, state: RunState) -> RunState:

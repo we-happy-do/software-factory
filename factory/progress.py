@@ -49,6 +49,7 @@ _COMPLETED_EDGES = {
     ("resolve_dismissed_only", State.RESOLVING, State.REVIEWING): ("审查整改", "✅ 已驳回"),
     ("local_fix_done", State.LOCAL_FIXING, State.REVERIFYING): ("本地修复", "✅ 已完成"),
     ("ci_fix_done", State.CI_FIXING, State.REVERIFYING): ("CI 修复", "✅ 已完成"),
+    ("ci_fix_done", State.CI_FIXING, State.CI_WAITING): ("CI 修复", "✅ 已完成"),
     ("merge_behind_rebased", State.MERGING, State.REVERIFYING): ("变基", "✅ 已完成"),
     ("merge_behind_rebased", State.REVIEWING, State.REVERIFYING): ("变基", "✅ 已完成"),
 }
@@ -84,6 +85,7 @@ _PROGRESS_EDGES = {
     ("ci_passed", State.CI_WAITING, State.MERGING),
     ("ci_failed", State.CI_WAITING, State.CI_FIXING),
     ("ci_fix_done", State.CI_FIXING, State.REVERIFYING),
+    ("ci_fix_done", State.CI_FIXING, State.CI_WAITING),
     ("merge_behind_rebased", State.MERGING, State.REVERIFYING),
     ("merge_conflict_to_local_fix", State.MERGING, State.LOCAL_FIXING),
     ("merge_ci_pending", State.MERGING, State.CI_WAITING),

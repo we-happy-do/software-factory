@@ -4166,6 +4166,179 @@ class TestFactoryEngineE2E(unittest.TestCase):
             self.assertEqual(len(scm.attachment_calls), 1)
             self.assertEqual([p.name for p in scm.attachment_calls[0]], ["01-flow.png"])
 
+    def test_ci_fixing_no_tree_change_recovers_when_remote_ci_success_or_pending(self) -> None:
+        for recovered_state in ("SUCCESS", "PENDING"):
+            with (
+                self.subTest(recovered_state=recovered_state),
+                tempfile.TemporaryDirectory(prefix=f"factory-e2e-ci-recover-{recovered_state}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                store, _, _ = _seed_frozen_run(
+                    target_repo, run_id=f"20270102-ci-recover-{recovered_state.lower()}", ui_touched=False
+                )
+                scm = StubSCM(origin_bare)
+                scm.ci_queue = [
+                    lambda sha: CIStatus(
+                        head_sha=sha,
+                        state="FAILURE",
+                        total_checks=1,
+                        passed_checks=0,
+                        failed_checks=[{"name": "ui-evidence", "status": "FAILURE"}],
+                        summary="PR body missing UI evidence",
+                    ),
+                    lambda sha, st=recovered_state: CIStatus(
+                        head_sha=sha,
+                        state=st,
+                        total_checks=1,
+                        passed_checks=1 if st == "SUCCESS" else 0,
+                        pending_checks=["ui-evidence"] if st == "PENDING" else [],
+                        summary=f"Remote CI is {st}",
+                    ),
+                    lambda sha: CIStatus(
+                        head_sha=sha,
+                        state="SUCCESS",
+                        total_checks=1,
+                        passed_checks=1,
+                        summary="All 1 checks passed",
+                    ),
+                ]
+                ci_fix_calls = 0
+
+                def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                    nonlocal ci_fix_calls
+                    del aid
+                    wt = Path(spec.cwd)
+                    stage = spec.labels["factory_stage"]
+                    if stage == "implementing":
+                        (wt / "src" / "logic.py").write_text("X = 3\n", encoding="utf-8")
+                        return {
+                            "status": "completed",
+                            "modified_working_tree": True,
+                            "commit_message": "feat(core): remote ci recovery",
+                        }
+                    if stage == "reviewing":
+                        csr_dir = res_p.parent / "csr-r1"
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                        )
+                        return {
+                            "status": "completed",
+                            "csr_run_dir": str(csr_dir),
+                            "final_json_path": str(final_p),
+                        }
+                    if stage == "ci_fixing":
+                        ci_fix_calls += 1
+                        return {
+                            "status": "completed",
+                            "modified_working_tree": False,
+                            "summary": "Uploaded missing PR UI evidence remotely",
+                        }
+                    raise AssertionError(f"Unexpected stage {stage}")
+
+                final_state = FactoryEngine(
+                    store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None
+                ).run_until_pause()
+                self.assertEqual(final_state.state, State.MERGED, final_state.escalation)
+                self.assertEqual(ci_fix_calls, 1)
+                self.assertTrue(
+                    any(
+                        e.get("from") == State.CI_FIXING.value
+                        and e.get("to") == State.CI_WAITING.value
+                        and e.get("remote_ci_recovered") is True
+                        for e in final_state.history
+                    )
+                )
+
+    def test_ci_fixing_no_tree_change_escalates_when_remote_ci_not_recovered(self) -> None:
+        def _raise_scm(_sha: str) -> CIStatus:
+            raise SCMError("gh api failed", code="CI_QUERY_FAILED")
+
+        cases: list[tuple[str, Any]] = [
+            (
+                "failure",
+                lambda sha: CIStatus(
+                    head_sha=sha,
+                    state="FAILURE",
+                    total_checks=1,
+                    passed_checks=0,
+                    failed_checks=[{"name": "lint", "status": "FAILURE"}],
+                    summary="Still failing",
+                ),
+            ),
+            (
+                "head_sha_mismatch",
+                lambda _sha: CIStatus(
+                    head_sha="0" * 40,
+                    state="SUCCESS",
+                    total_checks=1,
+                    passed_checks=1,
+                    summary="Different head",
+                ),
+            ),
+            ("scm_error", _raise_scm),
+        ]
+        for case_name, second_ci in cases:
+            with (
+                self.subTest(case=case_name),
+                tempfile.TemporaryDirectory(prefix=f"factory-e2e-ci-noprogress-{case_name}-") as td,
+            ):
+                tmp = Path(td)
+                origin_bare, target_repo, csr_home = _create_temp_git_env(tmp)
+                repo_cfg = _make_repo_cfg(target_repo, csr_home, ui=False)
+                store, _, _ = _seed_frozen_run(
+                    target_repo, run_id=f"20270102-ci-noprog-{case_name}", ui_touched=False
+                )
+                scm = StubSCM(origin_bare)
+                scm.ci_queue = [
+                    lambda sha: CIStatus(
+                        head_sha=sha,
+                        state="FAILURE",
+                        total_checks=1,
+                        passed_checks=0,
+                        failed_checks=[{"name": "lint", "status": "FAILURE"}],
+                        summary="Lint failed",
+                    ),
+                    second_ci,
+                ]
+
+                def handle_agent(spec: AgentLaunchSpec, res_p: Path, aid: str) -> dict[str, Any]:
+                    del aid
+                    wt = Path(spec.cwd)
+                    stage = spec.labels["factory_stage"]
+                    if stage == "implementing":
+                        (wt / "src" / "logic.py").write_text("X = 4\n", encoding="utf-8")
+                        return {
+                            "status": "completed",
+                            "modified_working_tree": True,
+                            "commit_message": "feat(core): no progress",
+                        }
+                    if stage == "reviewing":
+                        csr_dir = res_p.parent / "csr-r1"
+                        _, final_p = _write_csr_artifacts(
+                            csr_dir, head_sha=current_head_sha(wt), merge_allowed=True
+                        )
+                        return {
+                            "status": "completed",
+                            "csr_run_dir": str(csr_dir),
+                            "final_json_path": str(final_p),
+                        }
+                    if stage == "ci_fixing":
+                        return {
+                            "status": "completed",
+                            "modified_working_tree": False,
+                            "summary": "Did nothing",
+                        }
+                    raise AssertionError(f"Unexpected stage {stage}")
+
+                final_state = FactoryEngine(
+                    store, repo_cfg, StubRunner(handle_agent), scm, sleep_fn=lambda _: None
+                ).run_until_pause()
+                self.assertEqual(final_state.state, State.ESCALATED)
+                assert final_state.escalation is not None
+                self.assertEqual(final_state.escalation.code, "NO_PROGRESS")
+
 
 if __name__ == "__main__":
     unittest.main()

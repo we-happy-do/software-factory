@@ -597,11 +597,34 @@ class TestStateMachineInvariants(unittest.TestCase):
             repo_name="traceboard",
             state=State.CI_FIXING,
             last_stage_tree_fp="tree-ci",
+            last_error_summary="UI evidence check failed",
+            pending_human_decision="upload screenshot",
         )
         esc3 = on_ci_fix_done(ci_fixing, tree_fp="tree-ci")
         self.assertEqual(esc3.state, State.ESCALATED)
         assert esc3.escalation is not None
         self.assertEqual(esc3.escalation.code, "NO_PROGRESS")
+
+        # CI_FIXING with unchanged tree_fp but remote_ci_recovered=True -> CI_WAITING
+        recovered = on_ci_fix_done(ci_fixing, tree_fp="tree-ci", remote_ci_recovered=True)
+        self.assertEqual(recovered.state, State.CI_WAITING)
+        self.assertIsNone(recovered.last_error_summary)
+        self.assertIsNone(recovered.pending_human_decision)
+        self.assertTrue(recovered.history[-1].get("remote_ci_recovered"))
+
+        # remote_ci_recovered=True still respects non-success status and local tree edits
+        failed_ci = on_ci_fix_done(
+            ci_fixing, tree_fp="tree-ci", status="failed", remote_ci_recovered=True
+        )
+        self.assertEqual(failed_ci.state, State.ESCALATED)
+        assert failed_ci.escalation is not None
+        self.assertEqual(failed_ci.escalation.code, "CI_FIX_FAILED")
+
+        edited_ci = on_ci_fix_done(
+            ci_fixing, tree_fp="tree-ci-edited", remote_ci_recovered=True
+        )
+        self.assertEqual(edited_ci.state, State.REVERIFYING)
+        self.assertEqual(edited_ci.reverify_origin, ReverifyOrigin.CI_FIXING)
 
     def test_review_rebase_routes_without_compensation(self) -> None:
         state = RunState(
